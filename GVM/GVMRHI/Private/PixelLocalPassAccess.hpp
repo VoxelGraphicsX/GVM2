@@ -25,13 +25,13 @@ namespace GVM::RHI::Private
     bool isPixelLocalRenderPipelineDescriptor(const RenderPipelineDescriptor &descriptor);
 
     /// Derives ordinary raster pass writes from pipeline color/depth write state.
-    PixelLocalPassAttachmentAccess derivePixelLocalAttachmentWriteAccessFromRenderPipelineDescriptor(const RenderPipelineDescriptor &descriptor);
+    GVM_RHI_TEST_API PixelLocalPassAttachmentAccess derivePixelLocalAttachmentWriteAccessFromRenderPipelineDescriptor(const RenderPipelineDescriptor &descriptor);
 
     /// Merges source pixel-local attachment access into destination without clearing existing bits.
     void mergePixelLocalPassAttachmentAccess(PixelLocalPassAttachmentAccess &destination, const PixelLocalPassAttachmentAccess &source);
 
     /// Builds per-pass pixel-local attachment access from ordered draw tasks and explicit next-pass boundaries.
-    class PixelLocalPassAccessBuilder final
+    class GVM_RHI_TEST_API PixelLocalPassAccessBuilder final
     {
     public:
         /// Adds one draw task's attachment access to the current pixel-local pass.
@@ -53,7 +53,7 @@ namespace GVM::RHI::Private
     /// Normalizes pass access to the render pass count.
     /// Pixel-local render passes must provide exact metadata; non-pixel-local render passes use
     /// compatibility access that keeps their color/depth attachments live.
-    eastl::vector<PixelLocalPassAttachmentAccess> normalizePixelLocalPassAttachmentAccesses(
+    GVM_RHI_TEST_API eastl::vector<PixelLocalPassAttachmentAccess> normalizePixelLocalPassAttachmentAccesses(
         uint32_t colorAttachmentCount,
         bool hasDepthAttachment,
         bool pixelLocalEnabled,

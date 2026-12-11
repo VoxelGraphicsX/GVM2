@@ -102,9 +102,62 @@ namespace GVM::Tests
         return option;
     }
 
+    inline GVM::RHI::GraphicsBackend gTestRequestedBackend = GVM::RHI::GraphicsBackend::Undefined;
+
+    inline GVM::RHI::GraphicsBackend parseTestBackendName(std::string_view name)
+    {
+        std::string normalized(name);
+        std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char ch)
+        {
+            return static_cast<char>(std::tolower(ch));
+        });
+        if (normalized == "metal")
+        {
+            return GVM::RHI::GraphicsBackend::Metal;
+        }
+        if (normalized == "vulkan")
+        {
+            return GVM::RHI::GraphicsBackend::Vulkan;
+        }
+        return GVM::RHI::GraphicsBackend::Undefined;
+    }
+
+    inline void configureTestBackendFromArgs(int argc, char **argv)
+    {
+        constexpr std::string_view prefix = "--gvm-backend=";
+        for (int index = 1; index < argc; ++index)
+        {
+            if (argv[index] == nullptr)
+            {
+                continue;
+            }
+            const std::string_view arg(argv[index]);
+            if (arg.starts_with(prefix))
+            {
+                gTestRequestedBackend = parseTestBackendName(arg.substr(prefix.size()));
+            }
+            else if (arg == "--gvm-backend" && index + 1 < argc && argv[index + 1] != nullptr)
+            {
+                gTestRequestedBackend = parseTestBackendName(argv[++index]);
+            }
+        }
+    }
+
     inline GVM::RHI::InstanceDescriptor makeTestInstanceDescriptor()
     {
         GVM::RHI::InstanceDescriptor descriptor = {};
+        if (gTestRequestedBackend != GVM::RHI::GraphicsBackend::Undefined)
+        {
+            descriptor.preferredBackend = gTestRequestedBackend;
+        }
+        else
+        {
+            const std::string envBackend = readEnvString("GVM_TEST_RHI_BACKEND", "");
+            if (!envBackend.empty())
+            {
+                descriptor.preferredBackend = parseTestBackendName(envBackend);
+            }
+        }
         const bool enableCpuProbes = readEnvBool("GVM_TEST_ENABLE_CPU_PROBES", false);
         const bool enableGeneralLogs = readEnvBool("GVM_TEST_ENABLE_GENERAL_LOGS", false);
         if (!enableCpuProbes && !enableGeneralLogs)

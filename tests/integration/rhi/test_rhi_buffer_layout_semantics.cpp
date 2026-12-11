@@ -129,8 +129,8 @@ namespace
         RecordProperty("readback_duration_ms", std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count()));
         pass = nullptr;
         bindGroup = nullptr;
-        device->freeBuffer(outputBuffer);
-        device->freeBuffer(uniformBuffer);
-        device->freeBuffer(storageBuffer);
+        outputBuffer.reset();
+        uniformBuffer.reset();
+        storageBuffer.reset();
     }
 }

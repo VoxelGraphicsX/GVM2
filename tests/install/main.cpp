@@ -75,7 +75,7 @@ int main(int argc, char **argv)
             queue->readBuffer(GVM::RHI::BufferRange(buffer), output, sizeof(output))->submit();
             for (uint32_t index = 0; index < 4; ++index)
                 if (output[index] != 37u + index) throw std::runtime_error("Installed shader readback mismatch.");
-            device->freeBuffer(buffer);
+            buffer.reset();
         }
         GVM::RHI::destroyInstance(instance);
         std::puts("Installed SDK allocation, backend selection and compute readback passed.");

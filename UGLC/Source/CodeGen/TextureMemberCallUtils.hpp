@@ -74,24 +74,6 @@ namespace UGLC::CodeGen
         return TextureMemberCallKind::Unknown;
     }
 
-    inline std::string_view getHLSLGatherIntrinsic(TextureMemberCallKind kind)
-    {
-        switch (kind)
-        {
-        case TextureMemberCallKind::Gather:
-        case TextureMemberCallKind::GatherRed:
-            return "GatherRed";
-        case TextureMemberCallKind::GatherGreen:
-            return "GatherGreen";
-        case TextureMemberCallKind::GatherBlue:
-            return "GatherBlue";
-        case TextureMemberCallKind::GatherAlpha:
-            return "GatherAlpha";
-        default:
-            return {};
-        }
-    }
-
     inline std::string_view getMSLGatherComponent(TextureMemberCallKind kind)
     {
         switch (kind)

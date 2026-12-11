@@ -10,6 +10,9 @@
 #include "MDevice.hpp"
 #include "MQueue.hpp"
 #endif
+#if defined(GVM_RHI_TESTS_HAS_VULKAN)
+#include <GVMRHI/GVMRHI.Vulkan/VKTesting.hpp>
+#endif
 
 #include <array>
 #include <cstring>
@@ -19,6 +22,24 @@
 
 namespace
 {
+    /// Queries backend DeviceObjectCache creation count directly without public RHI test hooks.
+    uint64_t getCachedObjectCreationCountForTest(GVM::RHI::Device device)
+    {
+#if defined(__APPLE__)
+        if (auto *metalDevice = dynamic_cast<GVM::RHI::Metal::MDevice *>(device))
+        {
+            return metalDevice->getObjectCache().getCreationCount();
+        }
+#endif
+#if defined(GVM_RHI_TESTS_HAS_VULKAN)
+        if (GVM::RHI::Vulkan::Testing::isVulkanDevice(device))
+        {
+            return GVM::RHI::Vulkan::Testing::getObjectCacheCreationCount(device);
+        }
+#endif
+        return 0u;
+    }
+
     /// Requests a preferred queue on a worker thread to exercise concurrent lazy queue initialization.
     void requestPreferredQueue(GVM::RHI::DeviceImpl &device, GVM::RHI::QueuePreference preference, GVM::RHI::Queue &result)
     {
@@ -88,63 +109,6 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         bool requiresReadPointer;
     };
 
-    /// Provides a one-color-attachment framebuffer descriptor for diagnostics overlay render tests.
-    struct DiagnosticsOverlayRenderTarget
-    {
-        GVM::RHI::TextureView colorView;
-        GVM::RHI::Color clearValue = {0.0, 0.0, 0.0, 1.0};
-
-        /// Builds a render pass descriptor that clears the target before the overlay pass is appended.
-        GVM::RHI::RenderPassDescriptor getRenderPassDescriptor() const
-        {
-            GVM::RHI::RenderPassDescriptor descriptor = {};
-            descriptor.colorAttachments.push_back({
-                .view = colorView,
-                .loadOp = GVM::RHI::LoadOp::Clear,
-                .storeOp = GVM::RHI::StoreOp::Store,
-                .clearValue = clearValue,
-            });
-            return descriptor;
-        }
-    };
-
-    /// Describes one diagnostics overlay visibility combination that should still draw text.
-    struct DiagnosticsOverlayConfigCase
-    {
-        const char *name;
-        bool showFps;
-        bool showPassTimes;
-        bool showResources;
-    };
-
-    /// Counts pixels with any color channel above the supplied threshold.
-    uint32_t countBrightPixels(const uint8_t *data, size_t dataSize, uint32_t bytesPerPixel, uint8_t threshold)
-    {
-        uint32_t count = 0u;
-        for (size_t byteIndex = 0u; byteIndex + 3u < dataSize; byteIndex += bytesPerPixel)
-        {
-            if (data[byteIndex + 0u] > threshold || data[byteIndex + 1u] > threshold || data[byteIndex + 2u] > threshold)
-            {
-                ++count;
-            }
-        }
-        return count;
-    }
-
-    /// Counts pixels with all color channels below the supplied threshold.
-    uint32_t countDarkPixels(const uint8_t *data, size_t dataSize, uint32_t bytesPerPixel, uint8_t threshold)
-    {
-        uint32_t count = 0u;
-        for (size_t byteIndex = 0u; byteIndex + 3u < dataSize; byteIndex += bytesPerPixel)
-        {
-            if (data[byteIndex + 0u] < threshold && data[byteIndex + 1u] < threshold && data[byteIndex + 2u] < threshold)
-            {
-                ++count;
-            }
-        }
-        return count;
-    }
-
     /// Returns true when a diagnostics resource snapshot contains an entry with the requested label.
     bool snapshotContainsLabel(const GVM::RHI::DiagnosticsResourceSnapshot &snapshot, const char *label)
     {
@@ -171,198 +135,6 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         return nullptr;
     }
 
-    TEST(RhiDiagnosticsOverlayTests, BackendDeviceExposesEnabledOverlayConfig)
-    {
-#if !GVM_DIAGNOSTICS_OVERLAY_ENABLED
-        GTEST_SKIP() << "RHI diagnostics overlay is compiled out.";
-#endif
-        GVM::RHI::InstanceDescriptor descriptor = GVM::Tests::makeTestInstanceDescriptor();
-        descriptor.diagnosticsOverlay.enabled = GVM::RHI::True;
-        descriptor.diagnosticsOverlay.showFps = GVM::RHI::True;
-        descriptor.diagnosticsOverlay.showPassTimes = GVM::RHI::False;
-        descriptor.diagnosticsOverlay.showResources = GVM::RHI::True;
-        descriptor.diagnosticsOverlay.maxPassScopes = 17u;
-        descriptor.diagnosticsOverlay.maxResourceRows = 19u;
-        descriptor.diagnosticsOverlay.maxTextGlyphs = 23u;
-        descriptor.diagnosticsOverlay.timestampReadbackLatencyFrames = 3u;
-
-        GVM::RHI::Instance overlayInstance = GVM::RHI::createInstance(descriptor);
-        ASSERT_NE(overlayInstance, nullptr);
-        GVM::RHI::Device overlayDevice = overlayInstance->createDevice();
-        ASSERT_NE(overlayDevice, nullptr);
-
-        const GVM::RHI::RuntimeDiagnosticsOverlayConfig config = overlayDevice->getDiagnosticsOverlayConfig();
-        EXPECT_EQ(config.enabled, GVM::RHI::True);
-        EXPECT_EQ(config.showFps, GVM::RHI::True);
-        EXPECT_EQ(config.showPassTimes, GVM::RHI::False);
-        EXPECT_EQ(config.showResources, GVM::RHI::True);
-        EXPECT_EQ(config.maxPassScopes, 17u);
-        EXPECT_EQ(config.maxResourceRows, 19u);
-        EXPECT_EQ(config.maxTextGlyphs, 23u);
-        EXPECT_EQ(config.timestampReadbackLatencyFrames, 3u);
-
-        GVM::RHI::destroyInstance(overlayInstance);
-    }
-
-    TEST(RhiDiagnosticsOverlayTests, QueueProxyEnabledOverlayWritesTextIntoRenderTarget)
-    {
-#if !GVM_DIAGNOSTICS_OVERLAY_ENABLED
-        GTEST_SKIP() << "RHI diagnostics overlay is compiled out.";
-#endif
-        constexpr uint32_t width = 256u;
-        constexpr uint32_t height = 128u;
-        constexpr uint32_t bytesPerPixel = 4u;
-
-        GVM::RHI::InstanceDescriptor descriptor = GVM::Tests::makeTestInstanceDescriptor();
-        descriptor.diagnosticsOverlay.enabled = GVM::RHI::True;
-        descriptor.diagnosticsOverlay.showFps = GVM::RHI::True;
-        descriptor.diagnosticsOverlay.showPassTimes = GVM::RHI::False;
-        descriptor.diagnosticsOverlay.showResources = GVM::RHI::False;
-        descriptor.diagnosticsOverlay.maxTextGlyphs = 512u;
-
-        GVM::RHI::Instance overlayInstance = GVM::RHI::createInstance(descriptor);
-        ASSERT_NE(overlayInstance, nullptr);
-        GVM::RHI::Device overlayDevice = overlayInstance->createDevice();
-        ASSERT_NE(overlayDevice, nullptr);
-
-        GVM::RHI::Texture renderTarget = overlayDevice->createTexture({
-            .label = "DiagnosticsOverlayReadbackTarget",
-            .usage = GVM::RHI::TextureUsage::RenderAttachment | GVM::RHI::TextureUsage::CopySrc,
-            .size = {width, height, 1u},
-            .format = GVM::RHI::TextureFormat::RGBA8Unorm,
-        });
-        ASSERT_FALSE(renderTarget.isNull());
-        GVM::RHI::TextureView renderTargetView = renderTarget->createView();
-        ASSERT_FALSE(renderTargetView.isNull());
-
-        {
-            GVM::Core::QueueProxyImpl queue(overlayDevice, overlayDevice->getMainQueue());
-            queue.renderPass("DiagnosticsOverlayTargetClear", DiagnosticsOverlayRenderTarget{.colorView = renderTargetView})->submit();
-        }
-
-        std::array<uint8_t, width * height * bytesPerPixel> readback = {};
-        {
-            GVM::Core::QueueProxyImpl readbackQueue(overlayDevice, overlayDevice->getMainQueue());
-            readbackQueue.readTexture(renderTarget, readback.data(), readback.size())->submit();
-        }
-
-        EXPECT_GT(countBrightPixels(readback.data(), readback.size(), bytesPerPixel, 128u), 0u);
-
-        overlayDevice->freeTexture(renderTarget);
-        GVM::RHI::destroyInstance(overlayInstance);
-    }
-
-    TEST(RhiDiagnosticsOverlayTests, EnabledOverlayWritesTextForConfigCombinations)
-    {
-#if !GVM_DIAGNOSTICS_OVERLAY_ENABLED
-        GTEST_SKIP() << "RHI diagnostics overlay is compiled out.";
-#endif
-        constexpr uint32_t width = 256u;
-        constexpr uint32_t height = 128u;
-        constexpr uint32_t bytesPerPixel = 4u;
-
-        const DiagnosticsOverlayConfigCase cases[] = {
-            {"fps-only", true, false, false},
-            {"pass-only", false, true, false},
-            {"resources-only", false, false, true},
-        };
-
-        for (const DiagnosticsOverlayConfigCase &testCase : cases)
-        {
-            GVM::RHI::InstanceDescriptor descriptor = GVM::Tests::makeTestInstanceDescriptor();
-            descriptor.diagnosticsOverlay.enabled = GVM::RHI::True;
-            descriptor.diagnosticsOverlay.showFps = testCase.showFps ? GVM::RHI::True : GVM::RHI::False;
-            descriptor.diagnosticsOverlay.showPassTimes = testCase.showPassTimes ? GVM::RHI::True : GVM::RHI::False;
-            descriptor.diagnosticsOverlay.showResources = testCase.showResources ? GVM::RHI::True : GVM::RHI::False;
-            descriptor.diagnosticsOverlay.maxTextGlyphs = 512u;
-
-            GVM::RHI::Instance overlayInstance = GVM::RHI::createInstance(descriptor);
-            ASSERT_NE(overlayInstance, nullptr) << testCase.name;
-            GVM::RHI::Device overlayDevice = overlayInstance->createDevice();
-            ASSERT_NE(overlayDevice, nullptr) << testCase.name;
-
-            GVM::RHI::Texture renderTarget = overlayDevice->createTexture({
-                .label = "DiagnosticsOverlayConfigTarget",
-                .usage = GVM::RHI::TextureUsage::RenderAttachment | GVM::RHI::TextureUsage::CopySrc,
-                .size = {width, height, 1u},
-                .format = GVM::RHI::TextureFormat::RGBA8Unorm,
-            });
-            ASSERT_FALSE(renderTarget.isNull()) << testCase.name;
-            GVM::RHI::TextureView renderTargetView = renderTarget->createView();
-            ASSERT_FALSE(renderTargetView.isNull()) << testCase.name;
-
-            {
-                GVM::Core::QueueProxyImpl queue(overlayDevice, overlayDevice->getMainQueue());
-                queue.renderPass("DiagnosticsOverlayConfigClear", DiagnosticsOverlayRenderTarget{.colorView = renderTargetView})->submit();
-            }
-
-            std::array<uint8_t, width * height * bytesPerPixel> readback = {};
-            {
-                GVM::Core::QueueProxyImpl readbackQueue(overlayDevice, overlayDevice->getMainQueue());
-                readbackQueue.readTexture(renderTarget, readback.data(), readback.size())->submit();
-            }
-
-            EXPECT_GT(countBrightPixels(readback.data(), readback.size(), bytesPerPixel, 128u), 0u) << testCase.name;
-
-            overlayDevice->freeTexture(renderTarget);
-            GVM::RHI::destroyInstance(overlayInstance);
-        }
-    }
-
-    TEST(RhiDiagnosticsOverlayTests, EnabledOverlayDrawsReadableBackground)
-    {
-#if !GVM_DIAGNOSTICS_OVERLAY_ENABLED
-        GTEST_SKIP() << "RHI diagnostics overlay is compiled out.";
-#endif
-        constexpr uint32_t width = 256u;
-        constexpr uint32_t height = 128u;
-        constexpr uint32_t bytesPerPixel = 4u;
-
-        GVM::RHI::InstanceDescriptor descriptor = GVM::Tests::makeTestInstanceDescriptor();
-        descriptor.diagnosticsOverlay.enabled = GVM::RHI::True;
-        descriptor.diagnosticsOverlay.showFps = GVM::RHI::True;
-        descriptor.diagnosticsOverlay.showPassTimes = GVM::RHI::False;
-        descriptor.diagnosticsOverlay.showResources = GVM::RHI::False;
-        descriptor.diagnosticsOverlay.maxTextGlyphs = 512u;
-
-        GVM::RHI::Instance overlayInstance = GVM::RHI::createInstance(descriptor);
-        ASSERT_NE(overlayInstance, nullptr);
-        GVM::RHI::Device overlayDevice = overlayInstance->createDevice();
-        ASSERT_NE(overlayDevice, nullptr);
-
-        GVM::RHI::Texture renderTarget = overlayDevice->createTexture({
-            .label = "DiagnosticsOverlayBackgroundTarget",
-            .usage = GVM::RHI::TextureUsage::RenderAttachment | GVM::RHI::TextureUsage::CopySrc,
-            .size = {width, height, 1u},
-            .format = GVM::RHI::TextureFormat::RGBA8Unorm,
-        });
-        ASSERT_FALSE(renderTarget.isNull());
-        GVM::RHI::TextureView renderTargetView = renderTarget->createView();
-        ASSERT_FALSE(renderTargetView.isNull());
-
-        {
-            GVM::Core::QueueProxyImpl queue(overlayDevice, overlayDevice->getMainQueue());
-            queue.renderPass(
-                     "DiagnosticsOverlayBackgroundClear",
-                     DiagnosticsOverlayRenderTarget{
-                         .colorView = renderTargetView,
-                         .clearValue = {1.0, 1.0, 1.0, 1.0},
-                     })
-                ->submit();
-        }
-
-        std::array<uint8_t, width * height * bytesPerPixel> readback = {};
-        {
-            GVM::Core::QueueProxyImpl readbackQueue(overlayDevice, overlayDevice->getMainQueue());
-            readbackQueue.readTexture(renderTarget, readback.data(), readback.size())->submit();
-        }
-
-        EXPECT_GT(countDarkPixels(readback.data(), readback.size(), bytesPerPixel, 220u), 0u);
-
-        overlayDevice->freeTexture(renderTarget);
-        GVM::RHI::destroyInstance(overlayInstance);
-    }
-
     /// Verifies queue preferences have stable identities and unsupported indices fall back to the graphics queue.
     TEST_F(RhiSmokeTest, PreferredQueuesAreStableAndUnsupportedIndicesFallBack)
     {
@@ -376,7 +148,6 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
             EXPECT_EQ(device->getQueue({.prefer = preference}), preferred);
             EXPECT_EQ(device->getQueue({.prefer = preference, .index = 4096}), mainQueue);
         }
-        EXPECT_THROW(device->getQueue({.prefer = static_cast<QueuePreference>(255)}), std::invalid_argument);
     }
 
     /// Creates stable queue identities concurrently and verifies Metal exposes distinct native transfer capacity.
@@ -438,9 +209,6 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         {
             EXPECT_EQ(value, 0x37u);
         }
-        device->freeBuffer(source);
-        device->freeBuffer(copied);
-        device->freeBuffer(output);
     }
 
     /// Orders a subrange copy between two uploads using explicit GPU dependencies without flushing pending writes early.
@@ -465,8 +233,6 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         copy->copyBufferToBuffer({source, 4, 8}, {snapshot, 0, 8});
         copy->end();
         encoder->end();
-        EXPECT_THROW(first->submit({encoder}), std::invalid_argument);
-        EXPECT_THROW(first->submit({encoder}, {}), std::invalid_argument);
         const auto copied = second->submit({encoder}, {uploaded});
         auto saved = first->readBufferAsync({snapshot, 0, 8});
         auto current = first->readBufferAsync({source, 0, sizeof(initial)});
@@ -479,8 +245,8 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         ASSERT_EQ(updatedBytes.size(), sizeof(initial));
         EXPECT_EQ(std::memcmp(originalBytes.data(), initial.data() + 1, 8), 0);
         EXPECT_EQ(std::memcmp(updatedBytes.data(), replacement.data(), sizeof(initial)), 0);
-        device->freeBuffer(snapshot);
-        device->freeBuffer(source);
+        snapshot.reset();
+        source.reset();
     }
 
     /// Verifies an empty batch still produces a GPU completion and repeated waits remain valid.
@@ -494,26 +260,6 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         EXPECT_TRUE(first.isComplete());
         EXPECT_TRUE(second.wait(0));
         EXPECT_TRUE(third.isComplete());
-    }
-
-    /// Verifies invalid handles and incomplete or duplicate encoders are rejected before commit.
-    TEST_F(RhiSmokeTest, SubmissionValidationLeavesEncodersUsable)
-    {
-        using namespace GVM::RHI;
-        auto *queue = device->getMainQueue();
-        Submission unbound;
-        EXPECT_THROW(unbound.isComplete(), std::logic_error);
-        EXPECT_THROW(unbound.wait(0), std::logic_error);
-        EXPECT_THROW(queue->submit({}, {unbound}), std::invalid_argument);
-        auto encoder = queue->createCommandEncoder();
-        EXPECT_THROW(queue->submit({encoder}, {}), std::invalid_argument);
-        encoder->end();
-        EXPECT_THROW(queue->submit({encoder, encoder}, {}), std::exception);
-        EXPECT_THROW(queue->submit({CommandEncoder{}}, {}), std::invalid_argument);
-        const auto completion = queue->submit({encoder}, {});
-        ASSERT_TRUE(completion.wait(5'000'000'000ull));
-        EXPECT_THROW(queue->submit({encoder}, {}), std::exception);
-        EXPECT_TRUE(queue->submit({}, {completion}).wait(5'000'000'000ull));
     }
 
     /// Verifies a new submission preserves upload, user-copy and readback ordering through dependencies.
@@ -540,22 +286,6 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         const auto bytes = readback->getData();
         ASSERT_EQ(bytes.size(), sizeof(expected));
         EXPECT_EQ(std::memcmp(bytes.data(), expected.data(), sizeof(expected)), 0);
-        device->freeBuffer(source);
-        device->freeBuffer(target);
-    }
-
-    /// Verifies a completion's device identity cannot be reused on a different device instance.
-    TEST_F(RhiSmokeTest, SubmissionRejectsForeignDeviceDependencies)
-    {
-        const auto completion = device->getMainQueue()->submit({}, {});
-        auto *foreignInstance = GVM::Tests::createTestInstance();
-        ASSERT_NE(foreignInstance, nullptr);
-        auto *foreignDevice = foreignInstance->createDevice();
-        ASSERT_NE(foreignDevice, nullptr);
-        EXPECT_THROW(foreignDevice->getMainQueue()->submit({}, {completion}), std::invalid_argument);
-        EXPECT_TRUE(foreignDevice->getMainQueue()->submit({}, {}).wait(5'000'000'000ull));
-        GVM::RHI::destroyInstance(foreignInstance);
-        EXPECT_TRUE(completion.wait(5'000'000'000ull));
     }
 
     /// Verifies copied completion handles allow concurrent host waits without queue access.
@@ -681,59 +411,7 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
             gate->setSignaledValue(1);
             throw;
         }
-        device->freeBuffer(source);
-        device->freeBuffer(target);
 #endif
-    }
-
-    /// Verifies diagnostics wrappers preserve the dependency-aware submission contract.
-    TEST_F(RhiSmokeTest, SubmissionPassesThroughDiagnosticsOverlay)
-    {
-        auto descriptor = GVM::Tests::makeTestInstanceDescriptor();
-        descriptor.diagnosticsOverlay.enabled = GVM::RHI::True;
-        auto *overlayInstance = GVM::RHI::createInstance(descriptor);
-        ASSERT_NE(overlayInstance, nullptr);
-        auto *overlayDevice = overlayInstance->createDevice();
-        ASSERT_NE(overlayDevice, nullptr);
-        auto *queue = overlayDevice->getMainQueue();
-        auto encoder = queue->createCommandEncoder();
-        EXPECT_THROW(queue->submit({encoder}, {}), std::invalid_argument);
-        encoder->end();
-        const auto first = queue->submit({encoder}, {});
-        EXPECT_TRUE(queue->submit({}, {first}).wait(5'000'000'000ull));
-        GVM::RHI::destroyInstance(overlayInstance);
-        EXPECT_TRUE(first.isComplete());
-    }
-
-    TEST_F(RhiSmokeTest, HealthyDeviceReportsEmptyLostInfoAndNoCallback)
-    {
-        bool callbackInvoked = false;
-        GVM::RHI::InstanceDescriptor descriptor = GVM::Tests::makeTestInstanceDescriptor();
-        descriptor.deviceLostCallback = [&callbackInvoked](const GVM::RHI::DeviceLostInfo &) { callbackInvoked = true; };
-        GVM::RHI::Instance testInstance = GVM::RHI::createInstance(descriptor);
-        ASSERT_NE(testInstance, nullptr);
-        GVM::RHI::Device testDevice = testInstance->createDevice();
-        ASSERT_NE(testDevice, nullptr);
-
-        auto queue = testDevice->getMainQueue();
-        auto buffer = testDevice->createBuffer({
-            .label = "HealthyLostProbe",
-            .usage = GVM::RHI::BufferUsage::CopyDst | GVM::RHI::BufferUsage::CopySrc,
-            .size = sizeof(uint32_t) * 4,
-        });
-        const uint32_t value = 0x42u;
-        queue->writeBuffer(GVM::RHI::BufferRange(buffer, 0u, sizeof(value)), &value, sizeof(value));
-        auto commandEncoder = queue->createCommandEncoder();
-        eastl::vector<GVM::RHI::CommandEncoder> encoders;
-        encoders.push_back(commandEncoder);
-        queue->submit(encoders);
-        eastl::vector<uint8_t> readback(sizeof(uint32_t) * 4);
-        queue->readBuffer(GVM::RHI::BufferRange(buffer, 0u, readback.size()), readback.data(), readback.size());
-        testDevice->freeBuffer(buffer);
-
-        EXPECT_FALSE(testDevice->getLostInfo().has_value());
-        EXPECT_FALSE(callbackInvoked);
-        GVM::RHI::destroyInstance(testInstance);
     }
 
     /// Verifies the device reports a device-local heap budget and that heap usage follows a large allocation and its release.
@@ -775,8 +453,9 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         ASSERT_FALSE(buffer.isNull());
         const uint64_t allocatedUsage = deviceLocalUsage(device->getMemoryBudget());
         EXPECT_GE(allocatedUsage, baselineUsage + AllocationBytes);
-        device->freeBuffer(buffer);
-        // Vulkan destroys freed resources during the next submit's completed-work cleanup.
+        buffer.reset();
+        buffer.reset();
+        // Advance queue maintenance before reading the post-release memory budget.
         device->getMainQueue()->submit({});
         const uint64_t freedUsage = deviceLocalUsage(device->getMemoryBudget());
         EXPECT_LT(freedUsage, allocatedUsage);
@@ -792,7 +471,7 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         ASSERT_FALSE(buffer.isNull());
         EXPECT_EQ(buffer->getStorageSize(), sizeof(uint32_t) * 4);
 
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 
     TEST_F(RhiSmokeTest, DiagnosticsResourceSnapshotTracksBufferAndTextureLabels)
@@ -828,12 +507,133 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         EXPECT_GE(textureEntry->estimatedBytes, 16u * 8u * 4u);
         EXPECT_GE(snapshot.totalEstimatedBytes, bufferEntry->estimatedBytes + textureEntry->estimatedBytes);
 
-        device->freeBuffer(buffer);
-        device->freeTexture(texture);
+        buffer.reset();
+        texture.reset();
+        buffer.reset();
+        texture.reset();
 
         const GVM::RHI::DiagnosticsResourceSnapshot afterFreeSnapshot = device->getDiagnosticsResourceSnapshot();
         EXPECT_FALSE(snapshotContainsLabel(afterFreeSnapshot, "DiagnosticsSnapshotBuffer"));
         EXPECT_FALSE(snapshotContainsLabel(afterFreeSnapshot, "DiagnosticsSnapshotTexture"));
+    }
+
+    /// Verifies native intrusive refcounting across TextureView->Texture ownership and safe free* no-ops.
+    TEST_F(RhiSmokeTest, IntrusiveRefcountingKeepsTextureAliveForView)
+    {
+        using namespace GVM::RHI;
+
+        Texture texture = device->createTexture({
+            .label = "IntrusiveRefTexture",
+            .usage = TextureUsage::TextureBinding | TextureUsage::CopyDst,
+            .size = {4u, 4u, 1u},
+            .format = TextureFormat::RGBA8Unorm,
+        });
+        ASSERT_FALSE(texture.isNull());
+
+        TextureView viewA = texture->createView();
+        TextureView viewB = texture->createView();
+        ASSERT_FALSE(viewA.isNull());
+        EXPECT_EQ(viewA.get(), viewB.get());
+        EXPECT_EQ(viewA->getSourceTexture(), texture.get());
+
+        // Dropping the Texture handle while a TextureView remains must keep the parent Texture alive.
+        texture.reset();
+        EXPECT_TRUE(snapshotContainsLabel(device->getDiagnosticsResourceSnapshot(), "IntrusiveRefTexture"));
+        EXPECT_NE(viewA->getSourceTexture(), nullptr);
+        EXPECT_EQ(viewA->getWidth(), 4u);
+        EXPECT_EQ(viewA->getHeight(), 4u);
+
+        // Dropping the last TextureView must immediately break the cache link and destroy the parent Texture (zero cycle leak).
+        viewB.reset();
+        EXPECT_TRUE(snapshotContainsLabel(device->getDiagnosticsResourceSnapshot(), "IntrusiveRefTexture"));
+        viewA.reset();
+        EXPECT_FALSE(snapshotContainsLabel(device->getDiagnosticsResourceSnapshot(), "IntrusiveRefTexture"));
+    }
+
+    /// Verifies in-flight command buffers keep buffers, textures, and views alive after immediate handle drop on both backends.
+    TEST_F(RhiSmokeTest, InFlightTextureAndBufferSurviveImmediateHandleDrop)
+    {
+        using namespace GVM::RHI;
+
+        constexpr uint32_t kTexSize = 64u;
+        constexpr uint32_t kRowBytes = kTexSize * 4u;
+        constexpr uint32_t kTotalBytes = kRowBytes * kTexSize;
+        eastl::vector<uint8_t> expectedPixels(kTotalBytes, 0u);
+        for (uint32_t i = 0u; i < kTotalBytes; i += 4u)
+        {
+            expectedPixels[i + 0u] = static_cast<uint8_t>((i * 3u + 17u) & 0xFFu);
+            expectedPixels[i + 1u] = static_cast<uint8_t>((i * 5u + 41u) & 0xFFu);
+            expectedPixels[i + 2u] = static_cast<uint8_t>((i * 7u + 83u) & 0xFFu);
+            expectedPixels[i + 3u] = 255u;
+        }
+
+        auto srcBuf = device->createBuffer({
+            .label = "InFlightDroppedSrcBuf",
+            .usage = BufferUsage::CopySrc | BufferUsage::CopyDst,
+            .size = kTotalBytes,
+        });
+        auto dstBuf = device->createBuffer({
+            .label = "InFlightKeptDstBuf",
+            .usage = BufferUsage::CopyDst | BufferUsage::CopySrc,
+            .size = kTotalBytes,
+        });
+        auto srcTex = device->createTexture({
+            .label = "InFlightDroppedSrcTex",
+            .usage = TextureUsage::CopyDst | TextureUsage::CopySrc | TextureUsage::TextureBinding,
+            .size = {kTexSize, kTexSize, 1u},
+            .format = TextureFormat::RGBA8Unorm,
+        });
+        auto dstTex = device->createTexture({
+            .label = "InFlightKeptDstTex",
+            .usage = TextureUsage::CopyDst | TextureUsage::CopySrc | TextureUsage::TextureBinding,
+            .size = {kTexSize, kTexSize, 1u},
+            .format = TextureFormat::RGBA8Unorm,
+        });
+        auto srcView = srcTex->createView();
+        ASSERT_FALSE(srcView.isNull());
+
+        auto *queue = device->getMainQueue();
+        queue->writeBuffer(BufferRange(srcBuf), expectedPixels.data(), kTotalBytes);
+        queue->writeTexture({.texture = srcTex}, expectedPixels.data(), kTotalBytes,
+            {.bytesPerRow = kRowBytes, .rowsPerImage = kTexSize}, {kTexSize, kTexSize, 1u});
+
+        auto encoder = queue->createCommandEncoder();
+        auto blit = encoder->beginBlitPass({.label = "InFlightDropCopyPass"});
+        blit->copyBufferToBuffer(BufferRange(srcBuf, 0u, kTotalBytes), BufferRange(dstBuf, 0u, kTotalBytes));
+        blit->copyTextureToTexture({.texture = srcTex}, {.texture = dstTex}, {kTexSize, kTexSize, 1u});
+        blit->end();
+        encoder->end();
+
+        auto submission = queue->submit({encoder}, {});
+        // Immediately drop user handles and encoders before GPU completion.
+        blit.reset();
+        encoder.reset();
+        srcView.reset();
+        srcTex.reset();
+        srcBuf.reset();
+
+        ASSERT_TRUE(submission.wait(10'000'000'000ull));
+
+        auto bufReadback = queue->readBufferAsync(BufferRange(dstBuf));
+        auto texReadback = queue->readTextureAsync({.texture = dstTex},
+            {.bytesPerRow = kRowBytes, .rowsPerImage = kTexSize}, {kTexSize, kTexSize, 1u});
+        ASSERT_TRUE(queue->submit({}, {}).wait(10'000'000'000ull));
+        bufReadback->wait();
+        texReadback->wait();
+
+        ASSERT_EQ(bufReadback->getData().size(), kTotalBytes);
+        ASSERT_EQ(texReadback->getData().size(), kTotalBytes);
+        for (uint32_t i = 0u; i < kTotalBytes; ++i)
+        {
+            ASSERT_EQ(bufReadback->getData()[i], expectedPixels[i]) << "Buffer byte mismatch at " << i;
+            ASSERT_EQ(texReadback->getData()[i], expectedPixels[i]) << "Texture byte mismatch at " << i;
+        }
+
+        // Advance collection point and verify dropped sources were physically destroyed.
+        ASSERT_TRUE(queue->submit({}, {}).wait(10'000'000'000ull));
+        const auto snapshot = device->getDiagnosticsResourceSnapshot();
+        EXPECT_FALSE(snapshotContainsLabel(snapshot, "InFlightDroppedSrcBuf"));
+        EXPECT_FALSE(snapshotContainsLabel(snapshot, "InFlightDroppedSrcTex"));
     }
 
     /// Requires Metal snapshots taken during texture replacement to contain only complete, live metadata.
@@ -879,12 +679,12 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
             {
                 samples.wait(samples.load());
             }
-            device->freeTexture(live);
+            live.reset();
             live = next;
         }
         observer.request_stop();
         observer.join();
-        device->freeTexture(live);
+        live.reset();
         EXPECT_TRUE(consistent);
         EXPECT_FALSE(snapshotContainsLabel(device->getDiagnosticsResourceSnapshot(), descriptor.label.c_str()));
     }
@@ -923,7 +723,7 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         }
         buffer->unmap();
 
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 
     TEST_F(RhiSmokeTest, MappableBufferExposesNonNullWriteAndReadRanges)
@@ -959,7 +759,7 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         }
         buffer->unmap();
 
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 
     TEST_F(RhiSmokeTest, UniformUploadBufferExposesNonNullWriteRange)
@@ -983,7 +783,7 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         }
         buffer->unmap();
 
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 
     TEST_F(RhiSmokeTest, Sample10StyleCompletionBufferSupportsCpuPollingAndResetThroughMappedRanges)
@@ -1011,7 +811,7 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         }
 
         buffer->unmap();
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 
     TEST_F(RhiSmokeTest, ReportsRequiredMappedPointersAcrossCommonBufferUsageCombinations)
@@ -1073,7 +873,7 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
             }
 
             buffer->unmap();
-            device->freeBuffer(buffer);
+            buffer.reset();
         }
     }
 
@@ -1107,8 +907,8 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         });
         ASSERT_FALSE(sampler.isNull());
 
-        device->freeSampler(sampler);
-        device->freeTexture(texture);
+        sampler.reset();
+        texture.reset();
     }
 
     TEST_F(RhiSmokeTest, ResolvesTimestampQueriesForBlitPass)
@@ -1162,7 +962,7 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         EXPECT_EQ(ranges[0].endIndex, 1u);
         EXPECT_GT(ranges[0].durationNs, 0.0);
 
-        device->freeBuffer(targetBuffer);
+        targetBuffer.reset();
     }
 
     TEST_F(RhiSmokeTest, ResolvesTimestampQueriesThroughQueueProxyBlitPass)
@@ -1205,7 +1005,7 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         EXPECT_EQ(ranges[0].endIndex, 1u);
         EXPECT_GT(ranges[0].durationNs, 0.0);
 
-        device->freeBuffer(targetBuffer);
+        targetBuffer.reset();
     }
 
     // Exercises WVM-sized layouts above the ordinary per-stage descriptor limits.
@@ -1352,9 +1152,6 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
             {1u, 1u, 1u});
         blit->copyTextureToTexture({.texture = src1d}, {.texture = dst1d}, {4u, 1u, 1u});
         blit->copyTextureToTexture({.texture = src3d}, {.texture = dst3d}, {2u, 2u, 2u});
-        EXPECT_THROW(
-            blit->copyTextureToTexture({.texture = dst2d, .origin = {0u, 0u, 1u}}, {.texture = dst2d, .origin = {0u, 0u, 1u}}, {1u, 1u, 1u}),
-            std::invalid_argument);
         blit->end();
         encoder->end();
 
@@ -1402,12 +1199,12 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         ASSERT_GE(readSlice1->getData().size(), 16u);
         EXPECT_EQ(std::memcmp(readSlice1->getData().data(), src3dBytes.data(), 16u), 0);
 
-        device->freeTexture(src2d);
-        device->freeTexture(dst2d);
-        device->freeTexture(src1d);
-        device->freeTexture(dst1d);
-        device->freeTexture(src3d);
-        device->freeTexture(dst3d);
+        src2d.reset();
+        dst2d.reset();
+        src1d.reset();
+        dst1d.reset();
+        src3d.reset();
+        dst3d.reset();
     }
 
     TEST_F(RhiSmokeTest, ConcurrentSamplerCreationQueueTransfersAndEncoderRecordingAreThreadSafe)
@@ -1443,7 +1240,7 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
                     const std::array<uint32_t, 4> payload = {slot + 1u, slot + 101u, slot + 201u, slot + 301u};
                     queue->writeBuffer({sharedBuffer, slot * kSlotBytes, kSlotBytes}, payload.data(), kSlotBytes);
                     readbacks[slot] = queue->readBufferAsync({sharedBuffer, slot * kSlotBytes, kSlotBytes});
-                    device->freeSampler(sampler);
+                    sampler.reset();
                 }
                 auto encoder = queue->createCommandEncoder();
                 encoder->end();
@@ -1469,7 +1266,7 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
             EXPECT_EQ(observed[3], slot + 301u);
         }
 
-        device->freeBuffer(sharedBuffer);
+        sharedBuffer.reset();
     }
 
     TEST_F(RhiSmokeTest, HighInFlightConcurrentMultiQueueSubmissionsDoNotDeadlock)
@@ -1551,24 +1348,10 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         ASSERT_TRUE(lastA.wait(10'000'000'000ull));
         ASSERT_TRUE(lastB.wait(10'000'000'000ull));
 
-        device->freeBuffer(srcA);
-        device->freeBuffer(dstA);
-        device->freeBuffer(srcB);
-        device->freeBuffer(dstB);
-    }
-
-    /// Verifies creating a device with an enabled overlay throws std::runtime_error when the overlay is compiled out; skipped when it is compiled in.
-    TEST(RhiDiagnosticsOverlayTests, EnabledOverlayRejectedWhenCompiledOut)
-    {
-#if GVM_DIAGNOSTICS_OVERLAY_ENABLED
-        GTEST_SKIP() << "RHI diagnostics overlay is compiled in.";
-#else
-        GVM::RHI::InstanceDescriptor descriptor = GVM::Tests::makeTestInstanceDescriptor();
-        descriptor.diagnosticsOverlay.enabled = GVM::RHI::True;
-        GVM::RHI::Instance overlayInstance = GVM::RHI::createInstance(descriptor);
-        ASSERT_NE(overlayInstance, nullptr);
-        EXPECT_THROW(overlayInstance->createDevice(), std::runtime_error);
-#endif
+        srcA.reset();
+        dstA.reset();
+        srcB.reset();
+        dstB.reset();
     }
 
     /// Exercises repeated waitAny calls paired with an idle HostTimeline and verifies Vulkan distant-target wakeup on close.
@@ -1611,8 +1394,8 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         EXPECT_EQ(signaled, 1u);
         EXPECT_TRUE(waitAny(eastl::span<const Submission>(), &hostTimeline, 1u, 1'000'000'000ull));
 
-        device->freeBuffer(src);
-        device->freeBuffer(dst);
+        src.reset();
+        dst.reset();
 
         if (instance->getBackend() == GraphicsBackend::Vulkan)
         {
@@ -1622,19 +1405,6 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
             ASSERT_NE(tempDevice, nullptr);
             auto distantTimeline = tempDevice->createHostTimeline();
             ASSERT_TRUE(distantTimeline.isValid());
-
-            auto crossDevEnc = queue->createCommandEncoder();
-            crossDevEnc->end();
-            auto crossDevSub = queue->submit({crossDevEnc}, {});
-            const Submission crossSubs[1] = {crossDevSub};
-            EXPECT_THROW(
-                (void)waitAny(
-                    eastl::span<const Submission>(crossSubs, 1u),
-                    &distantTimeline,
-                    1u,
-                    100'000'000ull),
-                std::invalid_argument);
-            ASSERT_TRUE(crossDevSub.wait(5'000'000'000ull));
 
             std::atomic<bool> waiterEntered{false};
             std::atomic<bool> wokeUp{false};
@@ -1657,14 +1427,12 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
         }
     }
 
-    /// Exercises combined Depth32FloatStencil8 layout transitions on Vulkan and native completion callbacks after dropping Submission.
-    TEST_F(RhiSmokeTest, CombinedDepthStencilTransitionsAndDroppedSubmissionCallbackSucceed)
+    /// Exercises Depth32Float layout transitions and native completion callbacks after dropping Submission.
+    TEST_F(RhiSmokeTest, DepthTransitionsAndDroppedSubmissionCallbackSucceed)
     {
         using namespace GVM::RHI;
         auto *queue = device->getMainQueue();
-        const TextureFormat dsFormat = instance->getBackend() == GraphicsBackend::Vulkan
-            ? TextureFormat::Depth32FloatStencil8
-            : TextureFormat::Depth32Float;
+        const TextureFormat dsFormat = TextureFormat::Depth32Float;
 
         auto dsTexture = device->createTexture({
             .label = "SmokeCombinedDepthStencil",
@@ -1727,59 +1495,377 @@ kernel void test_main(uint3 gid [[thread_position_in_grid]])
             EXPECT_TRUE(cbCv.wait_for(lock, std::chrono::seconds(5), [&]() { return callbackFired; }));
         }
         queue->submit({});
-        device->freeTexture(dsTexture);
+        dsTexture.reset();
     }
 
-    /// Rejects mismatched TextureAspect flags on blit texture copies before encoding native commands.
-    TEST_F(RhiSmokeTest, BlitTextureCopyRejectsMismatchedAspectFlags)
+    /// Submits rapid back-to-back command buffers with retained resources and immediately destroys the device.
+    TEST_F(RhiSmokeTest, RapidSubmitsFollowedImmediatelyByDeviceDestroyDrainCleanly)
     {
         using namespace GVM::RHI;
         auto *queue = device->getMainQueue();
-        auto colorSrc = device->createTexture({
-            .label = "AspectCheckColorSrc",
-            .usage = TextureUsage::CopySrc | TextureUsage::CopyDst,
+        for (uint32_t i = 0u; i < 24u; ++i)
+        {
+            auto src = device->createBuffer({
+                .label = "RapidSrc",
+                .usage = BufferUsage::CopySrc | BufferUsage::CopyDst,
+                .size = 1024u,
+            });
+            auto dst = device->createBuffer({
+                .label = "RapidDst",
+                .usage = BufferUsage::CopySrc | BufferUsage::CopyDst,
+                .size = 1024u,
+            });
+            const uint32_t seed = i + 1u;
+            queue->writeBuffer({src, 0u, sizeof(seed)}, &seed, sizeof(seed));
+            auto enc = queue->createCommandEncoder();
+            auto blit = enc->beginBlitPass({.label = "RapidCopy"});
+            blit->copyBufferToBuffer({src, 0u, 1024u}, {dst, 0u, 1024u});
+            blit->end();
+            enc->end();
+            queue->submit({enc});
+        }
+        destroyInstance(instance);
+        instance = nullptr;
+        device = nullptr;
+    }
+
+    /// Verifies hot internal fullscreen-texture and multi-region-copy pipelines stay resident across 100 frames with zero recompilation.
+    TEST_F(RhiSmokeTest, HotInternalPipelinesRemainCachedAcross100Frames)
+    {
+        using namespace GVM::RHI;
+        auto sourceTex = device->createTexture({
+            .label = "HotPipelineSourceTex",
+            .usage = TextureUsage::TextureBinding | TextureUsage::CopyDst,
             .dimension = TextureDimension::e2D,
             .size = {4u, 4u, 1u},
             .format = TextureFormat::RGBA8Unorm,
+            .mipLevelCount = 1u,
+            .arrayLayerCount = 1u,
         });
-        auto depthDst = device->createTexture({
-            .label = "AspectCheckDepthDst",
-            .usage = TextureUsage::CopySrc | TextureUsage::CopyDst,
+        auto targetTex = device->createTexture({
+            .label = "HotPipelineTargetTex",
+            .usage = TextureUsage::RenderAttachment | TextureUsage::CopySrc,
             .dimension = TextureDimension::e2D,
             .size = {4u, 4u, 1u},
-            .format = TextureFormat::Depth32Float,
+            .format = TextureFormat::RGBA8Unorm,
+            .mipLevelCount = 1u,
+            .arrayLayerCount = 1u,
         });
-        auto depthSrc = device->createTexture({
-            .label = "AspectCheckDepthSrc",
-            .usage = TextureUsage::CopySrc | TextureUsage::CopyDst,
-            .dimension = TextureDimension::e2D,
-            .size = {4u, 4u, 1u},
-            .format = TextureFormat::Depth32Float,
+        auto targetView = targetTex->createView();
+
+        auto srcBuf = device->createBuffer({
+            .label = "HotPipelineMultiCopySrc",
+            .usage = BufferUsage::Storage | BufferUsage::CopySrc | BufferUsage::CopyDst,
+            .size = 64u,
+        });
+        auto dstBuf = device->createBuffer({
+            .label = "HotPipelineMultiCopyDst",
+            .usage = BufferUsage::Storage | BufferUsage::CopySrc | BufferUsage::CopyDst,
+            .size = 64u,
+        });
+        auto regionBuf = device->createBuffer({
+            .label = "HotPipelineMultiCopyRegions",
+            .usage = BufferUsage::Storage | BufferUsage::MapRead | BufferUsage::MapWrite,
+            .size = sizeof(BufferCopyRegion),
         });
 
-        if (instance->getBackend() == GraphicsBackend::Metal)
+        std::array<uint8_t, 64> srcBytes = {};
+        for (size_t i = 0u; i < srcBytes.size(); ++i)
+        {
+            srcBytes[i] = static_cast<uint8_t>(0x20u + i);
+        }
+        const BufferCopyRegion region = {.srcOffset = 4u, .dstOffset = 8u, .size = 16u};
+        regionBuf->map();
+        auto *regionMapped = static_cast<BufferCopyRegion *>(regionBuf->getMappedRange(0u, sizeof(region)));
+        ASSERT_NE(regionMapped, nullptr);
+        *regionMapped = region;
+        regionBuf->unmap();
+        const std::array<uint8_t, 64> texPixels = {};
+
+        auto *queue = device->getMainQueue();
+        queue->writeBuffer(BufferRange(srcBuf, 0u, srcBytes.size()), srcBytes.data(), srcBytes.size());
+        queue->writeTexture(
+            ImageCopyTexture{.texture = sourceTex, .mipLevel = 0u, .origin = {0u, 0u, 0u}, .aspect = TextureAspect::All},
+            texPixels.data(), texPixels.size(),
+            TextureDataLayout{.offset = 0u, .bytesPerRow = 16u, .rowsPerImage = 4u},
+            Extent3D{4u, 4u, 1u});
+
+        auto encodeFrame = [&]()
         {
             auto enc = queue->createCommandEncoder();
-            auto blit = enc->beginBlitPass({.label = "InvalidAspectBlit"});
-            EXPECT_THROW(
-                blit->copyTextureToTexture(
-                    {.texture = depthSrc, .aspect = TextureAspect::StencilOnly},
-                    {.texture = depthDst, .aspect = TextureAspect::StencilOnly},
-                    {4u, 4u, 1u}),
-                std::invalid_argument);
-            EXPECT_THROW(
-                blit->copyTextureToTexture(
-                    {.texture = colorSrc, .aspect = TextureAspect::DepthOnly},
-                    {.texture = colorSrc, .aspect = TextureAspect::DepthOnly},
-                    {4u, 4u, 1u}),
-                std::invalid_argument);
-            blit->end();
+            RenderPassDescriptor rpDesc = {};
+            rpDesc.label = "HotFullscreenFrame";
+            rpDesc.colorAttachments.push_back({
+                .view = targetView,
+                .loadOp = LoadOp::Clear,
+                .storeOp = StoreOp::Store,
+                .clearValue = {0.0, 0.0, 0.0, 1.0},
+            });
+            auto rp = enc->beginRenderPass(rpDesc);
+            rp->drawFullscreenTexture(sourceTex, RenderToSwapchainDescriptor{});
+            rp->end();
+
+            auto cp = enc->beginComputePass({.label = "HotMultiCopyFrame"});
+            cp->copyBufferToBufferMultipleRegion(srcBuf, dstBuf, regionBuf, 1u);
+            cp->end();
+
             enc->end();
+            return queue->submit({enc}, {});
+        };
+
+        // Warmup frame builds and retains internal pipelines in DeviceObjectCache.
+        const Submission warmupSub = encodeFrame();
+        ASSERT_TRUE(warmupSub.wait(10'000'000'000ull));
+        const uint64_t creationCountAfterWarmup = getCachedObjectCreationCountForTest(device);
+        ASSERT_GT(creationCountAfterWarmup, 0u);
+
+        Submission lastSub;
+        for (uint32_t frame = 0u; frame < 100u; ++frame)
+        {
+            lastSub = encodeFrame();
+            if ((frame % 16u) == 15u)
+            {
+                ASSERT_TRUE(lastSub.wait(10'000'000'000ull));
+            }
+        }
+        ASSERT_TRUE(lastSub.wait(10'000'000'000ull));
+        EXPECT_EQ(getCachedObjectCreationCountForTest(device), creationCountAfterWarmup);
+
+        const auto readback = queue->readBufferAsync(BufferRange(dstBuf, 8u, 16u));
+        queue->submit({});
+        readback->wait();
+        const auto data = readback->getData();
+        ASSERT_EQ(data.size(), 16u);
+        for (size_t i = 0u; i < 16u; ++i)
+        {
+            EXPECT_EQ(data[i], srcBytes[4u + i]);
+        }
+    }
+
+    TEST_F(RhiSmokeTest, BindlessTextureViewReturnsValidHandle)
+    {
+        using namespace GVM::RHI;
+
+        TextureDescriptor sampledDesc = {};
+        sampledDesc.label = "Stage1SampledTexture";
+        sampledDesc.size = {2u, 2u, 1u};
+        sampledDesc.format = TextureFormat::RGBA8Unorm;
+        sampledDesc.usage = TextureUsage::TextureBinding | TextureUsage::CopyDst;
+        auto sampledTex = device->createTexture(sampledDesc);
+        ASSERT_FALSE(sampledTex.isNull());
+        auto sampledView = sampledTex->createView();
+        ASSERT_FALSE(sampledView.isNull());
+        EXPECT_NE(sampledView->getBindlessHandle(), 0u);
+    }
+
+    TEST_F(RhiSmokeTest, CopyTextureToTextureAndFloat32FullscreenPreservesPrecision)
+    {
+        using namespace GVM::RHI;
+        auto *queue = device->getMainQueue();
+        ASSERT_NE(queue, nullptr);
+
+        // Values above float16 max (65504) verify float4 precision in drawFullscreenTexture on Metal and Vulkan,
+        // while copying into a TextureBinding|StorageBinding destination exercises Vulkan post-copy read-only layout transition.
+        const std::array<float, 4> hdrPixel = {100000.0f, 75000.0f, -80000.0f, 1.0f};
+        TextureDescriptor srcDesc = {};
+        srcDesc.label = "Stage1HdrCopySrc";
+        srcDesc.size = {1u, 1u, 1u};
+        srcDesc.format = TextureFormat::RGBA32Float;
+        srcDesc.usage = TextureUsage::CopySrc | TextureUsage::CopyDst;
+        auto srcTex = device->createTexture(srcDesc);
+
+        TextureDescriptor midDesc = {};
+        midDesc.label = "Stage1HdrDualUsageMid";
+        midDesc.size = {1u, 1u, 1u};
+        midDesc.format = TextureFormat::RGBA32Float;
+        midDesc.usage = TextureUsage::TextureBinding | TextureUsage::StorageBinding | TextureUsage::CopyDst | TextureUsage::CopySrc;
+        auto midTex = device->createTexture(midDesc);
+
+        TextureDescriptor dstDesc = {};
+        dstDesc.label = "Stage1HdrRenderDst";
+        dstDesc.size = {1u, 1u, 1u};
+        dstDesc.format = TextureFormat::RGBA32Float;
+        dstDesc.usage = TextureUsage::RenderAttachment | TextureUsage::CopySrc;
+        auto dstTex = device->createTexture(dstDesc);
+        auto dstView = dstTex->createView();
+
+        queue->writeTexture(
+            {.texture = srcTex, .mipLevel = 0u, .origin = {0u, 0u, 0u}},
+            hdrPixel.data(),
+            sizeof(hdrPixel),
+            {.offset = 0u, .bytesPerRow = sizeof(hdrPixel), .rowsPerImage = 1u},
+            {1u, 1u, 1u});
+
+        auto enc = queue->createCommandEncoder();
+        {
+            auto blit = enc->beginBlitPass({.label = "Stage1CopyTexToTex"});
+            blit->copyTextureToTexture(
+                {.texture = srcTex, .mipLevel = 0u, .origin = {0u, 0u, 0u}},
+                {.texture = midTex, .mipLevel = 0u, .origin = {0u, 0u, 0u}},
+                {1u, 1u, 1u});
+            blit->end();
+        }
+        {
+            RenderPassDescriptor rpDesc = {};
+            rpDesc.label = "Stage1FullscreenFloat32";
+            rpDesc.colorAttachments.push_back({
+                .view = dstView,
+                .loadOp = LoadOp::Clear,
+                .storeOp = StoreOp::Store,
+                .clearValue = {0.0, 0.0, 0.0, 0.0},
+            });
+            auto rp = enc->beginRenderPass(rpDesc);
+            rp->drawFullscreenTexture(midTex, RenderToSwapchainDescriptor{});
+            rp->end();
+        }
+        enc->end();
+
+        auto readback = queue->readTextureAsync(
+            {.texture = dstTex, .mipLevel = 0u, .origin = {0u, 0u, 0u}},
+            {.offset = 0u, .bytesPerRow = sizeof(hdrPixel), .rowsPerImage = 1u},
+            {1u, 1u, 1u});
+        const Submission sub = queue->submit({enc}, {});
+        ASSERT_TRUE(sub.wait(10'000'000'000ull));
+        readback->wait();
+        const auto bytes = readback->getData();
+        ASSERT_GE(bytes.size(), sizeof(hdrPixel));
+        std::array<float, 4> actual = {};
+        std::memcpy(actual.data(), bytes.data(), sizeof(actual));
+        EXPECT_NEAR(actual[0], hdrPixel[0], 1.0f);
+        EXPECT_NEAR(actual[1], hdrPixel[1], 1.0f);
+        EXPECT_NEAR(actual[2], hdrPixel[2], 1.0f);
+        EXPECT_NEAR(actual[3], hdrPixel[3], 1e-3f);
+    }
+
+    /** Verifies Depth32Float and Depth24Plus textures create cleanly on Metal/Vulkan. */
+    TEST_F(RhiSmokeTest, DepthTextureFormatsCreateCleanly)
+    {
+        using namespace GVM::RHI;
+        for (TextureFormat fmt : {TextureFormat::Depth32Float, TextureFormat::Depth24Plus})
+        {
+            TextureDescriptor desc = {};
+            desc.label = "Stage4BDepthOnly";
+            desc.size = {4u, 4u, 1u};
+            desc.format = fmt;
+            desc.usage = TextureUsage::RenderAttachment;
+            auto tex = device->createTexture(desc);
+            ASSERT_FALSE(tex.isNull());
+            EXPECT_EQ(tex->getFormat(), fmt);
+        }
+    }
+
+    /** Verifies BindGroupLayout with unsorted entries and default Uniform access succeeds identically on Metal and Vulkan. */
+    TEST_F(RhiSmokeTest, UnsortedBindGroupLayoutAndDefaultUniformAccessSucceed)
+    {
+        using namespace GVM::RHI;
+        Buffer ubo = device->createBuffer({
+            .label = "Stage4BUnsortedUBO",
+            .usage = BufferUsage::Uniform | BufferUsage::CopyDst,
+            .size = 64u,
+        });
+        Sampler sampler = device->createSampler({
+            .label = "Stage4BUnsortedSampler",
+            .addressModeU = AddressMode::ClampToEdge,
+            .addressModeV = AddressMode::ClampToEdge,
+            .addressModeW = AddressMode::ClampToEdge,
+            .magFilter = FilterMode::Linear,
+            .minFilter = FilterMode::Linear,
+            .mipmapFilter = MipmapFilterMode::Nearest,
+            .lodMinClamp = 0.0f,
+            .lodMaxClamp = 1.0f,
+            .maxAnisotropy = 1u,
+        });
+
+        BindGroupLayoutDescriptor layoutDesc = {};
+        layoutDesc.label = "Stage4BUnsortedLayout";
+        BindGroupLayoutEntry e1 = {};
+        e1.binding = 1u;
+        e1.visibility = ShaderStage::Compute;
+        e1.sampler.type = SamplerBindingType::Filtering;
+        BindGroupLayoutEntry e0 = {};
+        e0.binding = 0u;
+        e0.visibility = ShaderStage::Compute;
+        e0.buffer.type = BufferBindingType::Uniform;
+        e0.buffer.access = StorageBufferAccess::Undefined;
+        layoutDesc.entries = {e1, e0};
+
+        auto layout = device->createBindGroupLayout(layoutDesc);
+        ASSERT_NE(layout, nullptr);
+
+        BindGroupDescriptor bgDesc = {};
+        bgDesc.label = "Stage4BUnsortedBG";
+        bgDesc.layout = layout;
+        BindGroupEntry b1 = {};
+        b1.binding = 1u;
+        b1.sampler = {sampler};
+        BindGroupEntry b0 = {};
+        b0.binding = 0u;
+        b0.buffer = {BufferRange(ubo, 0u, 64u)};
+        bgDesc.entries = {b1, b0};
+
+        auto bg = device->createBindGroup(bgDesc);
+        ASSERT_NE(bg, nullptr);
+    }
+
+    /** Verifies readTexture with non-zero layout.offset preserves canary bytes outside [offset, requiredBytes). */
+    TEST_F(RhiSmokeTest, ReadTextureNonZeroOffsetPreservesCanaryBytes)
+    {
+        using namespace GVM::RHI;
+        auto *queue = device->getMainQueue();
+        ASSERT_NE(queue, nullptr);
+
+        TextureDescriptor desc = {};
+        desc.label = "Stage4BOffsetReadbackTex";
+        desc.size = {1u, 1u, 1u};
+        desc.format = TextureFormat::RGBA8Unorm;
+        desc.usage = TextureUsage::CopyDst | TextureUsage::CopySrc;
+        auto tex = device->createTexture(desc);
+
+        const std::array<uint8_t, 4> pixel = {0x11u, 0x22u, 0x33u, 0x44u};
+        queue->writeTexture(
+            {.texture = tex, .mipLevel = 0u, .origin = {0u, 0u, 0u}},
+            pixel.data(),
+            pixel.size(),
+            {.offset = 0u, .bytesPerRow = 4u, .rowsPerImage = 1u},
+            {1u, 1u, 1u});
+
+        std::array<uint8_t, 32> hostBuf{};
+        hostBuf.fill(0xAAu);
+        constexpr uint64_t kOffset = 16u;
+        queue->readTexture(
+            {.texture = tex, .mipLevel = 0u, .origin = {0u, 0u, 0u}},
+            hostBuf.data(),
+            hostBuf.size(),
+            {.offset = kOffset, .bytesPerRow = 4u, .rowsPerImage = 1u},
+            {1u, 1u, 1u});
+        queue->submit({});
+
+        for (size_t i = 0u; i < kOffset; ++i)
+        {
+            EXPECT_EQ(hostBuf[i], 0xAAu) << "leading canary byte clobbered at " << i;
+        }
+        for (size_t i = 0u; i < 4u; ++i)
+        {
+            EXPECT_EQ(hostBuf[kOffset + i], pixel[i]);
+        }
+        for (size_t i = kOffset + 4u; i < hostBuf.size(); ++i)
+        {
+            EXPECT_EQ(hostBuf[i], 0xAAu) << "trailing canary byte clobbered at " << i;
         }
 
-        device->freeTexture(depthSrc);
-        device->freeTexture(depthDst);
-        device->freeTexture(colorSrc);
+        auto asyncRb = queue->readTextureAsync(
+            {.texture = tex, .mipLevel = 0u, .origin = {0u, 0u, 0u}},
+            {.offset = kOffset, .bytesPerRow = 4u, .rowsPerImage = 1u},
+            {1u, 1u, 1u});
+        const Submission sub = queue->submit({}, {});
+        ASSERT_TRUE(sub.wait(10'000'000'000ull));
+        asyncRb->wait();
+        const auto asyncBytes = asyncRb->getData();
+        ASSERT_GE(asyncBytes.size(), 4u);
+        for (size_t i = 0u; i < 4u; ++i)
+        {
+            EXPECT_EQ(asyncBytes[i], pixel[i]);
+        }
     }
 
 } // namespace

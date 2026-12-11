@@ -1,19 +1,26 @@
 #pragma once
-#include <CodeGen/AbstractTypeConvertor.hpp>
+
+#include <optional>
+#include <string>
+#include <vector>
+
 namespace UGLC::CodeGen::CPP
 {
-
-    class CPPTypeConvertor final : public AbstractTypeConvertor
+    /** Maps UGL DSL type spellings to host C++ / GVM RHI type spellings. */
+    class CPPTypeConvertor final
     {
     public:
-        /** Selects texture-view handles when emitting constructor Args rather than host texture allocations. */
-        explicit CPPTypeConvertor(bool argumentResources = false) : mArgumentResources(argumentResources) {}
-        virtual std::string convertType(const std::string &canonicalName, const std::vector<std::string> &templateArgs) const override;
-        virtual bool checkShouldIgnoreTemplateParams(const std::string &canonicalName) const override;
-        virtual bool checkShouldIgnoreUsingDecl(const std::string &canonicalName) const override;
+        /** Selects texture-view handles when emitting BindGroup or constructor Args fields rather than host texture allocations. */
+        explicit CPPTypeConvertor(bool viewHandles = false) : mViewHandles(viewHandles) {}
+
+        std::string convertType(const std::string &canonicalName, const std::vector<std::string> &templateArgs) const;
+        bool checkShouldIgnoreTemplateParams(const std::string &canonicalName) const;
+        bool checkShouldIgnoreUsingDecl(const std::string &canonicalName) const;
 
     private:
-        bool mArgumentResources = false;
+        bool mViewHandles = false;
     };
 
+    /** Maps a vertex input attribute canonical type spelling to a GVM::RHI::VertexFormat enumerator, or sets errorOut on failure. */
+    std::optional<std::string> resolveHostVertexFormatExpr(const std::string &canonicalName, std::string &errorOut);
 } // namespace UGLC::CodeGen::CPP

@@ -63,27 +63,8 @@ export function getProfile(sourceDir, profileName = getDefaultProfileName()) {
         GVM_SANITIZERS: 'address,undefined'
       },
       environment: {
-        ASAN_OPTIONS: 'halt_on_error=0:print_stacktrace=1',
-        UBSAN_OPTIONS: `halt_on_error=0:print_stacktrace=1:suppressions=${path.join(sourceDir, 'tests', 'sanitizers', 'ubsan.supp')}`
-      }
-    },
-    'macos-overlay-off': {
-      name: 'macos-overlay-off',
-      generator: 'Unix Makefiles',
-      binaryDir: path.join(sourceDir, 'build', 'macos-tests-overlay-off-make'),
-      buildType: 'Debug',
-      buildJobs: 4,
-      cmakeCache: {
-        CPM_USE_LOCAL_PACKAGES: 'ON',
-        GVM_BUILD_SAMPLES: 'OFF',
-        GVM_BUILD_TESTS: 'ON',
-        GVM_BUILD_TESTS_UNIT: 'ON',
-        GVM_BUILD_TESTS_RHI: 'ON',
-        GVM_BUILD_TESTS_DSL: 'ON',
-        GVM_BUILD_TESTS_RENDER: 'ON',
-        GVM_BUILD_UGLC: 'ON',
-        GVM_ENABLE_UPSTREAM_MARL: 'ON',
-        GVM_RHI_ENABLE_DIAGNOSTICS_OVERLAY: 'OFF'
+        ASAN_OPTIONS: 'halt_on_error=1:print_stacktrace=1',
+        UBSAN_OPTIONS: `halt_on_error=1:print_stacktrace=1:suppressions=${path.join(sourceDir, 'tests', 'sanitizers', 'ubsan.supp')}`
       }
     },
     'macos-cpu-probes': {
@@ -129,7 +110,7 @@ export function getProfile(sourceDir, profileName = getDefaultProfileName()) {
         GVM_SANITIZERS: 'thread'
       },
       environment: {
-        TSAN_OPTIONS: `halt_on_error=0:print_stacktrace=1:suppressions=${path.join(sourceDir, 'tests', 'sanitizers', 'tsan.supp')}`
+        TSAN_OPTIONS: `halt_on_error=1:print_stacktrace=1:suppressions=${path.join(sourceDir, 'tests', 'sanitizers', 'tsan.supp')}`
       }
     },
     'windows-debug': {
@@ -152,25 +133,6 @@ export function getProfile(sourceDir, profileName = getDefaultProfileName()) {
         GVM_BUILD_TESTS_RENDER: 'ON',
         GVM_BUILD_UGLC: 'ON',
         GVM_ENABLE_UPSTREAM_MARL: 'ON'
-      }
-    },
-    'windows-overlay-off': {
-      name: 'windows-overlay-off',
-      generator: 'Ninja',
-      binaryDir: path.join(sourceDir, 'build', 'windows-tests-overlay-off-ninja'),
-      buildType: 'Debug',
-      buildJobs: 8,
-      cmakeCache: {
-        CPM_USE_LOCAL_PACKAGES: 'ON',
-        GVM_BUILD_SAMPLES: 'OFF',
-        GVM_BUILD_TESTS: 'ON',
-        GVM_BUILD_TESTS_UNIT: 'ON',
-        GVM_BUILD_TESTS_RHI: 'ON',
-        GVM_BUILD_TESTS_DSL: 'ON',
-        GVM_BUILD_TESTS_RENDER: 'ON',
-        GVM_BUILD_UGLC: 'ON',
-        GVM_ENABLE_UPSTREAM_MARL: 'ON',
-        GVM_RHI_ENABLE_DIAGNOSTICS_OVERLAY: 'OFF'
       }
     },
     'windows-cpu-probes': {

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "VKCommon.hpp"
-#include "VKDefines.hpp"
 #include <EASTL/vector.h>
 
 namespace GVM::RHI::Vulkan
@@ -16,7 +15,7 @@ namespace GVM::RHI::Vulkan
     };
 
     /** Owns the device-wide persistent set of typed image and sampler descriptor arrays shared by every Args pipeline layout. */
-    class VKArgumentTable final : public RefCountedObject
+    class GVM_RHI_TEST_API VKArgumentTable final : public RefCountedObject
     {
     public:
         /** Fixed set-zero bindings, one per Args resource kind, matching the bindings UGLC assigns to each kind. */
@@ -24,8 +23,12 @@ namespace GVM::RHI::Vulkan
         static constexpr uint32_t StorageImageBinding = 1u;
         static constexpr uint32_t SamplerBinding = 2u;
 
+        /** Releases the native descriptor pool and set layout. */
+        ~VKArgumentTable() override;
         /** Creates the fixed per-kind bindings once for the device lifetime, within cached device limits. */
         void init(VKDevice &device);
+        /** Destroys native Vulkan descriptor pool and layout. */
+        void destroyNative() noexcept;
         /** Returns the persistent native set layout used at set zero in an Args pipeline. */
         vk::DescriptorSetLayout getLayout() const { return mLayout.get(); }
         /** Returns the persistent descriptor set; command snapshots retain every slot they can access. */

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "GVMExport.hpp"
+
 #include <EASTL/functional.h>
 #include <EASTL/shared_ptr.h>
 #include <EASTL/span.h>
@@ -8,10 +10,10 @@
 
 namespace GVM::RHI
 {
-    class DeviceImpl;
-    class QueueImpl;
-    class Submission;
-    class HostTimeline;
+    class GVM_RHI_API DeviceImpl;
+    class GVM_RHI_API QueueImpl;
+    class GVM_RHI_API Submission;
+    class GVM_RHI_API HostTimeline;
 
     namespace Private
     {
@@ -22,10 +24,14 @@ namespace GVM::RHI
     }
 
     /// Host-driven 64-bit monotonic timeline usable with RHI::waitAny across all platforms without OS-specific APIs.
-    class HostTimeline final
+    class GVM_RHI_API HostTimeline final
     {
     public:
         HostTimeline();
+        HostTimeline(const HostTimeline &) = default;
+        HostTimeline(HostTimeline &&) noexcept = default;
+        HostTimeline &operator=(const HostTimeline &) = default;
+        HostTimeline &operator=(HostTimeline &&) noexcept = default;
         ~HostTimeline();
         [[nodiscard]]
         bool isValid() const noexcept;
@@ -44,11 +50,15 @@ namespace GVM::RHI
 
     /// Retains completion of one accepted GPU submission without exposing queues or native synchronization.
     /// Copies share completion state, which remains queryable after queue and device teardown.
-    class Submission final
+    class GVM_RHI_API Submission final
     {
     public:
         /// Creates an unbound handle; querying it or using it as a dependency is an error.
         Submission();
+        Submission(const Submission &) = default;
+        Submission(Submission &&) noexcept = default;
+        Submission &operator=(const Submission &) = default;
+        Submission &operator=(Submission &&) noexcept = default;
         /// Releases this handle without waiting for GPU completion.
         ~Submission();
         /// Reports whether this handle is bound to accepted GPU work.
@@ -59,9 +69,9 @@ namespace GVM::RHI
         /// Returns the monotonic per-queue serial associated with this submission.
         [[nodiscard]]
         uint64_t timelineValue() const;
-        /// Reports successful completion without waiting; GPU failures throw DeviceLostError.
+        /// Reports successful completion without waiting; GPU failures abort via GVM_FATAL.
         bool isComplete() const;
-        /// Waits at a host boundary; returns false on timeout and throws on GPU failure.
+        /// Waits at a host boundary; returns false on timeout and aborts via GVM_FATAL on GPU failure.
         bool wait(uint64_t timeoutNanoseconds = std::numeric_limits<uint64_t>::max()) const;
         /// Reports whether the backend pushes completion callbacks natively without host wait threads.
         [[nodiscard]]
@@ -78,7 +88,7 @@ namespace GVM::RHI
     };
 
     /// Waits until at least one submission in submissions completes, hostTimeline reaches hostTargetValue, or timeout expires.
-    bool waitAny(
+    GVM_RHI_API bool waitAny(
         eastl::span<const Submission> submissions,
         const HostTimeline *hostTimeline = nullptr,
         uint64_t hostTargetValue = 0,

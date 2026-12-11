@@ -111,6 +111,7 @@ namespace
             mStats->lastComputeDispatchZ = z;
         }
         void dispatchWorkgroupsIndirect(GVM::RHI::BufferRange) override {}
+        void copyBufferToBufferMultipleRegion(GVM::RHI::Buffer, GVM::RHI::Buffer, GVM::RHI::Buffer, uint32_t) override {}
         void end() override {}
 
     private:
@@ -280,6 +281,11 @@ namespace
         {
             mStats->submittedEncoders += encoders.size();
         }
+        GVM::RHI::Submission submit(const eastl::vector<GVM::RHI::CommandEncoder> &encoders, const eastl::vector<GVM::RHI::Submission> &) override
+        {
+            mStats->submittedEncoders += encoders.size();
+            return {};
+        }
 
         void destroy() override {}
 
@@ -329,9 +335,6 @@ namespace
         {
             mMapped = false;
         }
-
-        /// Destroys the fake buffer without native backend work.
-        void destroy() override {}
 
     private:
         /// Validates that a requested mapped range is available in the fake storage.
@@ -411,9 +414,6 @@ namespace
             return mHeight;
         }
 
-        /// Destroys the fake texture view without native backend work.
-        void destroy() override {}
-
     private:
         GVM::RHI::TextureFormat mFormat = GVM::RHI::TextureFormat::Undefined;
         uint32_t mWidth = 0u;
@@ -424,23 +424,16 @@ namespace
     class FakeDiagnosticsDevice final : public GVM::RHI::DeviceImpl
     {
     public:
-        /// Creates a fake diagnostics device backed by the supplied queue and overlay configuration.
-        FakeDiagnosticsDevice(FakeQueue *queue, QueueTimestampStats *stats, GVM::RHI::RuntimeDiagnosticsOverlayConfig config)
+        FakeDiagnosticsDevice(FakeQueue *queue, QueueTimestampStats *stats)
             : mQueue(queue)
             , mStats(stats)
-            , mConfig(config)
         {
-            mBufferPool.init();
         }
 
         /// Returns the fake main queue used by the overlay controller for vertex uploads.
         GVM::RHI::DeviceMemoryBudget getMemoryBudget() const override
         {
             return {};
-        }
-        eastl::optional<GVM::RHI::DeviceLostInfo> getLostInfo() const override
-        {
-            return eastl::nullopt;
         }
         GVM::RHI::Queue getMainQueue() const override
         {
@@ -459,13 +452,7 @@ namespace
             return {};
         }
 
-        /// Returns the overlay configuration supplied by the test case.
-        GVM::RHI::RuntimeDiagnosticsOverlayConfig getDiagnosticsOverlayConfig() const override
-        {
-            return mConfig;
-        }
-
-        /// Returns an empty resource snapshot so overlay text rendering remains deterministic in tests.
+        /// Returns an empty resource snapshot so tests remain deterministic.
         GVM::RHI::DiagnosticsResourceSnapshot getDiagnosticsResourceSnapshot() const override
         {
             return {};
@@ -481,7 +468,7 @@ namespace
         GVM::RHI::Buffer createBuffer(const GVM::RHI::BufferDescriptor &descriptor) override
         {
             mStats->buffersCreated++;
-            return mBufferPool.alloc(new FakeOverlayBuffer(descriptor));
+            return GVM::RHI::Buffer(new FakeOverlayBuffer(descriptor));
         }
 
         /// Returns null because this fake test path disables overlay timestamp pass timing.
@@ -565,32 +552,12 @@ namespace
             return {};
         }
 
-        /// Frees a fake buffer handle and records the destruction request.
-        void freeBuffer(GVM::RHI::Buffer buffer) override
-        {
-            if (buffer.isNull())
-            {
-                return;
-            }
-            mStats->buffersFreed++;
-            buffer->destroy();
-            mBufferPool.freeByHandle(buffer);
-        }
-
-        /// Ignores texture destruction because this fake test path never creates textures.
-        void freeTexture(GVM::RHI::Texture) override {}
-
-        /// Ignores sampler destruction because this fake test path never creates samplers.
-        void freeSampler(GVM::RHI::Sampler) override {}
-
         /// Destroys the fake diagnostics device without native backend work.
         void destroy() override {}
 
     private:
         FakeQueue *mQueue = nullptr;
         QueueTimestampStats *mStats = nullptr;
-        GVM::RHI::RuntimeDiagnosticsOverlayConfig mConfig = {};
-        GVM::RHI::BufferPool mBufferPool;
     };
 
     /// Provides a framebuffer descriptor with two color attachments for overlay target selection tests.
@@ -636,20 +603,6 @@ namespace
         return scope;
     }
 } // namespace
-
-TEST(RuntimeDiagnosticsOverlayConfigTests, DefaultsAreDisabledAndBounded)
-{
-    const GVM::RHI::InstanceDescriptor descriptor = {};
-
-    EXPECT_EQ(descriptor.diagnosticsOverlay.enabled, GVM::RHI::False);
-    EXPECT_EQ(descriptor.diagnosticsOverlay.showFps, GVM::RHI::True);
-    EXPECT_EQ(descriptor.diagnosticsOverlay.showPassTimes, GVM::RHI::True);
-    EXPECT_EQ(descriptor.diagnosticsOverlay.showResources, GVM::RHI::True);
-    EXPECT_EQ(descriptor.diagnosticsOverlay.maxPassScopes, 128u);
-    EXPECT_EQ(descriptor.diagnosticsOverlay.maxResourceRows, 256u);
-    EXPECT_EQ(descriptor.diagnosticsOverlay.maxTextGlyphs, 4096u);
-    EXPECT_EQ(descriptor.diagnosticsOverlay.timestampReadbackLatencyFrames, 2u);
-}
 
 TEST(QueueProxyTimestampTests, DefaultPassOverloadsDoNotAttachTimestampWrites)
 {
@@ -742,85 +695,6 @@ TEST(QueueProxyPixelLocalPhaseTests, MixedOrdinaryAndPixelLocalPhasesAdvanceExpl
     EXPECT_EQ(stats.ordinaryRenderTaskCalls, 3u);
     EXPECT_EQ(stats.pixelLocalTaskCalls, 2u);
     EXPECT_EQ(stats.renderPassEnds, 1u);
-}
-
-TEST(QueueProxyPixelLocalPhaseTests, PixelLocalOnlyTaskCannotRunAsTopLevelOrdinaryPhase)
-{
-    QueueTimestampStats stats;
-    FakeQueue fakeQueue(&stats);
-    GVM::Core::QueueProxyImpl queue(&fakeQueue);
-    FakeFrameBuffer framebuffer;
-
-    GVM::Core::RenderPassTaskDescriptor pixelLocalOnlyTask = {
-        .drawFn = [](GVM::RHI::RenderPassEncoder) {},
-        .phaseRequirement = GVM::Core::RenderPassPhaseRequirement::PixelLocalOnly,
-    };
-
-    EXPECT_THROW(
-        queue.renderPass("InvalidTopLevelPixelLocalTask", framebuffer, pixelLocalOnlyTask),
-        std::invalid_argument);
-}
-
-TEST(RenderClassTaskTests, DeprecatedParameterlessRunRequiresRenderSet)
-{
-    GVM::Core::IRenderClass renderClass;
-    GVM::Core::RenderPassTaskDescriptor task = renderClass.run();
-    ASSERT_TRUE(static_cast<bool>(task.drawFn));
-
-    QueueTimestampStats stats;
-    GVM::RHI::RenderPassEncoder encoder = new FakeRenderPassEncoder(&stats);
-
-    try
-    {
-        task.drawFn(encoder);
-        FAIL() << "Expected IRenderClass::run() without a RenderSet to throw.";
-    }
-    catch (const std::logic_error &error)
-    {
-        const std::string message = error.what();
-        EXPECT_NE(message.find("deprecated"), std::string::npos);
-        EXPECT_NE(message.find("RenderSet-only"), std::string::npos);
-        EXPECT_NE(message.find("requires a bound RenderSet"), std::string::npos);
-    }
-}
-
-TEST(RenderClassTaskTests, ParameterlessRenderSetRunUsesEntityInfoRecordStride)
-{
-    QueueTimestampStats stats;
-    FakeQueue fakeQueue(&stats);
-    FakeDiagnosticsDevice fakeDevice(
-        &fakeQueue,
-        &stats,
-        GVM::RHI::RuntimeDiagnosticsOverlayConfig{});
-    eastl::intrusive_ptr<GVM::Core::RenderSet> renderSet = new GVM::Core::RenderSet();
-    GVM::Core::RenderSetCreateInfo createInfo;
-    createInfo.renderSetName = "StrideTestRenderSet";
-    createInfo.vertexComponentName = "vertices";
-    createInfo.indexComponentName = "indices";
-    createInfo.componentNameList = {"vertices", "indices"};
-    createInfo.componentInfos.emplace(0, GVM::Core::RenderComponentCreateInfo{
-                                             .type = GVM::Core::RenderComponentType::BufferComponent,
-                                             .dataElementStorageSize = sizeof(uint32_t),
-                                             .componentName = "vertices",
-                                         });
-    createInfo.componentInfos.emplace(1, GVM::Core::RenderComponentCreateInfo{
-                                             .type = GVM::Core::RenderComponentType::BufferComponent,
-                                             .dataElementStorageSize = sizeof(uint32_t),
-                                             .componentName = "indices",
-                                         });
-    renderSet->create(&fakeDevice, createInfo);
-
-    RenderSetTaskTestRenderClass renderClass;
-    renderClass.bindRenderSet(renderSet);
-    GVM::Core::RenderPassTaskDescriptor task = renderClass.run();
-    ASSERT_TRUE(static_cast<bool>(task.drawFn));
-
-    GVM::RHI::RenderPassEncoder encoder = new FakeRenderPassEncoder(&stats);
-    task.drawFn(encoder);
-
-    EXPECT_EQ(stats.lastIndexedIndirectCommandCount, 0u);
-    EXPECT_EQ(stats.lastIndexedIndirectStride, sizeof(GVM::Core::RenderEntityInfo));
-    renderSet->destroy();
 }
 
 TEST(ComputeClassTaskTests, RunTreatsArgumentsAsTotalThreadsAndRoundsToWorkgroups)

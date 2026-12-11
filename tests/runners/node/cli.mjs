@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { describeTestCase } from './test-case-catalog.mjs';
 import { getDefaultProfileName, getProfile } from './test-config.mjs';
 import { getTestRegistry, getTestSelection } from './test-registry.mjs';
-import { inspectGoogleTestReport, validateUglirSelection } from './execution-contract.mjs';
+import { detectSanitizerDiagnostics, inspectGoogleTestReport, validateUglirSelection } from './execution-contract.mjs';
 import { captureCompilerEvidence } from '../shared/compiler-evidence.mjs';
 import { ReportRedactor } from '../shared/report-redaction.mjs';
 
@@ -21,25 +21,7 @@ const scriptPath = fileURLToPath(import.meta.url);
 const scriptDir = path.dirname(scriptPath);
 const sourceDir = path.resolve(scriptDir, '..', '..', '..');
 let activeRedactor = new ReportRedactor(sourceDir, '');
-const renderFeatureLegacyTarget = 'gvm_dsl_render_feature_tests';
-const renderFeatureExperimentalTarget = 'gvm_dsl_uglir_render_feature_tests';
-const renderFeatureReadbackCases = [
-  'Render Case 01 - Procedural Triangle',
-  'Render Case 02 - Buffered Triangle',
-  'Render Case 03 - Textured Triangle',
-  'Render Case 04 - Multi-pass Cube',
-  'Render Case 05 - Instanced Triangle Swarm',
-  'Render Case 06 - Fullscreen Gradient',
-  'Render Case 07 - Compute Pattern Present',
-  'Render Case 08 - Offscreen Post Process',
-  'Render Case 09 - Pixel Local Deferred Lighting'
-];
-const renderFeatureReadbackThresholds = {
-  meanAbsRgb: 2.0,
-  p99AbsRgb: 16,
-  largeChannelError: 32,
-  largeChannelErrorPixelRatio: 0.005
-};
+const renderFeatureTarget = 'gvm_dsl_render_feature_tests';
 
 function parseArgs(argv) {
   const [, , command, ...rest] = argv;
@@ -73,37 +55,6 @@ function parseBooleanOption(value, defaultValue) {
     return false;
   }
   return defaultValue;
-}
-
-/** Reads one raw CMake cache value from a configured build directory when the cache already exists. */
-async function readCMakeCacheValue(buildDir, key) {
-  if (!buildDir) {
-    return '';
-  }
-
-  const cachePath = path.join(buildDir, 'CMakeCache.txt');
-  let content = '';
-  try {
-    content = await fs.readFile(cachePath, 'utf8');
-  } catch {
-    return '';
-  }
-
-  const prefix = `${key}:`;
-  for (const line of content.split(/\r?\n/u)) {
-    if (!line.startsWith(prefix)) {
-      continue;
-    }
-    const equalsAt = line.indexOf('=');
-    return equalsAt >= 0 ? line.slice(equalsAt + 1).trim() : '';
-  }
-  return '';
-}
-
-/** Returns true when an existing build directory was configured with the UGLIR pipeline enabled. */
-async function isLegacyBuildDir(buildDir) {
-  const value = (await readCMakeCacheValue(buildDir, 'UGLC_ENABLE_LEGACY')).toUpperCase();
-  return value === 'ON' || value === 'TRUE' || value === '1';
 }
 
 function normalizeBackendOption(value) {
@@ -243,221 +194,6 @@ async function copyDirectoryIfExists(sourcePath, destinationPath) {
   }
   copiedFiles.sort();
   return copiedFiles;
-}
-
-/** Returns the same file stem produced by the C++ render feature readback artifact writer. */
-function sanitizeRenderReadbackStem(value) {
-  return String(value).split('').map((ch) => /[a-zA-Z0-9]/u.test(ch) ? ch : '_').join('');
-}
-
-/** Adds the legacy render-feature target when a temporary experimental readback comparison needs it. */
-function ensureRenderFeatureReadbackBaseline(selection, registry) {
-  const hasExperimentalRenderFeature = selection.some((entry) => entry.target === renderFeatureExperimentalTarget);
-  const hasLegacyRenderFeature = selection.some((entry) => entry.target === renderFeatureLegacyTarget);
-  if (!hasExperimentalRenderFeature || hasLegacyRenderFeature) {
-    return selection;
-  }
-
-  const legacyEntry = registry.find((entry) => entry.target === renderFeatureLegacyTarget);
-  if (!legacyEntry) {
-    return selection;
-  }
-
-  const experimentalIndex = selection.findIndex((entry) => entry.target === renderFeatureExperimentalTarget);
-  const nextSelection = [...selection];
-  nextSelection.splice(experimentalIndex < 0 ? 0 : experimentalIndex, 0, legacyEntry);
-  return nextSelection;
-}
-
-/** Returns one artifact path for a render-feature readback case and target. */
-function getRenderReadbackArtifactPath(runDir, target, caseName, extension) {
-  const stem = sanitizeRenderReadbackStem(caseName);
-  return path.join(runDir, 'artifacts', target, `${stem}_final.${extension}`);
-}
-
-/** Loads one render-feature readback image and its JSON metadata from a test target artifact directory. */
-async function loadRenderReadbackArtifact(runDir, target, caseName) {
-  const rgbaPath = getRenderReadbackArtifactPath(runDir, target, caseName, 'rgba');
-  const jsonPath = getRenderReadbackArtifactPath(runDir, target, caseName, 'json');
-  const [pixels, metadata] = await Promise.all([
-    fs.readFile(rgbaPath),
-    loadJson(jsonPath)
-  ]);
-  return { rgbaPath, jsonPath, pixels, metadata };
-}
-
-/** Calculates byte-level RGB difference metrics between two same-sized RGBA8 readbacks. */
-function compareRenderReadbackPixels(legacyPixels, experimentalPixels) {
-  const pixelCount = Math.floor(legacyPixels.length / 4);
-  const channelErrors = [];
-  let totalAbsError = 0;
-  let largeErrorPixels = 0;
-  let maxAbsError = 0;
-
-  for (let pixelIndex = 0; pixelIndex < pixelCount; pixelIndex += 1) {
-    const byteIndex = pixelIndex * 4;
-    let pixelHasLargeError = false;
-    for (let channel = 0; channel < 3; channel += 1) {
-      const error = Math.abs(Number(legacyPixels[byteIndex + channel]) - Number(experimentalPixels[byteIndex + channel]));
-      channelErrors.push(error);
-      totalAbsError += error;
-      maxAbsError = Math.max(maxAbsError, error);
-      if (error > renderFeatureReadbackThresholds.largeChannelError) {
-        pixelHasLargeError = true;
-      }
-    }
-    if (pixelHasLargeError) {
-      largeErrorPixels += 1;
-    }
-  }
-
-  channelErrors.sort((left, right) => left - right);
-  const p99Index = channelErrors.length === 0 ? 0 : Math.min(channelErrors.length - 1, Math.floor(channelErrors.length * 0.99));
-  return {
-    pixelCount,
-    meanAbsRgb: channelErrors.length === 0 ? 0 : totalAbsError / channelErrors.length,
-    p99AbsRgb: channelErrors.length === 0 ? 0 : channelErrors[p99Index],
-    maxAbsRgb: maxAbsError,
-    largeChannelErrorPixels: largeErrorPixels,
-    largeChannelErrorPixelRatio: pixelCount === 0 ? 0 : largeErrorPixels / pixelCount
-  };
-}
-
-/** Returns human-readable parity failures for one render-feature readback comparison. */
-function validateRenderReadbackComparison(legacy, experimental, metrics) {
-  const failures = [];
-  if (legacy.metadata.width !== experimental.metadata.width || legacy.metadata.height !== experimental.metadata.height) {
-    failures.push(`Readback dimensions differ: legacy=${legacy.metadata.width}x${legacy.metadata.height}, experimental=${experimental.metadata.width}x${experimental.metadata.height}.`);
-  }
-  if (legacy.pixels.length !== experimental.pixels.length) {
-    failures.push(`Readback byte counts differ: legacy=${legacy.pixels.length}, experimental=${experimental.pixels.length}.`);
-  }
-  if (metrics.meanAbsRgb > renderFeatureReadbackThresholds.meanAbsRgb) {
-    failures.push(`Mean RGB absolute error ${metrics.meanAbsRgb.toFixed(4)} exceeds ${renderFeatureReadbackThresholds.meanAbsRgb}.`);
-  }
-  if (metrics.p99AbsRgb > renderFeatureReadbackThresholds.p99AbsRgb) {
-    failures.push(`P99 RGB absolute error ${metrics.p99AbsRgb} exceeds ${renderFeatureReadbackThresholds.p99AbsRgb}.`);
-  }
-  if (metrics.largeChannelErrorPixelRatio > renderFeatureReadbackThresholds.largeChannelErrorPixelRatio) {
-    failures.push(`Large-error pixel ratio ${metrics.largeChannelErrorPixelRatio.toFixed(6)} exceeds ${renderFeatureReadbackThresholds.largeChannelErrorPixelRatio}.`);
-  }
-
-  const legacyNearBlackRatio = Number(legacy.metadata.nearBlackRatio ?? 0);
-  const experimentalNearBlackRatio = Number(experimental.metadata.nearBlackRatio ?? 0);
-  if (experimentalNearBlackRatio > Math.max(legacyNearBlackRatio + 0.20, legacyNearBlackRatio * 2 + 0.02)) {
-    failures.push(`Near-black ratio regressed from ${legacyNearBlackRatio.toFixed(6)} to ${experimentalNearBlackRatio.toFixed(6)}.`);
-  }
-
-  const legacyFullyBlackRatio = Number(legacy.metadata.fullyBlackRatio ?? 0);
-  const experimentalFullyBlackRatio = Number(experimental.metadata.fullyBlackRatio ?? 0);
-  if (experimentalFullyBlackRatio > Math.max(legacyFullyBlackRatio + 0.08, legacyFullyBlackRatio * 2 + 0.01)) {
-    failures.push(`Fully-black ratio regressed from ${legacyFullyBlackRatio.toFixed(6)} to ${experimentalFullyBlackRatio.toFixed(6)}.`);
-  }
-
-  const legacyDarkTiles = Number(legacy.metadata.darkTileCount ?? 0);
-  const experimentalDarkTiles = Number(experimental.metadata.darkTileCount ?? 0);
-  if (experimentalDarkTiles > legacyDarkTiles + Math.max(4, Math.ceil(legacyDarkTiles * 0.25))) {
-    failures.push(`Dark tile count regressed from ${legacyDarkTiles} to ${experimentalDarkTiles}.`);
-  }
-
-  const legacyZeroAlpha = Number(legacy.metadata.zeroAlphaPixels ?? 0);
-  const experimentalZeroAlpha = Number(experimental.metadata.zeroAlphaPixels ?? 0);
-  const totalPixels = Number(legacy.metadata.totalPixels ?? metrics.pixelCount);
-  if (experimentalZeroAlpha > legacyZeroAlpha + Math.max(16, Math.ceil(totalPixels * 0.001))) {
-    failures.push(`Zero-alpha pixel count regressed from ${legacyZeroAlpha} to ${experimentalZeroAlpha}.`);
-  }
-  return failures;
-}
-
-/** Writes an amplified RGB absolute-difference preview for a failed readback comparison. */
-async function writeRenderReadbackDiffPpm(filePath, width, height, legacyPixels, experimentalPixels) {
-  await ensureDirectory(path.dirname(filePath));
-  const header = Buffer.from(`P6\n${width} ${height}\n255\n`, 'utf8');
-  const body = Buffer.alloc(width * height * 3);
-  for (let pixelIndex = 0; pixelIndex < width * height; pixelIndex += 1) {
-    const rgbaIndex = pixelIndex * 4;
-    const rgbIndex = pixelIndex * 3;
-    for (let channel = 0; channel < 3; channel += 1) {
-      const error = Math.abs(Number(legacyPixels[rgbaIndex + channel]) - Number(experimentalPixels[rgbaIndex + channel]));
-      body[rgbIndex + channel] = Math.min(255, error * 8);
-    }
-  }
-  await fs.writeFile(filePath, Buffer.concat([header, body]));
-}
-
-/** Compares all render-feature legacy and experimental final readbacks for the current run. */
-async function compareRenderFeatureReadbacks(runDir, backend) {
-  const result = {
-    transitionalLegacyComparison: true,
-    status: 'pass',
-    backend: backend || 'default',
-    legacyTarget: renderFeatureLegacyTarget,
-    experimentalTarget: renderFeatureExperimentalTarget,
-    thresholds: renderFeatureReadbackThresholds,
-    cases: []
-  };
-  const diffDir = path.join(runDir, 'artifacts', 'render-feature-readback-diff');
-
-  for (const caseName of renderFeatureReadbackCases) {
-    const caseResult = {
-      caseName,
-      status: 'pass',
-      legacy: {},
-      experimental: {},
-      metrics: {},
-      failures: []
-    };
-    try {
-      const [legacy, experimental] = await Promise.all([
-        loadRenderReadbackArtifact(runDir, renderFeatureLegacyTarget, caseName),
-        loadRenderReadbackArtifact(runDir, renderFeatureExperimentalTarget, caseName)
-      ]);
-      const sameShape = legacy.metadata.width === experimental.metadata.width
-        && legacy.metadata.height === experimental.metadata.height
-        && legacy.pixels.length === experimental.pixels.length;
-      const metrics = sameShape
-        ? compareRenderReadbackPixels(legacy.pixels, experimental.pixels)
-        : {
-          pixelCount: 0,
-          meanAbsRgb: Number.POSITIVE_INFINITY,
-          p99AbsRgb: Number.POSITIVE_INFINITY,
-          maxAbsRgb: Number.POSITIVE_INFINITY,
-          largeChannelErrorPixels: 0,
-          largeChannelErrorPixelRatio: 1
-        };
-      const failures = validateRenderReadbackComparison(legacy, experimental, metrics);
-      caseResult.legacy = {
-        rgbaPath: toRelativeRunPath(legacy.rgbaPath, runDir),
-        jsonPath: toRelativeRunPath(legacy.jsonPath, runDir),
-        metadata: legacy.metadata
-      };
-      caseResult.experimental = {
-        rgbaPath: toRelativeRunPath(experimental.rgbaPath, runDir),
-        jsonPath: toRelativeRunPath(experimental.jsonPath, runDir),
-        metadata: experimental.metadata
-      };
-      caseResult.metrics = metrics;
-      caseResult.failures = failures;
-      if (failures.length > 0) {
-        caseResult.status = 'fail';
-        result.status = 'fail';
-        if (sameShape) {
-          const diffPath = path.join(diffDir, `${sanitizeRenderReadbackStem(caseName)}_diff.ppm`);
-          await writeRenderReadbackDiffPpm(diffPath, legacy.metadata.width, legacy.metadata.height, legacy.pixels, experimental.pixels);
-          caseResult.diffPpm = toRelativeRunPath(diffPath, runDir);
-        }
-      }
-    } catch (error) {
-      caseResult.status = 'fail';
-      caseResult.failures = [`Missing or unreadable render readback artifact: ${error instanceof Error ? error.message : String(error)}`];
-      result.status = 'fail';
-    }
-    result.cases.push(caseResult);
-  }
-
-  await writeJson(path.join(diffDir, 'summary.json'), result);
-  result.artifactDir = toRelativeRunPath(diffDir, runDir);
-  return result;
 }
 
 /** Executes a GVM command using the active report's bounded logging policy. */
@@ -790,6 +526,44 @@ async function buildSummary(runDir, paths, runMeta) {
       });
     } else {
       allCases.push(...cases);
+      if (targetRecord && (targetRecord.reportError || (targetRecord.exitCode !== 0 && !cases.some((entry) => entry.status === 'fail')))) {
+        const contractFailure = {
+          suite: targetName,
+          name: 'runtime_contract',
+          fullName: `${targetName}.runtime_contract`,
+          status: 'fail',
+          durationMs: targetRecord.durationMs,
+          failures: [
+            targetRecord.reportError || `Test executable exited with non-zero code ${targetRecord.exitCode}.`,
+            targetRecord.logExcerpt
+          ],
+          sourceFile: '',
+          sourceFileRelative: '',
+          sourceLine: 0,
+          timestamp: targetRecord.completedAt,
+          rawResult: '',
+          rawStatus: '',
+          reportTarget: targetName,
+          rawReportFile: path.basename(filePath)
+        };
+        allCases.push({
+          ...contractFailure,
+          caseId: slugify(`${contractFailure.reportTarget}-${contractFailure.fullName}`),
+          metadata: describeTestCase(contractFailure),
+          target: {
+            target: targetRecord.target,
+            group: targetRecord.group,
+            labels: targetRecord.labels,
+            durationMs: targetRecord.durationMs,
+            exitCode: targetRecord.exitCode,
+            command: targetRecord.command,
+            logFile: targetRecord.logFile,
+            artifactDir: targetRecord.artifactDir,
+            generatedArtifactFiles: targetRecord.generatedArtifactFiles,
+            logExcerpt: targetRecord.logExcerpt
+          }
+        });
+      }
     }
   }
 
@@ -898,7 +672,6 @@ async function buildSummary(runDir, paths, runMeta) {
     rawReports,
     targets: targetSummaries,
     history: await collectRecentRuns(paths, runMeta.runId),
-    renderFeatureReadbackComparisons: runMeta.renderFeatureReadbackComparisons ?? [],
     cases: allCases
   };
 }
@@ -989,55 +762,6 @@ function renderTargetRows(summary) {
       <td>${escapeHtml(target.logFile)}</td>
     </tr>
   `).join('');
-}
-
-/** Renders the transitional beta diagnostic section for render-feature legacy-vs-experimental readback parity. */
-function renderRenderFeatureReadbackRows(summary) {
-  const comparisons = summary.renderFeatureReadbackComparisons ?? [];
-  if (comparisons.length === 0) {
-    return '';
-  }
-
-  return comparisons.map((comparison) => {
-    if (comparison.status === 'skip') {
-      return `<section class="section"><h2 class="section-title">Render Feature Readback Parity — SKIP</h2><p>${escapeHtml(comparison.reason)}</p></section>`;
-    }
-    const rows = comparison.cases.map((entry) => `
-    <tr class="${entry.status === 'pass' ? 'status-pass' : 'status-fail'}">
-      <td><span class="status-pill ${entry.status === 'pass' ? 'status-pass' : 'status-fail'}">${entry.status === 'pass' ? 'PASS' : 'FAIL'}</span></td>
-      <td>${escapeHtml(entry.caseName)}</td>
-      <td>${Number(entry.metrics.meanAbsRgb ?? 0).toFixed(4)}</td>
-      <td>${Number(entry.metrics.p99AbsRgb ?? 0).toFixed(2)}</td>
-      <td>${Number(entry.metrics.largeChannelErrorPixelRatio ?? 0).toFixed(6)}</td>
-      <td>${escapeHtml((entry.failures ?? []).join(' | '))}</td>
-      <td>${escapeHtml(entry.diffPpm ?? '')}</td>
-    </tr>
-  `).join('');
-
-    return `
-    <section class="section">
-      <h2 class="section-title">Render Feature Readback Parity (${escapeHtml(comparison.backend)})</h2>
-      <p class="empty-text">Transitional beta diagnostic comparison between ${escapeHtml(comparison.legacyTarget)} and ${escapeHtml(comparison.experimentalTarget)}. This section is intended for UGLIR rollout validation and should be retired or moved to offline diagnostics after the experimental path becomes the default.</p>
-      <div class="table-shell">
-        <table>
-          <thead>
-            <tr>
-              <th>Status</th>
-              <th>Case</th>
-              <th>Mean RGB Error</th>
-              <th>P99 RGB Error</th>
-              <th>Large Error Ratio</th>
-              <th>Failures</th>
-              <th>Diff</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${rows}
-          </tbody>
-        </table>
-      </div>
-    </section>`;
-  }).join('');
 }
 
 function renderHtml(summary) {
@@ -1656,7 +1380,6 @@ function renderHtml(summary) {
         </table>
       </div>
     </section>
-    ${renderRenderFeatureReadbackRows(summary)}
     <section class="controls">
       <input id="search-input" type="search" placeholder="Search by suite, case, target, subsystem, or description" />
       <label>
@@ -1791,7 +1514,7 @@ async function runOneTestTarget(entry, paths, runDir, profile) {
   const logFile = path.join(activeOutput.logDir, `${entry.target}.log`);
   const artifactDir = path.join(runDir, 'artifacts', entry.target);
   const args = [...(entry.args ?? []), `--gtest_output=json:${rawFile}`];
-  if (entry.target === renderFeatureLegacyTarget || entry.target === renderFeatureExperimentalTarget) {
+  if (entry.target === renderFeatureTarget) {
     args.push('--artifact-dir', artifactDir, '--write-images', String(activeOutput.policy.writeImages));
   }
   const command = normalizeCommandForDisplay(executablePath, args);
@@ -1844,8 +1567,8 @@ async function runOneTestTarget(entry, paths, runDir, profile) {
   try {
     executionCounts = inspectGoogleTestReport(await loadJson(rawFile));
     if (executionCounts.failures > 0) result.exitCode ||= 1;
-    if (entry.group === 'uglir' && executionCounts.executed === 0) {
-      throw new Error('Experimental target executed zero test cases.');
+    if ((entry.group === 'uglir' || entry.labels.includes('uglir')) && executionCounts.executed === 0) {
+      throw new Error('UGLIR target executed zero test cases.');
     }
   } catch (error) {
     reportError = `Invalid GoogleTest evidence for ${entry.target}: ${error.message}`;
@@ -1853,6 +1576,16 @@ async function runOneTestTarget(entry, paths, runDir, profile) {
     result.output += `\n${reportError}\n`;
     const log = new RotatingLog(logFile, activeOutput.policy, true);
     try { log.write(activeRedactor.redact(`\n${reportError}\n`)); } finally { log.close(); }
+  }
+
+  const sanitizerCheck = detectSanitizerDiagnostics(result.output);
+  if (sanitizerCheck.detected) {
+    const sanitizerError = `Sanitizer diagnostic detected in ${entry.target}: ${sanitizerCheck.matches[0]}`;
+    reportError = reportError ? `${reportError}\n${sanitizerError}` : sanitizerError;
+    result.exitCode ||= 1;
+    result.output += `\n${sanitizerError}\n`;
+    const log = new RotatingLog(logFile, activeOutput.policy, true);
+    try { log.write(activeRedactor.redact(`\n${sanitizerError}\n`)); } finally { log.close(); }
   }
 
   const generatedArtifactFiles = [];
@@ -1952,20 +1685,17 @@ async function commandRun(options) {
   }
   activeRedactor = new ReportRedactor(sourceDir, profile.binaryDir);
   const paths = getPaths(profile);
-  const legacyEnabled = await isLegacyBuildDir(profile.binaryDir);
   const registry = getTestRegistry(sourceDir, profile.binaryDir, {
-    backend: requestedBackend,
-    includeLegacy: legacyEnabled
+    backend: requestedBackend
   });
-  let selection = requestedTarget
+  const selection = requestedTarget
     ? registry.filter((entry) => entry.target === requestedTarget)
     : getTestSelection(registry, requestedGroup);
-  selection = ensureRenderFeatureReadbackBaseline(selection, registry);
 
   if (selection.length === 0) {
     throw new Error(`No tests matched profile=${profileName}, group=${requestedGroup}, target=${requestedTarget || '<none>'}.`);
   }
-  validateUglirSelection(legacyEnabled, registry, selection, !requestedTarget && (requestedGroup === 'all' || requestedGroup === 'uglir'));
+  validateUglirSelection(false, registry, selection, !requestedTarget && (requestedGroup === 'all' || requestedGroup === 'uglir'));
   if (!requestedBackend && selection.some(entry => entry.labels.includes('rhi') && entry.group !== 'unit')) {
     throw new Error('Backend execution requires an explicit --backend metal or --backend vulkan.');
   }
@@ -1985,9 +1715,6 @@ async function commandRun(options) {
   steps.push(configureStep);
 
   let exitCode = configureStep.exitCode;
-  if (exitCode === 0 && await isLegacyBuildDir(profile.binaryDir) !== legacyEnabled) {
-    throw new Error('Configure changed the Legacy build setting after test selection. Configure explicitly before running the suite.');
-  }
   if (exitCode === 0) {
     const buildStep = await buildProject(profile, runDir);
     steps.push(buildStep);
@@ -2017,24 +1744,6 @@ async function commandRun(options) {
     }
   }
 
-  const renderFeatureReadbackComparisons = [];
-  const shouldCompareRenderFeatureReadbacks = legacyEnabled && selection.some((entry) => entry.target === renderFeatureExperimentalTarget)
-    && selection.some((entry) => entry.target === renderFeatureLegacyTarget);
-  if (exitCode === 0 && shouldCompareRenderFeatureReadbacks) {
-    const comparison = outputPolicy.writeImages
-      ? await compareRenderFeatureReadbacks(runDir, requestedBackend)
-      : {
-        status: 'skip', backend: requestedBackend, legacyTarget: renderFeatureLegacyTarget,
-        experimentalTarget: renderFeatureExperimentalTarget,
-        reason: 'Image writing is disabled by --write-images false; file-based pixel comparison was not executed.',
-        cases: []
-      };
-    renderFeatureReadbackComparisons.push(comparison);
-    if (comparison.status === 'fail') {
-      exitCode = 1;
-    }
-  }
-
   const completedAt = new Date();
   if (activeOutput.controller.signal.aborted) {
     exitCode = 130;
@@ -2045,15 +1754,14 @@ async function commandRun(options) {
     profile: profileName,
     group: requestedTarget || requestedGroup,
     backend: requestedBackend,
-    legacyEnabled,
+    legacyEnabled: false,
     requiredTargets: selection.map(entry => entry.target),
     evidence,
     evidenceError,
     startedAt: startedAt.toISOString(),
     completedAt: completedAt.toISOString(),
     exitCode,
-    steps,
-    renderFeatureReadbackComparisons
+    steps
   });
 
   await writeReportArtifacts(runDir, summary);

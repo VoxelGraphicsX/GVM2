@@ -33,6 +33,9 @@
 #include <glm/gtx/compatibility.hpp> // HLSL/GLSL compatibility functions (lerp, saturate, etc.)
 #include <type_traits>
 #include <bit>
+#if __has_include(<GVMCore/Private/GShaderHalf.hpp>)
+#include <GVMCore/Private/GShaderHalf.hpp>
+#endif
 
 
 namespace UGL {
@@ -71,12 +74,6 @@ namespace UGL {
     template <class T>
     T fwidth(const T&) { return T{}; }
 
-    template <class T>
-    T firstbitlow(T t) { return t; }
-
-    template <class T>
-    T firstbithigh(T t) { return t; }
-
     // --- asdouble / asuint(double)：严格遵守 HLSL 的 low/high 顺序 ---
     inline double asdouble(uint32_t lowbits, uint32_t highbits) noexcept {
         uint64_t u64 = (uint64_t(highbits) << 32) | uint64_t(lowbits);
@@ -104,6 +101,14 @@ namespace UGL {
 	typedef mat<4, 3, uint32_t, highp>		uint4x3;			//!< \brief uinteger matrix with 4 x 3 components. (From GLM_GTX_compatibility extension)
 	typedef mat<4, 4, uint32_t, highp>		uint4x4;			//!< \brief uinteger matrix with 4 x 4 components. (From GLM_GTX_compatibility extension)
 
+#if __has_include(<GVMCore/Private/GShaderHalf.hpp>)
+	using half = GVM::Core::Math::ShaderHalf;
+	using half1 = half;
+	using half2 = glm::vec<2, half, glm::packed_highp>;
+	using half3 = glm::vec<3, half, glm::packed_highp>;
+	using half4 = glm::vec<4, half, glm::packed_highp>;
+#endif
+
 
 
 
@@ -121,8 +126,6 @@ namespace UGL {
     static_assert(sizeof(uint3) == 12, "uint3 must be 12 bytes");
     static_assert(sizeof(uint4) == 16, "uint4 must be 16 bytes");
 
-
-    using half = float;
 
     struct EmptyVecExpr: public float4 {
 

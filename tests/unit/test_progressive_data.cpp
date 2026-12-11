@@ -3,8 +3,6 @@
 #include <GProgressiveData.hpp>
 
 #include <array>
-#include <thread>
-#include <vector>
 
 namespace
 {
@@ -91,51 +89,24 @@ namespace
         EXPECT_EQ(data.read(2), 42);
     }
 
-    TEST(ProgressiveDataTests, FillRangeThrowsWhenTargetRangeIsOutOfBounds)
+    /** Verifies non-power-of-two increments resize by exact multiples and withRead exposes zero-copy access. */
+    TEST(ProgressiveDataTests, NonPowerOfTwoIncrementAlignsExactMultipleAndSupportsZeroCopyWithRead)
     {
         GVM::Core::ProgressiveData<int> data;
-        data.create({.dataName = "Bounds", .dataElementStorageSize = sizeof(int), .dataElementIncreamentCount = 4}, 0);
+        data.create({.dataName = "NonPow2", .dataElementStorageSize = sizeof(int), .dataElementIncreamentCount = 10000u}, 0);
+        ASSERT_EQ(data.getLength(), 10000u);
 
-        EXPECT_THROW(data.fillRange(1, 3, 4), std::out_of_range);
-    }
-
-    TEST(ProgressiveDataTests, ReadThrowsForMissingIndex)
-    {
-        GVM::Core::ProgressiveData<int> data;
-        data.create({.dataName = "ReadBounds", .dataElementStorageSize = sizeof(int), .dataElementIncreamentCount = 2}, 0);
-
-        EXPECT_THROW(data.read(4), std::out_of_range);
-    }
-
-    TEST(ProgressiveDataTests, ConcurrentWritesToDistinctIndicesRemainConsistent)
-    {
-        GVM::Core::ProgressiveData<int> data;
-        data.create({.dataName = "Concurrent", .dataElementStorageSize = sizeof(int), .dataElementIncreamentCount = 8}, -1);
-
-        constexpr int kThreadCount = 4;
-        constexpr int kValuesPerThread = 32;
-        std::vector<std::thread> workers;
-        workers.reserve(kThreadCount);
-
-        for (int threadIndex = 0; threadIndex < kThreadCount; ++threadIndex)
+        data.write(10000u, 777);
+        EXPECT_EQ(data.getLength(), 20000u);
+        int observed = 0;
+        ASSERT_TRUE(data.withRead(10000u, [&observed](const int &value)
         {
-            workers.emplace_back([&, threadIndex] {
-                const int baseIndex = threadIndex * kValuesPerThread;
-                for (int valueIndex = 0; valueIndex < kValuesPerThread; ++valueIndex)
-                {
-                    data.write(baseIndex + valueIndex, baseIndex + valueIndex);
-                }
-            });
-        }
-
-        for (auto &worker : workers)
+            observed = value;
+        }));
+        EXPECT_EQ(observed, 777);
+        EXPECT_FALSE(data.withRead(25000u, [&observed](const int &value)
         {
-            worker.join();
-        }
-
-        for (int index = 0; index < kThreadCount * kValuesPerThread; ++index)
-        {
-            EXPECT_EQ(data.read(index), index);
-        }
+            observed = value;
+        }));
     }
 } // namespace

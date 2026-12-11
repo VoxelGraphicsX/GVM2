@@ -2,77 +2,11 @@
 #include "TaskRuntimeState.hpp"
 #include "PassSchedule.hpp"
 #include <EASTL/algorithm.h>
-#include <EASTL/fixed_vector.h>
 #include <EASTL/utility.h>
-#include <atomic>
-#include <stdexcept>
+#include <GVMRHI/GVMAssert.hpp>
 
 namespace GVM::Core::Private
 {
-    /// Retains TaskRuntimeState callback-drain lifetime until a shared-queue encoder budget waiter closure is destroyed.
-    class GpuGraphExecution::QueueBudgetCallback final
-    {
-    public:
-        /// Acquires one runtime callback-drain reference before binding the target execution and physical queue index.
-        QueueBudgetCallback(
-            TaskRuntimeState &runtime,
-            eastl::shared_ptr<GpuGraphExecution> execution,
-            uint32_t queueIndex) noexcept
-            : mRuntime(&runtime)
-            , mExecution(eastl::move(execution))
-            , mQueueIndex(queueIndex)
-        {
-            mRuntime->beginCallbackDrain();
-        }
-
-        /// Transfers ownership of the active runtime callback-drain reference without incrementing the count.
-        QueueBudgetCallback(QueueBudgetCallback &&other) noexcept
-            : mRuntime(other.mRuntime)
-            , mExecution(eastl::move(other.mExecution))
-            , mQueueIndex(other.mQueueIndex)
-        {
-            other.mRuntime = nullptr;
-        }
-
-        /// Duplicates the callback closure while acquiring an independent runtime callback-drain reference.
-        QueueBudgetCallback(const QueueBudgetCallback &other) noexcept
-            : mRuntime(other.mRuntime)
-            , mExecution(other.mExecution)
-            , mQueueIndex(other.mQueueIndex)
-        {
-            if (mRuntime != nullptr)
-            {
-                mRuntime->beginCallbackDrain();
-            }
-        }
-
-        QueueBudgetCallback &operator=(const QueueBudgetCallback &) = delete;
-        QueueBudgetCallback &operator=(QueueBudgetCallback &&) = delete;
-
-        /// Drops the GpuGraphExecution reference strictly before releasing the runtime callback-drain guard.
-        ~QueueBudgetCallback()
-        {
-            mExecution.reset();
-            if (mRuntime != nullptr)
-            {
-                mRuntime->endCallbackDrain();
-            }
-        }
-
-        /// Wakes recording admission on the retained GPU launch group after shared queue budget is released.
-        void operator()() const noexcept
-        {
-            if (mExecution)
-            {
-                mExecution->onQueueBudgetAvailable(mQueueIndex);
-            }
-        }
-
-    private:
-        TaskRuntimeState *mRuntime = nullptr;
-        eastl::shared_ptr<GpuGraphExecution> mExecution;
-        uint32_t mQueueIndex = 0u;
-    };
     /// Retains TaskRuntimeState callback-drain lifetime until an asynchronous GPU batch completion closure is destroyed.
     /// Ensures the completion bridge or backend handler drops its GpuGraphExecution reference before host TaskRuntime teardown completes.
     class GpuGraphExecution::BatchCompletionCallback final
@@ -80,23 +14,26 @@ namespace GVM::Core::Private
     public:
         /// Acquires one runtime callback-drain reference before binding the target execution and batch index.
         BatchCompletionCallback(
-            TaskRuntimeState &runtime,
+            eastl::shared_ptr<TaskRuntimeState> runtime,
             eastl::shared_ptr<GpuGraphExecution> execution,
             uint32_t batchIndex) noexcept
-            : mRuntime(&runtime)
+            : mRuntime(eastl::move(runtime))
             , mExecution(eastl::move(execution))
             , mBatchIndex(batchIndex)
         {
-            mRuntime->beginCallbackDrain();
+            if (mRuntime != nullptr)
+            {
+                mRuntime->beginCallbackDrain();
+            }
         }
 
         /// Transfers ownership of the active runtime callback-drain reference without incrementing the count.
         BatchCompletionCallback(BatchCompletionCallback &&other) noexcept
-            : mRuntime(other.mRuntime)
+            : mRuntime(eastl::move(other.mRuntime))
             , mExecution(eastl::move(other.mExecution))
             , mBatchIndex(other.mBatchIndex)
         {
-            other.mRuntime = nullptr;
+            other.mRuntime.reset();
         }
 
         /// Duplicates the callback closure while acquiring an independent runtime callback-drain reference.
@@ -134,57 +71,89 @@ namespace GVM::Core::Private
         }
 
     private:
-        TaskRuntimeState *mRuntime = nullptr;
+        eastl::shared_ptr<TaskRuntimeState> mRuntime;
         eastl::shared_ptr<GpuGraphExecution> mExecution;
         uint32_t mBatchIndex = 0;
     };
 
-    GpuGraphExecution::GpuGraphExecution(TaskRuntimeState &runtime, eastl::vector<RenderNodeFragment> fragments,
-        eastl::function<void(uint32_t)> progress, eastl::function<void(std::exception_ptr)> completion)
-        : mRuntime(runtime), mDevice(runtime.gpuDevice()), mProgress(eastl::move(progress)), mCompletion(eastl::move(completion))
+    /// Retains TaskRuntimeState callback-drain lifetime until a scheduled GPU recording lane task exits and drops mExecution.
+    class GpuGraphExecution::RecordingLaneCallback final
+    {
+    public:
+        /// Acquires one runtime callback-drain reference before binding the target execution.
+        RecordingLaneCallback(
+            eastl::shared_ptr<TaskRuntimeState> runtime,
+            eastl::shared_ptr<GpuGraphExecution> execution) noexcept
+            : mRuntime(eastl::move(runtime))
+            , mExecution(eastl::move(execution))
+        {
+            if (mRuntime != nullptr)
+            {
+                mRuntime->beginCallbackDrain();
+            }
+        }
+
+        /// Transfers ownership of the active runtime callback-drain reference without incrementing the count.
+        RecordingLaneCallback(RecordingLaneCallback &&other) noexcept
+            : mRuntime(eastl::move(other.mRuntime))
+            , mExecution(eastl::move(other.mExecution))
+        {
+            other.mRuntime.reset();
+        }
+
+        RecordingLaneCallback(const RecordingLaneCallback &) = delete;
+        RecordingLaneCallback &operator=(const RecordingLaneCallback &) = delete;
+        RecordingLaneCallback &operator=(RecordingLaneCallback &&) = delete;
+
+        /// Drops mExecution (and its GraphDevice ref) strictly before releasing the runtime callback-drain guard.
+        ~RecordingLaneCallback()
+        {
+            mExecution.reset();
+            if (mRuntime != nullptr)
+            {
+                mRuntime->endCallbackDrain();
+            }
+        }
+
+        /// Runs the bound GPU pass recording lane.
+        void operator()() const noexcept
+        {
+            if (mExecution)
+            {
+                mExecution->record();
+            }
+        }
+
+    private:
+        eastl::shared_ptr<TaskRuntimeState> mRuntime;
+        eastl::shared_ptr<GpuGraphExecution> mExecution;
+    };
+
+    GpuGraphExecution::GpuGraphExecution(eastl::shared_ptr<TaskRuntimeState> runtime, eastl::vector<RenderNodeFragment> fragments,
+        eastl::function<void(uint32_t)> progress, eastl::function<void(ExecutionStatus, const char *)> completion)
+        : mRuntime(eastl::move(runtime)), mDevice(mRuntime->gpuDevice()), mProgress(eastl::move(progress)), mCompletion(eastl::move(completion))
     {
         for (auto &fragment : fragments)
         {
             for (auto &pass : fragment.passes)
             {
-                for (const auto &access : pass.resources.accesses)
-                {
-                    if (access.resource == nullptr)
-                    {
-                        pass.resources.complete = false;
-                        break;
-                    }
-                }
                 mPasses.push_back(eastl::move(pass));
             }
         }
-        if (mPasses.size() > runtime.maximumPasses())
-        {
-            throw std::length_error("GPU graph exceeds the runtime pass budget.");
-        }
-        if (auto *profiler = mRuntime.passWeightProfiler())
+        GVM_REQUIRE(mPasses.size() <= mRuntime->maximumPasses(), "GPU graph exceeds the runtime pass budget.");
+        if (auto *profiler = mRuntime->passWeightProfiler())
         {
             profiler->applyLearnedWeights(mPasses);
         }
         PassSchedule schedule(mPasses);
         const auto queues = mDevice->candidates();
-        uint32_t effectiveBatchLimit = runtime.maximumPassesPerBatch();
-        for (uint32_t q = 0; q < 3u; ++q)
-        {
-            if (q == 0u || q == queues.compute || q == queues.transfer)
-            {
-                mQueueMaxUnsubmittedPasses[q] = mDevice->maxBatchPassCount(q);
-                effectiveBatchLimit = eastl::min(effectiveBatchLimit, mQueueMaxUnsubmittedPasses[q]);
-            }
-        }
-        effectiveBatchLimit = eastl::max(1u, effectiveBatchLimit);
+        const uint32_t effectiveBatchLimit = eastl::max(1u, mRuntime->maximumPassesPerBatch());
         eastl::vector<uint32_t> initialAvailable(3, 0);
         for (uint32_t q = 0; q < 3; ++q)
         {
             initialAvailable[q] = mDevice->queueLoad(q) * kDefaultPassWeight;
         }
         mBatches = schedule.place(mPasses, effectiveBatchLimit, queues, initialAvailable);
-        mBatchLoadRetained.resize(mBatches.size(), false);
         for (const auto &batch : mBatches)
         {
             mPassQueues.resize(batch.end, batch.queue);
@@ -196,36 +165,22 @@ namespace GVM::Core::Private
             ordered.push_back(eastl::move(mPasses[index]));
         }
         mPasses = eastl::move(ordered);
-        mEncoders.resize(mPasses.size());
-        mSubmissions.resize(mBatches.size());
 
         const size_t batchCount = mBatches.size();
-        mPassToBatch.resize(mPasses.size());
-        mBatchNextPass.resize(batchCount, 0);
-        mBatchQueueOrdinal.resize(batchCount, 0);
-        mBatchRemainingPasses.resize(batchCount, 0);
-        mBatchPendingDeps.resize(batchCount, 0);
-        mBatchDependents.resize(batchCount);
-        mBatchHasCompletionNode.resize(batchCount, false);
-        mBatchCompletionTracked.resize(batchCount, false);
-        mBatchAwaitAttempted.resize(batchCount, false);
-        mBatchQueued.resize(batchCount, false);
-        mBatchSubmitted.resize(batchCount, false);
-        mBatchReservedEncoders.resize(batchCount, 0u);
+        mBatchStates.resize(batchCount);
         for (uint32_t b = 0; b < batchCount; ++b)
         {
-            const uint32_t begin = b == 0 ? 0 : mBatches[b - 1].end;
-            const uint32_t q = mBatches[b].queue;
-            mBatchNextPass[b] = begin;
-            mBatchQueueOrdinal[b] = static_cast<uint32_t>(mQueueBatches[q].size());
-            mQueueBatches[q].push_back(b);
-            mBatchRemainingPasses[b] = mBatches[b].end - begin;
+            const uint32_t queueIndex = mBatches[b].queue;
+            if (queueIndex < mQueueBatches.size())
+            {
+                mQueueBatches[queueIndex].push_back(b);
+            }
+            const uint32_t begin = batchPassBegin(b);
             for (uint32_t p = begin; p < mBatches[b].end; ++p)
             {
-                mPassToBatch[p] = b;
                 if (mPasses[p].completionNode != UINT32_MAX)
                 {
-                    mBatchHasCompletionNode[b] = true;
+                    mBatchStates[b].hasCompletionNode = true;
                 }
             }
             auto addDep = [&](uint32_t dep)
@@ -234,11 +189,11 @@ namespace GVM::Core::Private
                 {
                     return;
                 }
-                auto &dependents = mBatchDependents[dep];
+                auto &dependents = mBatchStates[dep].dependents;
                 if (eastl::find(dependents.begin(), dependents.end(), b) == dependents.end())
                 {
                     dependents.push_back(b);
-                    ++mBatchPendingDeps[b];
+                    ++mBatchStates[b].pendingDeps;
                 }
             };
             addDep(mBatches[b].previousOnQueue);
@@ -247,495 +202,387 @@ namespace GVM::Core::Private
                 addDep(waitBatch);
             }
         }
-        for (uint32_t q = 0; q < 3; ++q)
+        if (auto *profiler = mRuntime->passWeightProfiler())
         {
-            if (mQueueBatches[q].empty())
-            {
-                mEmptyQueueMask |= (1u << q);
-            }
-        }
-        try
-        {
-            if (auto *profiler = mRuntime.passWeightProfiler())
-            {
-                mProfileSession = profiler->beginSession(mPasses, mPassQueues);
-            }
-            for (size_t b = 0; b < mBatches.size(); ++b)
-            {
-                mDevice->retainQueueLoad(mBatches[b].queue);
-                mBatchLoadRetained[b] = true;
-            }
-        }
-        catch (...)
-        {
-            if (mProfileSession.active())
-            {
-                if (auto *profiler = mRuntime.passWeightProfiler())
-                {
-                    profiler->cancelSession(eastl::move(mProfileSession));
-                }
-            }
-            for (size_t b = 0; b < mBatches.size(); ++b)
-            {
-                if (mBatchLoadRetained[b])
-                {
-                    mBatchLoadRetained[b] = false;
-                    mDevice->releaseQueueLoad(mBatches[b].queue);
-                }
-            }
-            throw;
-        }
-    }
-
-    GpuGraphExecution::~GpuGraphExecution()
-    {
-        mEncoders.clear();
-        mDevice->cancelQueueEncoderWaiters(this);
-        for (size_t b = 0; b < mBatchReservedEncoders.size(); ++b)
-        {
-            const uint32_t reserved = eastl::exchange(mBatchReservedEncoders[b], 0u);
-            if (reserved > 0u)
-            {
-                mDevice->releaseQueueEncoders(mBatches[b].queue, reserved);
-            }
-        }
-        if (mProfileSession.active())
-        {
-            if (auto *profiler = mRuntime.passWeightProfiler())
-            {
-                profiler->cancelSession(eastl::move(mProfileSession));
-            }
+            mProfileSession = profiler->beginSession(mPasses, mPassQueues);
         }
         for (size_t b = 0; b < mBatches.size(); ++b)
         {
-            if (b < mBatchLoadRetained.size() && mBatchLoadRetained[b])
+            mDevice->retainQueueLoad(mBatches[b].queue);
+            mBatchStates[b].loadRetained = true;
+        }
+    }
+
+    uint32_t GpuGraphExecution::batchPassBegin(uint32_t batchIndex) const noexcept
+    {
+        return batchIndex == 0u ? 0u : mBatches[batchIndex - 1u].end;
+    }
+
+    bool GpuGraphExecution::awaitBatchSubmission(
+        uint32_t batchIndex, uint32_t queueIndex, const RHI::Submission &submission) noexcept
+    {
+        mDevice->awaitSubmission(queueIndex, submission, BatchCompletionCallback(mRuntime, shared_from_this(), batchIndex));
+        return true;
+    }
+
+    void GpuGraphExecution::releaseAllRetainedQueueLoads() noexcept
+    {
+        for (size_t b = 0u; b < mBatches.size(); ++b)
+        {
+            if (b < mBatchStates.size() && mBatchStates[b].loadRetained)
             {
+                mBatchStates[b].loadRetained = false;
                 mDevice->releaseQueueLoad(mBatches[b].queue);
             }
         }
     }
 
+    GpuGraphExecution::~GpuGraphExecution()
+    {
+        for (auto &state : mBatchStates)
+        {
+            state.encoders.clear();
+        }
+        if (mProfileSession.active())
+        {
+            if (auto *profiler = mRuntime->passWeightProfiler())
+            {
+                profiler->cancelSession(eastl::move(mProfileSession));
+            }
+        }
+        releaseAllRetainedQueueLoads();
+    }
+
+    void GpuGraphExecution::admitLookaheadForQueueLocked(uint32_t queueIndex) noexcept
+    {
+        if (queueIndex >= mQueueBatches.size())
+        {
+            return;
+        }
+        const uint32_t maxLookahead = eastl::max<uint32_t>(1u, mLanes);
+        const auto &queueBatches = mQueueBatches[queueIndex];
+        while (mQueueAdmitCursor[queueIndex] < queueBatches.size())
+        {
+            const uint32_t batchIndex = queueBatches[mQueueAdmitCursor[queueIndex]];
+            auto &state = mBatchStates[batchIndex];
+            if (state.pendingDeps != 0u && mQueueUnsubmittedAdmitted[queueIndex] >= maxLookahead)
+            {
+                break;
+            }
+            ++mQueueAdmitCursor[queueIndex];
+            if (state.recordingAdmitted)
+            {
+                continue;
+            }
+            state.recordingAdmitted = true;
+            ++mQueueUnsubmittedAdmitted[queueIndex];
+            mUnclaimedReadySlices += state.sliceCount;
+            if (state.pendingDeps == 0u)
+            {
+                mRecordReadyBatches.push_back(batchIndex);
+            }
+            else
+            {
+                mLookaheadBatches.push_back(batchIndex);
+            }
+        }
+    }
+
+    uint32_t GpuGraphExecution::initializeBatchSlicesLocked(uint32_t lanes) noexcept
+    {
+        mLanes = lanes;
+        for (uint32_t batchIndex = 0u; batchIndex < mBatches.size(); ++batchIndex)
+        {
+            const uint32_t begin = batchPassBegin(batchIndex);
+            const uint32_t passCount = mBatches[batchIndex].end - begin;
+            const uint32_t sliceCount = eastl::min(passCount, lanes);
+            auto &state = mBatchStates[batchIndex];
+            state.sliceCount = sliceCount;
+            state.remainingSlices = sliceCount;
+            state.encoders.resize(sliceCount);
+        }
+        for (uint32_t queueIndex = 0u; queueIndex < mQueueBatches.size(); ++queueIndex)
+        {
+            admitLookaheadForQueueLocked(queueIndex);
+        }
+        const uint32_t initialLanes = eastl::min(mLanes, mUnclaimedReadySlices);
+        mRecording = initialLanes;
+        return initialLanes;
+    }
+
     void GpuGraphExecution::start() noexcept
     {
-        uint32_t lanes = eastl::min(mRuntime.maximumInFlight(), static_cast<uint32_t>(mPasses.size()));
+        uint32_t lanes = eastl::min(mRuntime->maximumInFlight(), static_cast<uint32_t>(mPasses.size()));
         for (const auto &pass : mPasses)
         {
             if (!pass.resources.complete)
             {
-                lanes = 1;
+                lanes = 1u;
                 break;
             }
         }
+
+        uint32_t initialLanes = 0u;
+        bool alreadyStopping = false;
         {
             std::lock_guard lock(mMutex);
-            mLanes = lanes;
-            mRecording = lanes;
+            mStarted = true;
+            alreadyStopping = mStopping.load(eastl::memory_order_acquire);
+            if (!alreadyStopping && lanes > 0u)
+            {
+                initialLanes = initializeBatchSlicesLocked(lanes);
+            }
+            else
+            {
+                mLanes = 0u;
+                mRecording = 0u;
+            }
         }
-        if (lanes == 0)
+        if (alreadyStopping || lanes == 0u || initialLanes == 0u)
         {
             tryFinish();
             return;
         }
-        scheduleRecordingLanes(lanes);
+        scheduleRecordingLanes(initialLanes);
+    }
+
+    void GpuGraphExecution::handleRecordingRejection(uint32_t rejectedCount) noexcept
+    {
+        fail(ExecutionStatus::Failed, "Task executor rejected GPU pass recording.");
+        {
+            std::lock_guard lock(mMutex);
+            mRecording -= rejectedCount;
+        }
+        tryFinish();
     }
 
     void GpuGraphExecution::scheduleRecordingLanes(uint32_t count) noexcept
     {
-        if (count == 1)
+        if (count == 1u)
         {
-            try
+            ExecutorTask task(RecordingLaneCallback(mRuntime, shared_from_this()));
+            if (mRuntime->schedule(eastl::move(task)) != ScheduleResult::Accepted)
             {
-                ExecutorTask task([self = shared_from_this()] { self->record(); });
-                if (mRuntime.schedule(eastl::move(task)) == ScheduleResult::Accepted)
-                {
-                    return;
-                }
-                throw std::runtime_error("Task executor rejected GPU pass recording.");
-            }
-            catch (...)
-            {
-                fail(std::current_exception());
-                {
-                    std::lock_guard lock(mMutex);
-                    --mRecording;
-                }
-                tryFinish();
+                handleRecordingRejection(1u);
             }
             return;
         }
         eastl::vector<ExecutorTask> tasks;
         tasks.reserve(count);
-        try
+        auto self = shared_from_this();
+        for (uint32_t index = 0u; index < count; ++index)
         {
-            auto self = shared_from_this();
-            for (uint32_t index = 0; index < count; ++index)
-            {
-                tasks.emplace_back([self] { self->record(); });
-            }
+            tasks.emplace_back(RecordingLaneCallback(mRuntime, self));
         }
-        catch (...)
+        const size_t accepted = mRuntime->scheduleBatch(tasks.data(), tasks.size());
+        if (accepted < tasks.size())
         {
-            const uint32_t unbuilt = count - static_cast<uint32_t>(tasks.size());
-            fail(std::current_exception());
-            {
-                std::lock_guard lock(mMutex);
-                mRecording -= unbuilt;
-            }
-        }
-        if (!tasks.empty())
-        {
-            const size_t accepted = mRuntime.scheduleBatch(tasks.data(), tasks.size());
-            if (accepted < tasks.size())
-            {
-                const uint32_t rejected = static_cast<uint32_t>(tasks.size() - accepted);
-                try
-                {
-                    throw std::runtime_error("Task executor rejected GPU pass recording.");
-                }
-                catch (...)
-                {
-                    fail(std::current_exception());
-                }
-                {
-                    std::lock_guard lock(mMutex);
-                    mRecording -= rejected;
-                }
-                tryFinish();
-            }
-        }
-        else
-        {
-            tryFinish();
+            handleRecordingRejection(static_cast<uint32_t>(tasks.size() - accepted));
         }
     }
 
     void GpuGraphExecution::cancel() noexcept
     {
         mStopping.store(true, eastl::memory_order_release);
-        tryFinish();
+        bool shouldTryFinish = false;
+        {
+            std::lock_guard lock(mMutex);
+            shouldTryFinish = mStarted;
+        }
+        if (shouldTryFinish)
+        {
+            tryFinish();
+        }
     }
 
-    void GpuGraphExecution::fail(std::exception_ptr failure) noexcept
+    void GpuGraphExecution::fail(ExecutionStatus status, const char *diagnostic) noexcept
     {
         {
             std::lock_guard lock(mMutex);
-            if (!mFailure)
+            if (mFailureStatus == ExecutionStatus::Succeeded)
             {
-                mFailure = failure;
+                mFailureStatus = status;
+                mFailureDiagnostic = diagnostic != nullptr ? diagnostic : "";
             }
         }
         mStopping.store(true, eastl::memory_order_release);
     }
 
-    uint32_t GpuGraphExecution::batchEncoderReservation(uint32_t batchIndex) const noexcept
+    bool GpuGraphExecution::claimSliceFromQueueLocked(
+        eastl::deque<uint32_t> &queue, uint32_t &outBatchIndex, uint32_t &outSliceIndex) noexcept
     {
-        const uint32_t begin = batchIndex == 0u ? 0u : mBatches[batchIndex - 1u].end;
-        const uint32_t passCount = mBatches[batchIndex].end - begin;
-        return passCount + GraphDevice::kBatchSubmitEncoderOverhead;
-    }
-
-    bool GpuGraphExecution::hasOpenWindowPassLocked() const noexcept
-    {
-        if (mStopping.load(eastl::memory_order_acquire) || mClaimedPasses >= mPasses.size())
+        if (queue.empty())
         {
             return false;
         }
-        const uint32_t maxLookaheadBatches = eastl::max<uint32_t>(4u, mLanes);
-        uint32_t fullQueueMask = mEmptyQueueMask;
-        for (uint32_t b = mFirstUnclaimedBatch; b < mBatches.size() && fullQueueMask != 0x7u; ++b)
+        const uint32_t batchIndex = queue.front();
+        queue.pop_front();
+        auto &state = mBatchStates[batchIndex];
+        const uint32_t sliceIndex = state.nextSlice++;
+        --mUnclaimedReadySlices;
+        if (state.nextSlice < state.sliceCount)
         {
-            if (mBatchNextPass[b] >= mBatches[b].end)
-            {
-                continue;
-            }
-            const uint32_t q = mBatches[b].queue;
-            const uint32_t qBit = 1u << q;
-            if ((fullQueueMask & qBit) != 0)
-            {
-                continue;
-            }
-            const uint32_t oldestOrd = mQueueSubmittedCursor[q];
-            const uint32_t ord = mBatchQueueOrdinal[b];
-            const bool withinLookahead = (ord == oldestOrd) || (ord - oldestOrd < maxLookaheadBatches);
-            const bool windowOpen = withinLookahead &&
-                (mBatchReservedEncoders[b] > 0u ||
-                 mDevice->canReserveQueueEncoders(q, batchEncoderReservation(b), mBatchPendingDeps[b] > 0u));
-            if (windowOpen)
-            {
-                return true;
-            }
-            fullQueueMask |= qBit;
+            queue.push_back(batchIndex);
         }
-        return false;
+        outBatchIndex = batchIndex;
+        outSliceIndex = sliceIndex;
+        return true;
     }
 
-    bool GpuGraphExecution::tryClaimPassLocked(uint32_t &outPassIndex) noexcept
+    bool GpuGraphExecution::tryClaimSliceLocked(uint32_t &outBatchIndex, uint32_t &outSliceIndex) noexcept
     {
-        while (mFirstUnclaimedBatch < mBatches.size() &&
-               mBatchNextPass[mFirstUnclaimedBatch] >= mBatches[mFirstUnclaimedBatch].end)
-        {
-            ++mFirstUnclaimedBatch;
-        }
-        if (mStopping.load(eastl::memory_order_acquire) || mFirstUnclaimedBatch >= mBatches.size())
+        if (mStopping.load(eastl::memory_order_acquire))
         {
             return false;
         }
-        const uint32_t maxLookaheadBatches = eastl::max<uint32_t>(4u, mLanes);
-        uint32_t fullQueueMask = mEmptyQueueMask;
-        for (uint32_t b = mFirstUnclaimedBatch; b < mBatches.size() && fullQueueMask != 0x7u; ++b)
+        if (claimSliceFromQueueLocked(mRecordReadyBatches, outBatchIndex, outSliceIndex))
         {
-            if (mBatchNextPass[b] >= mBatches[b].end)
-            {
-                continue;
-            }
-            const uint32_t q = mBatches[b].queue;
-            const uint32_t qBit = 1u << q;
-            if ((fullQueueMask & qBit) != 0)
-            {
-                continue;
-            }
-            const uint32_t oldestOrd = mQueueSubmittedCursor[q];
-            const uint32_t ord = mBatchQueueOrdinal[b];
-            const bool withinLookahead = (ord == oldestOrd) || (ord - oldestOrd < maxLookaheadBatches);
-            if (!withinLookahead)
-            {
-                fullQueueMask |= qBit;
-                continue;
-            }
-            if (mBatchReservedEncoders[b] == 0u)
-            {
-                const uint32_t reservation = batchEncoderReservation(b);
-                if (!mDevice->tryReserveQueueEncoders(q, reservation, mBatchPendingDeps[b] > 0u))
-                {
-                    fullQueueMask |= qBit;
-                    continue;
-                }
-                mBatchReservedEncoders[b] = reservation;
-            }
-            outPassIndex = mBatchNextPass[b]++;
-            ++mClaimedPasses;
-            ++mQueueUnsubmittedPasses[q];
             return true;
         }
-        return false;
-    }
-
-    void GpuGraphExecution::onQueueBudgetAvailable(uint32_t queueIndex) noexcept
-    {
-        if (queueIndex < mWaitingOnQueueBudget.size())
-        {
-            std::lock_guard lock(mMutex);
-            mWaitingOnQueueBudget[queueIndex] = false;
-            mWaitingOnQueueSpeculative[queueIndex] = false;
-        }
-        ensureRecordingProgress();
-        tryFinish();
-    }
-
-    void GpuGraphExecution::ensureRecordingProgress() noexcept
-    {
-        for (;;)
-        {
-            uint32_t wakeLanes = 0u;
-            eastl::fixed_vector<QueueWaitRequest, 3, false> waitRequests;
-            {
-                std::lock_guard lock(mMutex);
-                if (mStopping.load(eastl::memory_order_acquire) || mClaimedPasses >= mPasses.size())
-                {
-                    return;
-                }
-                if (hasOpenWindowPassLocked())
-                {
-                    if (mRecording < mLanes)
-                    {
-                        const uint32_t remainingPasses = static_cast<uint32_t>(mPasses.size() - mClaimedPasses);
-                        wakeLanes = eastl::min(mLanes - mRecording, remainingPasses);
-                        mRecording += wakeLanes;
-                    }
-                }
-                else
-                {
-                    const uint32_t maxLookaheadBatches = eastl::max<uint32_t>(4u, mLanes);
-                    uint32_t inspectedQueueMask = mEmptyQueueMask;
-                    for (uint32_t b = mFirstUnclaimedBatch; b < mBatches.size() && inspectedQueueMask != 0x7u; ++b)
-                    {
-                        if (mBatchNextPass[b] >= mBatches[b].end)
-                        {
-                            continue;
-                        }
-                        const uint32_t q = mBatches[b].queue;
-                        const uint32_t qBit = 1u << q;
-                        if ((inspectedQueueMask & qBit) != 0u)
-                        {
-                            continue;
-                        }
-                        inspectedQueueMask |= qBit;
-                        const uint32_t oldestOrd = mQueueSubmittedCursor[q];
-                        const uint32_t ord = mBatchQueueOrdinal[b];
-                        const bool withinLookahead = (ord == oldestOrd) || (ord - oldestOrd < maxLookaheadBatches);
-                        if (!withinLookahead || mBatchReservedEncoders[b] > 0u)
-                        {
-                            continue;
-                        }
-                        const uint32_t needed = batchEncoderReservation(b);
-                        const bool speculative = mBatchPendingDeps[b] > 0u;
-                        if (speculative && !mDevice->canEverReserveSpeculatively(q, needed))
-                        {
-                            continue;
-                        }
-                        if (!mWaitingOnQueueBudget[q] || (mWaitingOnQueueSpeculative[q] && !speculative))
-                        {
-                            mWaitingOnQueueBudget[q] = true;
-                            mWaitingOnQueueSpeculative[q] = speculative;
-                            waitRequests.push_back({q, needed, speculative});
-                        }
-                    }
-                }
-            }
-            if (wakeLanes > 0u)
-            {
-                scheduleRecordingLanes(wakeLanes);
-                return;
-            }
-            if (waitRequests.empty())
-            {
-                return;
-            }
-            bool budgetOpenedImmediately = false;
-            for (const auto &request : waitRequests)
-            {
-                bool registered = false;
-                try
-                {
-                    registered = mDevice->waitForQueueEncoders(
-                        request.queue,
-                        request.needed,
-                        request.speculative,
-                        this,
-                        QueueBudgetCallback(mRuntime, shared_from_this(), request.queue));
-                }
-                catch (...)
-                {
-                    fail(std::current_exception());
-                    {
-                        std::lock_guard lock(mMutex);
-                        mWaitingOnQueueBudget[request.queue] = false;
-                        mWaitingOnQueueSpeculative[request.queue] = false;
-                    }
-                    return;
-                }
-                if (!registered)
-                {
-                    std::lock_guard lock(mMutex);
-                    mWaitingOnQueueBudget[request.queue] = false;
-                    mWaitingOnQueueSpeculative[request.queue] = false;
-                    budgetOpenedImmediately = true;
-                }
-            }
-            if (!budgetOpenedImmediately)
-            {
-                return;
-            }
-        }
-    }
-
-    void GpuGraphExecution::releaseAbandonedReservations() noexcept
-    {
-        eastl::vector<RHI::CommandEncoder> abandonedEncoders;
-        std::array<uint32_t, 3> releasedPerQueue{};
-        bool cancelWaiters = false;
-        {
-            std::lock_guard lock(mMutex);
-            if (mRecording != 0u || mInFlightSubmits != 0u)
-            {
-                return;
-            }
-            if (!mStopping.load(eastl::memory_order_acquire) && mSubmittedBatches != mBatches.size())
-            {
-                return;
-            }
-            for (size_t index = 0; index < mEncoders.size(); ++index)
-            {
-                if (mEncoders[index] != nullptr)
-                {
-                    abandonedEncoders.push_back(eastl::move(mEncoders[index]));
-                }
-            }
-            for (size_t b = 0; b < mBatchReservedEncoders.size(); ++b)
-            {
-                const uint32_t reserved = eastl::exchange(mBatchReservedEncoders[b], 0u);
-                if (reserved > 0u)
-                {
-                    releasedPerQueue[mBatches[b].queue] += reserved;
-                }
-            }
-            for (uint32_t q = 0u; q < 3u; ++q)
-            {
-                mWaitingOnQueueBudget[q] = false;
-                mWaitingOnQueueSpeculative[q] = false;
-            }
-            cancelWaiters = true;
-        }
-        abandonedEncoders.clear();
-        if (cancelWaiters)
-        {
-            mDevice->cancelQueueEncoderWaiters(this);
-        }
-        for (uint32_t q = 0u; q < 3u; ++q)
-        {
-            if (releasedPerQueue[q] > 0u)
-            {
-                mDevice->releaseQueueEncoders(q, releasedPerQueue[q]);
-            }
-        }
+        return claimSliceFromQueueLocked(mLookaheadBatches, outBatchIndex, outSliceIndex);
     }
 
     void GpuGraphExecution::record() noexcept
     {
-        try
+        for (;;)
         {
-            for (;;)
+            uint32_t batchIndex = UINT32_MAX;
+            uint32_t sliceIndex = 0u;
             {
-                uint32_t index = 0;
+                std::lock_guard lock(mMutex);
+                if (!tryClaimSliceLocked(batchIndex, sliceIndex))
                 {
-                    std::lock_guard lock(mMutex);
-                    if (!tryClaimPassLocked(index))
-                    {
-                        break;
-                    }
+                    --mRecording;
+                    break;
                 }
-                auto encoder = mDevice->queue(mPassQueues[index])->createCommandEncoder();
-                mPasses[index].record(encoder, mProfileSession.timestampWritesFor(index));
-                encoder->end();
-                bool submitNow = false;
+            }
+            const uint32_t batchBegin = batchPassBegin(batchIndex);
+            const uint32_t batchEnd = mBatches[batchIndex].end;
+            const uint32_t passCount = batchEnd - batchBegin;
+            const uint32_t sliceCount = mBatchStates[batchIndex].sliceCount;
+            const uint32_t base = passCount / sliceCount;
+            const uint32_t rem = passCount % sliceCount;
+            const uint32_t sliceBegin = batchBegin + sliceIndex * base + eastl::min(sliceIndex, rem);
+            const uint32_t sliceEnd = sliceBegin + base + (sliceIndex < rem ? 1u : 0u);
+
+            auto encoder = mDevice->queue(mBatches[batchIndex].queue)->createCommandEncoder();
+            bool stopped = false;
+            for (uint32_t p = sliceBegin; p < sliceEnd; ++p)
+            {
+                if (mStopping.load(eastl::memory_order_acquire))
                 {
-                    std::lock_guard lock(mMutex);
-                    mEncoders[index] = eastl::move(encoder);
-                    const uint32_t b = mPassToBatch[index];
-                    if (--mBatchRemainingPasses[b] == 0 && mBatchPendingDeps[b] == 0 && !mBatchQueued[b] &&
-                        !mStopping.load(eastl::memory_order_acquire))
+                    stopped = true;
+                    break;
+                }
+                mPasses[p].record(encoder, mProfileSession.timestampWritesFor(p));
+            }
+            if (stopped)
+            {
+                continue;
+            }
+            encoder->end();
+
+            bool submitNow = false;
+            {
+                std::lock_guard lock(mMutex);
+                if (!mStopping.load(eastl::memory_order_acquire))
+                {
+                    auto &state = mBatchStates[batchIndex];
+                    state.encoders[sliceIndex] = eastl::move(encoder);
+                    if (--state.remainingSlices == 0u && state.pendingDeps == 0u)
                     {
-                        mBatchQueued[b] = true;
-                        mReadyBatches.push_back(b);
+                        mReadyBatches.push_back(batchIndex);
                         submitNow = true;
                     }
                 }
-                if (submitNow)
+            }
+            if (submitNow)
+            {
+                submitReadyBatches();
+            }
+        }
+        tryFinish();
+    }
+
+    bool GpuGraphExecution::popNextSubmitBatchLocked(
+        uint32_t &outBatchIndex,
+        eastl::vector<RHI::CommandEncoder> &outEncoders,
+        eastl::vector<RHI::Submission> &outWaits) noexcept
+    {
+        if (mReadyBatches.empty() || mStopping.load(eastl::memory_order_acquire))
+        {
+            return false;
+        }
+        outBatchIndex = mReadyBatches.back();
+        mReadyBatches.pop_back();
+        ++mInFlightSubmits;
+        outEncoders = eastl::move(mBatchStates[outBatchIndex].encoders);
+        const uint32_t begin = batchPassBegin(outBatchIndex);
+        for (uint32_t predecessor : mBatches[outBatchIndex].waits)
+        {
+            outWaits.push_back(*mBatchStates[predecessor].submission);
+        }
+        for (uint32_t p = begin; p < mBatches[outBatchIndex].end; ++p)
+        {
+            for (const auto &externalWait : mPasses[p].externalWaits)
+            {
+                if (externalWait.isValid() && eastl::find(outWaits.begin(), outWaits.end(), externalWait) == outWaits.end())
                 {
-                    submitReadyBatches();
+                    outWaits.push_back(externalWait);
                 }
             }
         }
-        catch (...)
+        return true;
+    }
+
+    bool GpuGraphExecution::recordBatchSubmissionLocked(uint32_t batchIndex, RHI::Submission submission) noexcept
+    {
+        auto &state = mBatchStates[batchIndex];
+        state.submission = eastl::move(submission);
+        state.submitted = true;
+        ++mSubmittedBatches;
+        const uint32_t queueIndex = mBatches[batchIndex].queue;
+        if (queueIndex < mQueueUnsubmittedAdmitted.size() && mQueueUnsubmittedAdmitted[queueIndex] > 0u)
         {
-            fail(std::current_exception());
+            --mQueueUnsubmittedAdmitted[queueIndex];
         }
+        const bool stopping = mStopping.load(eastl::memory_order_acquire);
+        const bool trackCompletion = state.hasCompletionNode || state.dependents.empty() || stopping;
+        if (trackCompletion)
         {
-            std::lock_guard lock(mMutex);
-            --mRecording;
+            state.awaitAttempted = true;
+            state.completionTracked = true;
+            ++mPendingCompletions;
         }
-        ensureRecordingProgress();
-        tryFinish();
+        if (!stopping)
+        {
+            for (uint32_t dep : state.dependents)
+            {
+                auto &depState = mBatchStates[dep];
+                if (--depState.pendingDeps == 0u)
+                {
+                    if (depState.remainingSlices == 0u)
+                    {
+                        mReadyBatches.push_back(dep);
+                    }
+                    else if (depState.recordingAdmitted && depState.nextSlice < depState.sliceCount)
+                    {
+                        const auto lookaheadIt = eastl::find(mLookaheadBatches.begin(), mLookaheadBatches.end(), dep);
+                        if (lookaheadIt != mLookaheadBatches.end())
+                        {
+                            mLookaheadBatches.erase(lookaheadIt);
+                            mRecordReadyBatches.push_back(dep);
+                        }
+                    }
+                    else if (!depState.recordingAdmitted)
+                    {
+                        admitLookaheadForQueueLocked(mBatches[dep].queue);
+                    }
+                }
+            }
+            admitLookaheadForQueueLocked(queueIndex);
+        }
+        return trackCompletion;
     }
 
     void GpuGraphExecution::submitReadyBatches() noexcept
@@ -743,192 +590,82 @@ namespace GVM::Core::Private
         for (;;)
         {
             uint32_t batchIndex = UINT32_MAX;
-            uint32_t batchPassCount = 0;
-            uint32_t reservedEncoders = 0;
             eastl::vector<RHI::CommandEncoder> encoders;
             eastl::vector<RHI::Submission> waits;
             {
                 std::lock_guard lock(mMutex);
-                if (mReadyBatches.empty() || mStopping.load(eastl::memory_order_acquire))
+                if (!popNextSubmitBatchLocked(batchIndex, encoders, waits))
                 {
                     break;
-                }
-                batchIndex = mReadyBatches.back();
-                mReadyBatches.pop_back();
-                ++mInFlightSubmits;
-                reservedEncoders = eastl::exchange(mBatchReservedEncoders[batchIndex], 0u);
-                const uint32_t begin = batchIndex == 0 ? 0 : mBatches[batchIndex - 1].end;
-                batchPassCount = mBatches[batchIndex].end - begin;
-                encoders.assign(mEncoders.begin() + begin, mEncoders.begin() + mBatches[batchIndex].end);
-                for (uint32_t p = begin; p < mBatches[batchIndex].end; ++p)
-                {
-                    mEncoders[p] = {};
-                }
-                for (uint32_t predecessor : mBatches[batchIndex].waits)
-                {
-                    waits.push_back(*mSubmissions[predecessor]);
-                }
-                for (uint32_t p = begin; p < mBatches[batchIndex].end; ++p)
-                {
-                    for (const auto &externalWait : mPasses[p].externalWaits)
-                    {
-                        if (externalWait.isValid() && eastl::find(waits.begin(), waits.end(), externalWait) == waits.end())
-                        {
-                            waits.push_back(externalWait);
-                        }
-                    }
                 }
             }
 
             const uint32_t queueIndex = mBatches[batchIndex].queue;
-            const uint32_t batchBeginPass = batchIndex == 0 ? 0 : mBatches[batchIndex - 1].end;
+            const uint32_t batchBeginPass = batchPassBegin(batchIndex);
             const uint32_t batchEndPass = mBatches[batchIndex].end;
-            RHI::Submission submission;
-            bool submitted = false;
-            try
+            if (mProfileSession.hasBatchQueries(batchBeginPass, batchEndPass))
             {
-                if (mProfileSession.hasBatchQueries(batchBeginPass, batchEndPass))
-                {
-                    auto resolveEncoder = mDevice->queue(queueIndex)->createCommandEncoder();
-                    mProfileSession.encodeBatchResolve(queueIndex, batchBeginPass, batchEndPass, resolveEncoder);
-                    resolveEncoder->end();
-                    encoders.push_back(eastl::move(resolveEncoder));
-                }
+                auto resolveEncoder = mDevice->queue(queueIndex)->createCommandEncoder();
+                mProfileSession.encodeBatchResolve(queueIndex, batchBeginPass, batchEndPass, resolveEncoder);
+                resolveEncoder->end();
+                encoders.push_back(eastl::move(resolveEncoder));
+            }
+            RHI::Submission submission;
+            {
                 auto lock = mDevice->lockQueue(queueIndex);
                 submission = mDevice->queue(queueIndex)->submit(encoders, waits);
-                submitted = true;
-            }
-            catch (...)
-            {
-                fail(std::current_exception());
-                encoders.clear();
-                if (reservedEncoders > 0u)
-                {
-                    mDevice->releaseQueueEncoders(queueIndex, reservedEncoders);
-                }
-                {
-                    std::lock_guard lock(mMutex);
-                    --mInFlightSubmits;
-                }
-                break;
             }
             encoders.clear();
 
-            if (submitted)
+            RHI::Submission callbackSub = submission;
+            bool trackCompletion = false;
             {
-                RHI::Submission callbackSub = submission;
-                bool trackCompletion = false;
+                std::lock_guard lock(mMutex);
+                trackCompletion = recordBatchSubmissionLocked(batchIndex, eastl::move(submission));
+            }
+            const bool registered = trackCompletion && awaitBatchSubmission(batchIndex, queueIndex, callbackSub);
+            uint32_t wakeLanes = 0u;
+            {
+                std::lock_guard lock(mMutex);
+                if (trackCompletion && !registered)
                 {
-                    std::lock_guard lock(mMutex);
-                    mSubmissions[batchIndex] = eastl::move(submission);
-                    mBatchSubmitted[batchIndex] = true;
-                    const auto &qBatches = mQueueBatches[queueIndex];
-                    auto &cursor = mQueueSubmittedCursor[queueIndex];
-                    while (cursor < qBatches.size() && mBatchSubmitted[qBatches[cursor]])
-                    {
-                        ++cursor;
-                    }
-                    mQueueUnsubmittedPasses[queueIndex] -= batchPassCount;
-                    ++mSubmittedBatches;
-                    const bool stopping = mStopping.load(eastl::memory_order_acquire);
-                    trackCompletion = mBatchHasCompletionNode[batchIndex] ||
-                        mBatchDependents[batchIndex].empty() ||
-                        stopping;
-                    if (trackCompletion)
-                    {
-                        mBatchAwaitAttempted[batchIndex] = true;
-                        mBatchCompletionTracked[batchIndex] = true;
-                        ++mPendingCompletions;
-                    }
-                    if (!stopping)
-                    {
-                        for (uint32_t dep : mBatchDependents[batchIndex])
-                        {
-                            if (--mBatchPendingDeps[dep] == 0 && mBatchRemainingPasses[dep] == 0 && !mBatchQueued[dep])
-                            {
-                                mBatchQueued[dep] = true;
-                                mReadyBatches.push_back(dep);
-                            }
-                        }
-                    }
+                    mBatchStates[batchIndex].completionTracked = false;
+                    --mPendingCompletions;
                 }
-                if (reservedEncoders > 0u)
+                --mInFlightSubmits;
+                if (!mStopping.load(eastl::memory_order_acquire) && mRecording < mLanes)
                 {
-                    mDevice->releaseQueueEncoders(queueIndex, reservedEncoders);
-                }
-                if (trackCompletion)
-                {
-                    bool registered = false;
-                    try
+                    const uint32_t neededForOtherLanes = mReadyBatches.empty()
+                        ? (mUnclaimedReadySlices > 1u ? mUnclaimedReadySlices - 1u : 0u)
+                        : mUnclaimedReadySlices;
+                    if (neededForOtherLanes > 0u)
                     {
-                        mDevice->awaitSubmission(
-                            queueIndex,
-                            callbackSub,
-                            BatchCompletionCallback(mRuntime, shared_from_this(), batchIndex));
-                        registered = true;
+                        wakeLanes = eastl::min(mLanes - mRecording, neededForOtherLanes);
+                        mRecording += wakeLanes;
                     }
-                    catch (...)
-                    {
-                        fail(std::current_exception());
-                        try
-                        {
-                            callbackSub.wait();
-                        }
-                        catch (...)
-                        {
-                            fail(std::current_exception());
-                        }
-                    }
-                    {
-                        std::lock_guard lock(mMutex);
-                        if (!registered)
-                        {
-                            mBatchCompletionTracked[batchIndex] = false;
-                            --mPendingCompletions;
-                        }
-                        --mInFlightSubmits;
-                    }
-                }
-                else
-                {
-                    std::lock_guard lock(mMutex);
-                    --mInFlightSubmits;
                 }
             }
+            if (wakeLanes > 0u)
+            {
+                scheduleRecordingLanes(wakeLanes);
+            }
         }
-        ensureRecordingProgress();
-        tryFinish();
     }
 
     void GpuGraphExecution::onBatchCompleted(uint32_t batch) noexcept
     {
-        try
+        const bool batchCompleted = !mBatchStates[batch].submission || mBatchStates[batch].submission->isComplete();
+        GVM_REQUIRE(batchCompleted, "GPU batch completion callback fired before submission completed.");
+        if (!mStopping.load(eastl::memory_order_acquire))
         {
-            bool batchCompleted = true;
-            if (mSubmissions[batch])
+            const uint32_t begin = batchPassBegin(batch);
+            for (uint32_t index = begin; index < mBatches[batch].end; ++index)
             {
-                batchCompleted = mSubmissions[batch]->isComplete();
-            }
-            if (!batchCompleted)
-            {
-                throw std::runtime_error("GPU batch completion callback fired before submission completed.");
-            }
-            if (!mStopping.load(eastl::memory_order_acquire))
-            {
-                const uint32_t begin = batch == 0 ? 0 : mBatches[batch - 1].end;
-                for (uint32_t index = begin; index < mBatches[batch].end; ++index)
+                if (mPasses[index].completionNode != UINT32_MAX)
                 {
-                    if (mPasses[index].completionNode != UINT32_MAX)
-                    {
-                        mProgress(mPasses[index].completionNode);
-                    }
+                    mProgress(mPasses[index].completionNode);
                 }
             }
-        }
-        catch (...)
-        {
-            // Device loss terminates this completion; other accepted batches still drain.
-            fail(std::current_exception());
         }
         {
             std::lock_guard lock(mMutex);
@@ -938,19 +675,20 @@ namespace GVM::Core::Private
             {
                 const uint32_t b = releaseStack.back();
                 releaseStack.pop_back();
-                if (b >= mBatchLoadRetained.size() || !mBatchLoadRetained[b])
+                if (b >= mBatchStates.size() || !mBatchStates[b].loadRetained)
                 {
                     continue;
                 }
-                mBatchLoadRetained[b] = false;
+                mBatchStates[b].loadRetained = false;
                 mDevice->releaseQueueLoad(mBatches[b].queue);
-                if (mBatches[b].previousOnQueue != UINT32_MAX && mBatchLoadRetained[mBatches[b].previousOnQueue])
+                const uint32_t prevOnQueue = mBatches[b].previousOnQueue;
+                if (prevOnQueue != UINT32_MAX && mBatchStates[prevOnQueue].loadRetained)
                 {
-                    releaseStack.push_back(mBatches[b].previousOnQueue);
+                    releaseStack.push_back(prevOnQueue);
                 }
                 for (uint32_t pred : mBatches[b].waits)
                 {
-                    if (pred != UINT32_MAX && mBatchLoadRetained[pred])
+                    if (pred != UINT32_MAX && mBatchStates[pred].loadRetained)
                     {
                         releaseStack.push_back(pred);
                     }
@@ -961,122 +699,124 @@ namespace GVM::Core::Private
         tryFinish();
     }
 
+    void GpuGraphExecution::collectUncoveredFrontierBatchesLocked(
+        eastl::vector<eastl::pair<uint32_t, RHI::Submission>> &outFrontier) noexcept
+    {
+        for (uint32_t b = 0; b < mBatches.size(); ++b)
+        {
+            auto &state = mBatchStates[b];
+            if (!state.submitted || state.completionTracked || state.awaitAttempted)
+            {
+                continue;
+            }
+            bool coveredBySubmittedDependent = false;
+            for (uint32_t dep : state.dependents)
+            {
+                if (mBatchStates[dep].submitted)
+                {
+                    coveredBySubmittedDependent = true;
+                    break;
+                }
+            }
+            if (!coveredBySubmittedDependent && state.submission)
+            {
+                state.awaitAttempted = true;
+                state.completionTracked = true;
+                ++mPendingCompletions;
+                outFrontier.emplace_back(b, *state.submission);
+            }
+        }
+    }
+
+    void GpuGraphExecution::awaitFrontierBatches(
+        const eastl::vector<eastl::pair<uint32_t, RHI::Submission>> &frontierBatches) noexcept
+    {
+        uint32_t failedRegistrations = 0u;
+        for (const auto &entry : frontierBatches)
+        {
+            const uint32_t batchIndex = entry.first;
+            if (!awaitBatchSubmission(batchIndex, mBatches[batchIndex].queue, entry.second))
+            {
+                std::lock_guard lock(mMutex);
+                mBatchStates[batchIndex].completionTracked = false;
+                --mPendingCompletions;
+                ++failedRegistrations;
+            }
+        }
+        if (failedRegistrations > 0)
+        {
+            tryFinish();
+        }
+    }
+
     void GpuGraphExecution::tryFinish() noexcept
     {
-        releaseAbandonedReservations();
+        eastl::vector<eastl::vector<RHI::CommandEncoder>> abandonedEncoders;
         eastl::vector<eastl::pair<uint32_t, RHI::Submission>> frontierBatches;
-        eastl::function<void(std::exception_ptr)> completion;
-        std::exception_ptr failure;
+        eastl::function<void(ExecutionStatus, const char *)> completion;
+        ExecutionStatus failureStatus = ExecutionStatus::Succeeded;
+        const char *failureDiagnostic = "";
         PassProfileSession finishedProfileSession;
         bool canHarvestProfile = false;
         {
             std::lock_guard lock(mMutex);
-            if (mCompletionCalled || mRecording != 0 || mInFlightSubmits != 0 || mPendingCompletions != 0)
+            if (mRecording == 0u && mInFlightSubmits == 0u &&
+                (mStopping.load(eastl::memory_order_acquire) || mSubmittedBatches == mBatches.size()))
             {
-                return;
-            }
-            if (!mStopping.load(eastl::memory_order_acquire) && mSubmittedBatches != mBatches.size())
-            {
-                return;
-            }
-            for (uint32_t b = 0; b < mBatches.size(); ++b)
-            {
-                if (!mBatchSubmitted[b] || mBatchCompletionTracked[b] || mBatchAwaitAttempted[b])
+                for (auto &state : mBatchStates)
                 {
-                    continue;
-                }
-                bool coveredBySubmittedDependent = false;
-                for (uint32_t dep : mBatchDependents[b])
-                {
-                    if (mBatchSubmitted[dep])
+                    if (!state.encoders.empty())
                     {
-                        coveredBySubmittedDependent = true;
-                        break;
+                        abandonedEncoders.push_back(eastl::move(state.encoders));
                     }
                 }
-                if (!coveredBySubmittedDependent && mSubmissions[b])
-                {
-                    mBatchAwaitAttempted[b] = true;
-                    mBatchCompletionTracked[b] = true;
-                    ++mPendingCompletions;
-                    frontierBatches.emplace_back(b, *mSubmissions[b]);
-                }
             }
-            if (frontierBatches.empty())
+            const bool readyToFinalize = mStarted && !mCompletionCalled &&
+                mRecording == 0u && mInFlightSubmits == 0u && mPendingCompletions == 0u &&
+                (mStopping.load(eastl::memory_order_acquire) || mSubmittedBatches == mBatches.size());
+            if (readyToFinalize)
             {
-                if (!mFailure)
+                collectUncoveredFrontierBatchesLocked(frontierBatches);
+                if (frontierBatches.empty())
                 {
-                    try
+                    if (mFailureStatus == ExecutionStatus::Succeeded)
                     {
-                        for (uint32_t b = 0; b < mBatches.size(); ++b)
+                        for (uint32_t b = 0u; b < mBatchStates.size(); ++b)
                         {
-                            if (mBatchSubmitted[b] && !mBatchCompletionTracked[b] && mSubmissions[b])
+                            auto &state = mBatchStates[b];
+                            if (state.submitted && !state.completionTracked && state.submission && !state.submission->isComplete())
                             {
-                                (void)mSubmissions[b]->isComplete();
+                                state.awaitAttempted = true;
+                                state.completionTracked = true;
+                                ++mPendingCompletions;
+                                frontierBatches.emplace_back(b, *state.submission);
                             }
                         }
                     }
-                    catch (...)
+                    if (frontierBatches.empty())
                     {
-                        mFailure = std::current_exception();
+                        releaseAllRetainedQueueLoads();
+                        mCompletionCalled = true;
+                        failureStatus = mFailureStatus;
+                        failureDiagnostic = mFailureDiagnostic;
+                        canHarvestProfile = mFailureStatus == ExecutionStatus::Succeeded &&
+                            !mStopping.load(eastl::memory_order_acquire) &&
+                            mSubmittedBatches == mBatches.size();
+                        finishedProfileSession = eastl::move(mProfileSession);
+                        completion = eastl::move(mCompletion);
                     }
                 }
-                for (size_t b = 0; b < mBatches.size(); ++b)
-                {
-                    if (b < mBatchLoadRetained.size() && mBatchLoadRetained[b])
-                    {
-                        mBatchLoadRetained[b] = false;
-                        mDevice->releaseQueueLoad(mBatches[b].queue);
-                    }
-                }
-                mCompletionCalled = true;
-                failure = mFailure;
-                canHarvestProfile = !mFailure &&
-                    !mStopping.load(eastl::memory_order_acquire) &&
-                    mSubmittedBatches == mBatches.size();
-                finishedProfileSession = eastl::move(mProfileSession);
-                completion = eastl::move(mCompletion);
             }
         }
+        abandonedEncoders.clear();
         if (!frontierBatches.empty())
         {
-            uint32_t failedRegistrations = 0;
-            for (const auto &entry : frontierBatches)
-            {
-                const uint32_t batchIndex = entry.first;
-                try
-                {
-                    mDevice->awaitSubmission(
-                        mBatches[batchIndex].queue,
-                        entry.second,
-                        BatchCompletionCallback(mRuntime, shared_from_this(), batchIndex));
-                }
-                catch (...)
-                {
-                    fail(std::current_exception());
-                    try
-                    {
-                        entry.second.wait();
-                    }
-                    catch (...)
-                    {
-                        fail(std::current_exception());
-                    }
-                    std::lock_guard lock(mMutex);
-                    mBatchCompletionTracked[batchIndex] = false;
-                    --mPendingCompletions;
-                    ++failedRegistrations;
-                }
-            }
-            if (failedRegistrations > 0)
-            {
-                tryFinish();
-            }
+            awaitFrontierBatches(frontierBatches);
             return;
         }
         if (finishedProfileSession.active())
         {
-            if (auto *profiler = mRuntime.passWeightProfiler())
+            if (auto *profiler = mRuntime->passWeightProfiler())
             {
                 if (canHarvestProfile)
                 {
@@ -1090,7 +830,7 @@ namespace GVM::Core::Private
         }
         if (completion)
         {
-            completion(failure);
+            completion(failureStatus, failureDiagnostic);
         }
     }
 }

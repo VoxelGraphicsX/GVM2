@@ -401,10 +401,10 @@ namespace
 
         pass = nullptr;
         bindGroup = nullptr;
-        device->freeBuffer(paramsBuffer);
-        device->freeBuffer(counter);
-        device->freeTexture(emptyTexture);
-        device->freeTexture(hiz);
+        paramsBuffer.reset();
+        counter.reset();
+        emptyTexture.reset();
+        hiz.reset();
         return gpuMips;
     }
 
@@ -438,6 +438,6 @@ namespace
         const auto maxCpu = buildCpuReference(depth, kWidth, kHeight, true);
         EXPECT_TRUE(mipChainsMatch(maxGpu, maxCpu, kWidth, kHeight, "max"));
 
-        device->freeTexture(sourceDepth);
+        sourceDepth.reset();
     }
 } // namespace

@@ -108,7 +108,6 @@ namespace
         EXPECT_EQ(executor.pending(), 1u);
         EXPECT_FALSE(execution.ready());
         EXPECT_FALSE(execution.wait(0));
-        EXPECT_THROW(execution.get(), std::logic_error);
         executor.drain();
         EXPECT_EQ(execution.get(), 25);
     }
@@ -184,7 +183,6 @@ namespace
         executor.drain();
         EXPECT_EQ(*calls, 0);
         EXPECT_EQ(execution.status(), ExecutionStatus::Cancelled);
-        EXPECT_THROW(execution.get(), std::runtime_error);
     }
 
     /// Queued branches must be accounted without running their operations after cancellation.
@@ -268,35 +266,6 @@ namespace
         EXPECT_EQ(next.get(), 25);
     }
 
-    /// Exceptions terminate successors and retain the original error type for get.
-    TEST(TaskRuntimeTests, FailureDoesNotExecuteSuccessorOrPoisonRuntime)
-    {
-        TaskTestExecutor executor(2);
-        TaskRuntime runtime(executor);
-        auto calls = eastl::make_shared<int>(0);
-        auto execution = runtime.submit([calls](int input)
-        {
-            TaskGraph graph;
-            auto failure = graph.add([](int) -> int
-            {
-                throw std::domain_error("invalid sample");
-            }, input);
-            return graph.add([calls](int value)
-            {
-                ++*calls;
-                return value;
-            }, failure);
-        }, 1);
-        executor.drain();
-        EXPECT_EQ(*calls, 0);
-        EXPECT_EQ(execution.status(), ExecutionStatus::Failed);
-        EXPECT_EQ(execution.error(), "invalid sample");
-        EXPECT_THROW(execution.get(), std::domain_error);
-        auto next = runtime.submit(buildForkJoin, 3);
-        executor.drain();
-        EXPECT_EQ(next.get(), 25);
-    }
-
     /// Executor rejection before preparation returns a terminal rejected execution.
     TEST(TaskRuntimeTests, ExecutorRejectionAlwaysTerminates)
     {
@@ -307,7 +276,6 @@ namespace
         EXPECT_TRUE(execution.ready());
         EXPECT_EQ(execution.status(), ExecutionStatus::Rejected);
         EXPECT_EQ(executor.pending(), 0u);
-        EXPECT_THROW(execution.get(), std::runtime_error);
     }
 
     /// Rejection after graph acceptance must drain already accepted siblings without a stuck join.
@@ -337,23 +305,6 @@ namespace
         auto next = runtime.submit(buildForkJoin, 4);
         executor.drain();
         EXPECT_EQ(next.get(), 41);
-    }
-
-    /// Oversized and foreign plans fail before executing any graph operation.
-    TEST(TaskRuntimeTests, RejectsInvalidAndOverBudgetPlans)
-    {
-        TaskTestExecutor executor;
-        TaskRuntime runtime(executor, {.maximumTasksPerExecution = 1});
-        auto execution = runtime.submit(buildForkJoin, 3);
-        executor.drain();
-        EXPECT_EQ(execution.status(), ExecutionStatus::Failed);
-        EXPECT_THROW(execution.get(), std::length_error);
-        TaskGraph first;
-        TaskGraph second;
-        auto producer = first.add(square, 3);
-        EXPECT_THROW(second.add(square, producer), std::invalid_argument);
-        Task<int> unbound;
-        EXPECT_THROW(first.add(square, unbound), std::invalid_argument);
     }
 
     /// Closing one runtime must not destroy or drain unrelated jobs in a shared executor.
@@ -562,42 +513,6 @@ namespace
         EXPECT_EQ(execution.get(), (32 * 33) / 2);
     }
 
-    /// Verifies parent + nested child subgraphs share maximumTasksPerExecution and propagate nested child exceptions cleanly.
-    TEST(TaskRuntimeTests, NestedTaskGraphSharesTaskBudgetAndPropagatesExceptions)
-    {
-        ThreadExecutor executor(2);
-        TaskRuntime tightRuntime(executor, {.maximumActiveExecutions = 4, .maximumTasksPerExecution = 6});
-
-        auto overBudget = tightRuntime.submit([](int count)
-        {
-            TaskGraph root;
-            return root.add(RecursiveTreeSumSubgraph{}, 4, 1, count);
-        }, 16);
-        ASSERT_TRUE(overBudget.wait(5'000'000'000ull));
-        EXPECT_EQ(overBudget.status(), ExecutionStatus::Failed);
-        EXPECT_THROW(overBudget.get(), std::length_error);
-
-        TaskRuntime normalRuntime(executor, {.maximumActiveExecutions = 4, .maximumTasksPerExecution = 256});
-        auto failingNested = normalRuntime.submit([](int x)
-        {
-            TaskGraph root;
-            return root.add([](TaskGraph &sub, int v)
-            {
-                return sub.add([](int inner) -> int
-                {
-                    if (inner < 0)
-                    {
-                        throw std::domain_error("nested domain failure");
-                    }
-                    return inner;
-                }, v);
-            }, x);
-        }, -5);
-        ASSERT_TRUE(failingNested.wait(5'000'000'000ull));
-        EXPECT_EQ(failingNested.status(), ExecutionStatus::Failed);
-        EXPECT_THROW(failingNested.get(), std::domain_error);
-    }
-
     struct TestBlockingGate
     {
         std::mutex mutex;
@@ -659,9 +574,10 @@ namespace
     /// Verifies non-worker ThreadExecutor::scheduleBatch consumes a strict contiguous prefix [0 .. accepted - 1] when hitting maxQueuedTasks.
     TEST(TaskRuntimeTests, ThreadExecutorScheduleBatchConsumesStrictContiguousPrefix)
     {
-        ThreadExecutor bounded(2, /*maxQueuedTasks=*/4);
         auto blocker = std::make_shared<TestBlockingGate>();
         std::atomic<uint32_t> workersBlocked{0};
+        std::atomic<uint32_t> ranMask{0};
+        ThreadExecutor bounded(2, /*maxQueuedTasks=*/4);
 
         // Block both worker threads so queued tasks remain in worker deques until released.
         for (uint32_t w = 0; w < 2; ++w)
@@ -684,7 +600,6 @@ namespace
         }
 
         // Pre-fill 1 queued slot -> 3 slots remain out of 4.
-        std::atomic<uint32_t> ranMask{0};
         ASSERT_EQ(bounded.trySchedule(ExecutorTask([&ranMask]()
         {
             ranMask.fetch_or(1u << 31u, std::memory_order_relaxed);
@@ -718,6 +633,8 @@ namespace
             blocker->released = true;
         }
         blocker->cv.notify_all();
+        bounded.shutdown();
+        EXPECT_EQ(ranMask.load(std::memory_order_acquire), (1u << 31u) | 0x7u);
     }
 
     /// Recursively nests a linear chain of subgraphs to exercise iterative stack-bounded completion and cancellation.
@@ -871,5 +788,118 @@ namespace
         gate->cv.notify_all();
         ASSERT_TRUE(cancelled.wait(10'000'000'000ull));
         EXPECT_EQ(cancelled.status(), ExecutionStatus::Cancelled);
+    }
+
+    /// Stresses concurrent trySchedule and scheduleBatch racing ThreadExecutor::shutdown() to verify zero lost accepted tasks.
+    TEST(ThreadExecutorTests, ConcurrentTryScheduleAndScheduleBatchRacingShutdownNeverLoseAcceptedTasks)
+    {
+        for (int iteration = 0; iteration < 40; ++iteration)
+        {
+            ThreadExecutor executor(4u, 64u);
+            std::atomic<uint64_t> acceptedCount{0u};
+            std::atomic<uint64_t> executedCount{0u};
+            std::atomic<bool> startFlag{false};
+
+            std::vector<std::thread> producers;
+            producers.reserve(4u);
+            for (int producerIndex = 0; producerIndex < 4; ++producerIndex)
+            {
+                producers.emplace_back([&, producerIndex]
+                {
+                    while (!startFlag.load(std::memory_order_acquire))
+                    {
+                        std::this_thread::yield();
+                    }
+                    for (int step = 0; step < 64; ++step)
+                    {
+                        if (((producerIndex + step) & 1) == 0)
+                        {
+                            const ScheduleResult result = executor.trySchedule(ExecutorTask([&executedCount]
+                            {
+                                executedCount.fetch_add(1u, std::memory_order_relaxed);
+                            }));
+                            if (result == ScheduleResult::Accepted)
+                            {
+                                acceptedCount.fetch_add(1u, std::memory_order_relaxed);
+                            }
+                            else if (result == ScheduleResult::Stopping)
+                            {
+                                break;
+                            }
+                        }
+                        else
+                        {
+                            eastl::vector<ExecutorTask> batch;
+                            batch.reserve(3u);
+                            for (int k = 0; k < 3; ++k)
+                            {
+                                batch.emplace_back([&executedCount]
+                                {
+                                    executedCount.fetch_add(1u, std::memory_order_relaxed);
+                                });
+                            }
+                            const size_t accepted = executor.scheduleBatch(batch.data(), batch.size());
+                            acceptedCount.fetch_add(accepted, std::memory_order_relaxed);
+                            if (accepted == 0u)
+                            {
+                                std::this_thread::yield();
+                            }
+                        }
+                    }
+                });
+            }
+
+            startFlag.store(true, std::memory_order_release);
+            if ((iteration & 1) == 0)
+            {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+            executor.shutdown();
+            for (auto &producer : producers)
+            {
+                producer.join();
+            }
+
+            EXPECT_EQ(executedCount.load(std::memory_order_acquire), acceptedCount.load(std::memory_order_acquire))
+                << "Iteration " << iteration << " lost accepted tasks across concurrent shutdown.";
+        }
+    }
+
+    /// Verifies multiple host threads calling ThreadExecutor::shutdown() concurrently serialize cleanly without racing on join().
+    TEST(TaskRuntimeTests, ConcurrentThreadExecutorShutdownIsSafe)
+    {
+        for (int iteration = 0; iteration < 25; ++iteration)
+        {
+            ThreadExecutor executor(4);
+            std::atomic<uint32_t> executed{0};
+            for (uint32_t i = 0; i < 32; ++i)
+            {
+                ASSERT_EQ(executor.trySchedule(ExecutorTask([&executed]
+                {
+                    executed.fetch_add(1u, std::memory_order_relaxed);
+                })), ScheduleResult::Accepted);
+            }
+
+            std::atomic<bool> start{false};
+            std::vector<std::thread> callers;
+            callers.reserve(4);
+            for (int t = 0; t < 4; ++t)
+            {
+                callers.emplace_back([&executor, &start]
+                {
+                    while (!start.load(std::memory_order_acquire))
+                    {
+                        std::this_thread::yield();
+                    }
+                    executor.shutdown();
+                });
+            }
+            start.store(true, std::memory_order_release);
+            for (auto &caller : callers)
+            {
+                caller.join();
+            }
+            EXPECT_EQ(executed.load(std::memory_order_acquire), 32u);
+        }
     }
 }

@@ -224,12 +224,43 @@ inline T atomicMin(threadgroup atomic<T>& a, U b)
 template<typename T>
 inline T firstbitlow(T x)
 {
-    return ctz(x);
+    return select(ctz(x), T(~0), x == T(0));
 }
-template<typename T>
-inline T firstbithigh(T x)
+inline uint firstbithigh(uint x)
 {
-    return sizeof(T) * 8-1-clz(x);
+    return x == 0u ? ~0u : (31u - clz(x));
+}
+inline uint2 firstbithigh(uint2 x)
+{
+    return select(uint2(31u) - clz(x), uint2(~0u), x == uint2(0u));
+}
+inline uint3 firstbithigh(uint3 x)
+{
+    return select(uint3(31u) - clz(x), uint3(~0u), x == uint3(0u));
+}
+inline uint4 firstbithigh(uint4 x)
+{
+    return select(uint4(31u) - clz(x), uint4(~0u), x == uint4(0u));
+}
+inline int firstbithigh(int x)
+{
+    const int bits = x < 0 ? ~x : x;
+    return bits == 0 ? -1 : (31 - clz(bits));
+}
+inline int2 firstbithigh(int2 x)
+{
+    const int2 bits = select(x, ~x, x < int2(0));
+    return select(int2(31) - clz(bits), int2(-1), bits == int2(0));
+}
+inline int3 firstbithigh(int3 x)
+{
+    const int3 bits = select(x, ~x, x < int3(0));
+    return select(int3(31) - clz(bits), int3(-1), bits == int3(0));
+}
+inline int4 firstbithigh(int4 x)
+{
+    const int4 bits = select(x, ~x, x < int4(0));
+    return select(int4(31) - clz(bits), int4(-1), bits == int4(0));
 }
 
 template<typename T>
@@ -289,17 +320,18 @@ inline bool UGLC_WaveValuesEqual(T a, T b)
 template<typename T>
 inline uint4 UGLC_WaveMatch(T value, uint laneIndex, uint laneCount)
 {
+    uint4 matchedMask = uint4(0u);
     for (uint sourceLane = 0u; sourceLane < laneCount; ++sourceLane)
     {
         const T sourceValue = simd_broadcast(value, ushort(sourceLane));
         const uint4 candidateMask = UGLC_WaveActiveBallot(UGLC_WaveValuesEqual(value, sourceValue), laneCount);
         if (sourceLane == laneIndex)
         {
-            return candidateMask;
+            matchedMask = candidateMask;
         }
     }
 
-    return uint4(0u);
+    return matchedMask;
 }
 template<typename T>
 inline T QuadReadLaneAt(T x, uint index)
@@ -382,15 +414,33 @@ inline void atomicCompareExchange(device atomic<T>& atom, T compare, T value, de
     originalValue = original;
 }
 
-/** Orders device-memory accesses across the device without introducing a threadgroup rendezvous. */
+/** Writes a threadgroup compare-exchange result to threadgroup memory without reevaluating its output lvalue. */
+template <class T>
+inline void atomicCompareExchange(threadgroup atomic<T>& atom, T compare, T value, threadgroup T &originalValue)
+{
+    T original;
+    atomicCompareExchange(atom, compare, value, original);
+    originalValue = original;
+}
+
+/** Writes a device compare-exchange result to threadgroup memory without reevaluating its output lvalue. */
+template <class T>
+inline void atomicCompareExchange(device atomic<T>& atom, T compare, T value, threadgroup T &originalValue)
+{
+    T original;
+    atomicCompareExchange(atom, compare, value, original);
+    originalValue = original;
+}
+
+/** Orders device and texture memory accesses across the device without introducing a threadgroup rendezvous. */
 void DeviceMemoryBarrier()
 {
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_device);
 }
 
 void DeviceMemoryBarrierWithGroupSync()
 {
-    threadgroup_barrier(mem_flags::mem_device);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_texture);
 }
 
 /** Orders workgroup-memory accesses within the current threadgroup without a rendezvous. */
@@ -402,6 +452,12 @@ void GroupMemoryBarrier()
 void GroupMemoryBarrierWithGroupSync()
 {
     threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+/** Orders device, threadgroup, and texture memory accesses without introducing a threadgroup rendezvous. */
+void AllMemoryBarrier()
+{
+    atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_device);
 }
 
 void AllMemoryBarrierWithGroupSync()

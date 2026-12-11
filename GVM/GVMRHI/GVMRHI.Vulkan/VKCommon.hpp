@@ -4,6 +4,14 @@
 #define VK_NO_PROTOTYPES
 #endif
 
+#ifndef VULKAN_HPP_NO_EXCEPTIONS
+#define VULKAN_HPP_NO_EXCEPTIONS 1
+#endif
+
+#ifndef VULKAN_HPP_ASSERT_ON_RESULT
+#define VULKAN_HPP_ASSERT_ON_RESULT(...) ((void)0)
+#endif
+
 #ifndef VULKAN_HPP_DISPATCH_LOADER_DYNAMIC
 #define VULKAN_HPP_DISPATCH_LOADER_DYNAMIC 1
 #endif
@@ -51,6 +59,13 @@
 #if __has_include(<X11/Xlib.h>) && !defined(VK_USE_PLATFORM_XLIB_KHR)
 #define VK_USE_PLATFORM_XLIB_KHR 1
 #include <X11/Xlib.h>
+#undef Bool
+#undef True
+#undef False
+#undef None
+#undef Success
+#undef Always
+#undef Status
 #endif
 #endif
 
@@ -88,6 +103,7 @@ typedef VkResult(VKAPI_PTR *PFN_vkCreateSurfaceOHOS)(
     VkSurfaceKHR *pSurface);
 #endif
 
+#include <GVMRHI/GVMAssert.hpp>
 #include <GVMRHI/GVMRHI.hpp>
 
 #include <EASTL/shared_ptr.h>
@@ -97,7 +113,6 @@ typedef VkResult(VKAPI_PTR *PFN_vkCreateSurfaceOHOS)(
 
 #include <EASTL/atomic.h>
 #include <mutex>
-#include <stdexcept>
 
 namespace GVM::RHI::Vulkan
 {
@@ -119,8 +134,6 @@ namespace GVM::RHI::Vulkan
     template <typename... Mutexes>
     ScopedLock(Mutexes &...) -> ScopedLock<Mutexes...>;
 
-    using Exception = std::exception;
-
     template <typename Container>
     auto toEastlVector(const Container &container)
     {
@@ -134,6 +147,69 @@ namespace GVM::RHI::Vulkan
         return result;
     }
 
+    /** Logs a failed Vulkan result and aborts immediately without exception unwinding. */
+    [[noreturn]] inline void vkFailFast(vk::Result result, const char *operation) noexcept
+    {
+        const std::string detail = std::string(operation != nullptr ? operation : "Vulkan call") +
+            " failed with VkResult " + std::to_string(static_cast<int>(result)) +
+            " (" + vk::to_string(result) + ").";
+        GVM_FATAL(detail.c_str());
+    }
+
+    /** Unwraps a vulkan.hpp ResultValue after verifying vk::Result::eSuccess. */
+    template <typename T>
+    [[nodiscard]] T vkUnwrap(vk::ResultValue<T> &&resultValue, const char *operation)
+    {
+        if (resultValue.result != vk::Result::eSuccess) [[unlikely]]
+        {
+            vkFailFast(resultValue.result, operation);
+        }
+        return std::move(resultValue.value);
+    }
+
+    /** Verifies a vulkan.hpp vk::Result is eSuccess, terminating with diagnostics otherwise. */
+    inline void vkCheck(vk::Result result, const char *operation) noexcept
+    {
+        if (result != vk::Result::eSuccess) [[unlikely]]
+        {
+            vkFailFast(result, operation);
+        }
+    }
+
     /** Queue timeline value signaled by a submission; 0 means no submission and is already retired. */
     using VKSubmissionSerial = uint64_t;
+
+    /** Bounds backend timeline storage for the main, compute, and transfer queue selections. */
+    inline constexpr uint32_t MaxDeviceQueues = 3u;
+
+    /** Color pixel-local reads stay in GENERAL across color, input attachment, and descriptor views for Vulkan/MoltenVK compatibility. */
+    [[nodiscard]] inline constexpr vk::ImageLayout resolvePixelLocalColorInputLayout() noexcept
+    {
+        return vk::ImageLayout::eGeneral;
+    }
+
+    class VKInstance;
+    class VKDevice;
+    class VKQueue;
+    class VKQuerySet;
+    class VKSwapchain;
+    class VKCommandEncoder;
+    struct VKCommandBufferContext;
+    class VKTaskDependencyResolver;
+    class VKBlitPassEncoder;
+    class VKComputePassEncoder;
+    class VKRenderPassEncoder;
+    class VKBuffer;
+    class VKTexture;
+    class VKTextureView;
+    class VKSampler;
+    class VKShaderModule;
+    class VKBindGroupLayout;
+    class VKBindGroup;
+    class VKResourceStateDB;
+    class VKPresentManager;
+    class VKPipelineLayout;
+    class VKComputePipeline;
+    class VKRenderPipeline;
+    class VKTransientDescriptorAllocator;
 } // namespace GVM::RHI::Vulkan

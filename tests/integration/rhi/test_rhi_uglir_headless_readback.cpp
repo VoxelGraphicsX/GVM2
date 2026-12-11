@@ -32,11 +32,11 @@ namespace
         return GVM::Tests::readTextFile(GVM::Tests::requireEnvPath("GVM_TEST_DSL_GENERATED_DIR") / relativePath);
     }
 
-    /** Returns true when the generated host header keeps the experimental HLSL payload empty. */
+    /** Returns true when the generated host header omits legacy HLSL payloads. */
     bool generatedHeaderHasEmptyHLSLPayload()
     {
         const std::string generatedHeader = readGeneratedDebugArtifact("generate_result.hpp");
-        return generatedHeader.find("eastl::string{},") != std::string::npos;
+        return generatedHeader.find("hlslSource") == std::string::npos;
     }
 
     /** Computes the CPU reference expected from the experimental headless readback shader. */
@@ -184,10 +184,10 @@ namespace
 
         pass = nullptr;
         bindGroup = nullptr;
-        device->freeBuffer(counterBuffer);
-        device->freeBuffer(outputBuffer);
-        device->freeBuffer(valuesBBuffer);
-        device->freeBuffer(valuesABuffer);
-        device->freeBuffer(paramsBuffer);
+        counterBuffer.reset();
+        outputBuffer.reset();
+        valuesBBuffer.reset();
+        valuesABuffer.reset();
+        paramsBuffer.reset();
     }
 } // namespace

@@ -3,204 +3,116 @@
 #include "VKBindingUtils.hpp"
 #include "VKBuffer.hpp"
 #include "VKDevice.hpp"
+#include "VKDiagnostics.hpp"
 #include "VKEnumUtils.hpp"
-#include "VKSampler.hpp"
 #include "VKTexture.hpp"
-#include "VKTextureView.hpp"
 
 #include <GVMRHI/Private/ArgumentValidation.hpp>
 #include <GVMRHI/Private/TextureViewResolution.hpp>
 
+#include <EASTL/algorithm.h>
 #include <EASTL/string.h>
 
+#include <chrono>
 #include <cstdint>
 
 namespace GVM::RHI::Vulkan
 {
     namespace
     {
-        bool bufferSupportsBinding(const VKBuffer *buffer, BufferBindingType bindingType)
+        constexpr eastl::string_view DescriptorPoolStoreLogCategory = "gvmrhi.vulkan.descriptor_pool_store";
+        constexpr uint32_t TransientSetsPerPage = 16u;
+        constexpr uint32_t PersistentSetsPerArena = 64u;
+        using Clock = std::chrono::steady_clock;
+
+        /** Attempts to allocate one descriptor set from pool; returns null when the pool is full or fragmented. */
+        vk::DescriptorSet tryAllocateDescriptorSetFromPool(vk::Device device, vk::DescriptorPool pool, vk::DescriptorSetLayout layout)
         {
-            switch (bindingType)
+            vk::DescriptorSet set = nullptr;
+            const vk::DescriptorSetAllocateInfo info{pool, 1u, &layout};
+            const vk::Result result = device.allocateDescriptorSets(&info, &set);
+            if (result == vk::Result::eSuccess)
             {
-            case BufferBindingType::Uniform: return buffer->supportsUniformBinding();
-            case BufferBindingType::Storage:
-            case BufferBindingType::ReadOnlyStorage: return buffer->supportsStorageBinding();
-            default: return false;
+                return set;
             }
+            if (result == vk::Result::eErrorOutOfPoolMemory || result == vk::Result::eErrorFragmentedPool)
+            {
+                return nullptr;
+            }
+            vkCheck(result, "vkAllocateDescriptorSets");
+            return nullptr;
         }
 
-        bool textureSupportsBinding(const VKTexture *texture, const BindGroupLayoutEntry &entry)
+        /** Creates one Vulkan descriptor pool sized for setCount sets of poolSizesPerSet. */
+        vk::UniqueDescriptorPool createScaledDescriptorPool(
+            vk::Device device, const eastl::vector<vk::DescriptorPoolSize> &poolSizesPerSet, uint32_t setCount, vk::DescriptorPoolCreateFlags flags)
         {
-            const TextureUsageFlags usage = texture->getUsage();
-            if (entry.texture.sampleType != TextureSampleType::Undefined)
+            eastl::vector<vk::DescriptorPoolSize> scaled;
+            scaled.reserve(poolSizesPerSet.size() > 0u ? poolSizesPerSet.size() : 1u);
+            for (const vk::DescriptorPoolSize &ps : poolSizesPerSet)
             {
-                return (usage & TextureUsage::TextureBinding) != 0u;
+                scaled.push_back({ps.type, eastl::max(ps.descriptorCount * setCount, setCount)});
             }
-            if (entry.storageTexture.access != StorageTextureAccess::Undefined)
+            if (scaled.empty())
             {
-                return (usage & TextureUsage::StorageBinding) != 0u;
+                scaled.push_back({vk::DescriptorType::eUniformBuffer, 1u});
             }
-            return false;
+            return vkUnwrap(
+                device.createDescriptorPoolUnique(vk::DescriptorPoolCreateInfo{flags, setCount, static_cast<uint32_t>(scaled.size()), scaled.data()}),
+                "vkCreateDescriptorPool");
         }
 
-        bool isStorageTextureBinding(const BindGroupLayoutEntry &entry)
+        /** Sorts and merges duplicate descriptor types in a per-set pool size table. */
+        eastl::vector<vk::DescriptorPoolSize> normalizePoolSizesPerSet(eastl::vector<vk::DescriptorPoolSize> normalized)
         {
-            return entry.storageTexture.access != StorageTextureAccess::Undefined;
+            eastl::sort(normalized.begin(), normalized.end(), [](const vk::DescriptorPoolSize &lhs, const vk::DescriptorPoolSize &rhs)
+            {
+                return static_cast<uint32_t>(lhs.type) < static_cast<uint32_t>(rhs.type);
+            });
+            eastl::vector<vk::DescriptorPoolSize> merged;
+            merged.reserve(normalized.size());
+            for (const vk::DescriptorPoolSize &ps : normalized)
+            {
+                if (!merged.empty() && merged.back().type == ps.type)
+                {
+                    merged.back().descriptorCount += ps.descriptorCount;
+                }
+                else
+                {
+                    merged.push_back(ps);
+                }
+            }
+            return merged;
         }
 
-        const char *describeTextureViewDimension(TextureViewDimension dimension)
-        {
-            switch (dimension)
-            {
-            case TextureViewDimension::Undefined: return "Undefined";
-            case TextureViewDimension::e1D: return "e1D";
-            case TextureViewDimension::e2D: return "e2D";
-            case TextureViewDimension::e2DArray: return "e2DArray";
-            case TextureViewDimension::Cube: return "Cube";
-            case TextureViewDimension::CubeArray: return "CubeArray";
-            case TextureViewDimension::e3D: return "e3D";
-            default: return "Unknown";
-            }
-        }
-
-        const char *describeTextureDimension(TextureDimension dimension)
-        {
-            switch (dimension)
-            {
-            case TextureDimension::e1D: return "e1D";
-            case TextureDimension::e2D: return "e2D";
-            case TextureDimension::e3D: return "e3D";
-            default: return "Unknown";
-            }
-        }
-
-        eastl::string describeTextureState(const VKTexture *texture, const TextureViewDescriptor &viewDescriptor)
-        {
-            if (texture == nullptr)
-            {
-                return "texture=<null>";
-            }
-
-            const auto &textureDescriptor = texture->getDescriptor();
-            return "textureDimension=" + eastl::string(describeTextureDimension(textureDescriptor.dimension)) +
-                ", textureSize=(" + eastl::to_string(textureDescriptor.size.width) + "x" +
-                eastl::to_string(textureDescriptor.size.height) + "x" +
-                eastl::to_string(textureDescriptor.size.depth) + "), textureLayers=" +
-                eastl::to_string(textureDescriptor.arrayLayerCount) + ", textureMipLevels=" +
-                eastl::to_string(textureDescriptor.mipLevelCount) + ", viewDimension=" +
-                eastl::string(describeTextureViewDimension(viewDescriptor.dimension)) +
-                ", viewLayers=" + eastl::to_string(viewDescriptor.arrayLayerCount) +
-                ", viewBaseLayer=" + eastl::to_string(viewDescriptor.baseArrayLayer) +
-                ", viewMipLevels=" + eastl::to_string(viewDescriptor.mipLevelCount) +
-                ", viewBaseMipLevel=" + eastl::to_string(viewDescriptor.baseMipLevel) +
-                ", viewFormat=" + eastl::to_string(static_cast<uint32_t>(viewDescriptor.format));
-        }
-
-        TextureViewDimension getExpectedTextureViewDimension(const BindGroupLayoutEntry &entry)
-        {
-            if (entry.texture.sampleType != TextureSampleType::Undefined)
-            {
-                return entry.texture.viewDimension;
-            }
-            if (entry.storageTexture.access != StorageTextureAccess::Undefined)
-            {
-                return entry.storageTexture.viewDimension;
-            }
-            return TextureViewDimension::Undefined;
-        }
-
+        /** Validates texture-view dimension, layer count, and storage format against a layout entry. */
         void validateTextureViewAgainstLayoutEntry(const VKTextureView *view, const BindGroupLayoutEntry &layoutEntry)
         {
-            if (view == nullptr)
-            {
-                throw std::invalid_argument("VKDescriptorManager encountered a null texture view implementation.");
-            }
-
-            const auto *texture = view->getTexture();
-            if (texture == nullptr)
-            {
-                throw std::invalid_argument("VKDescriptorManager encountered a texture view without a parent texture.");
-            }
-
-            const TextureViewDescriptor &actualDescriptor = view->getDescriptor();
-            const TextureViewDimension actualDimension = actualDescriptor.dimension;
-            const TextureViewDimension expectedDimension = getExpectedTextureViewDimension(layoutEntry);
-
-            if (actualDimension == TextureViewDimension::e1D || texture->getDimension() == TextureDimension::e1D)
-            {
-                throw std::invalid_argument((
-                    "VKDescriptorManager received texture view for texture '" + Private::describeTextureLabel(texture) +
-                    "' that resolved to an unexpected 1D texture/view. GVM does not author 1D textures, so this indicates an upstream descriptor/codegen bug before bind-group creation. Binding " +
-                    eastl::to_string(layoutEntry.binding) + ", actual state: " + describeTextureState(texture, actualDescriptor) + ".").c_str());
-            }
-
-            if (expectedDimension != TextureViewDimension::Undefined && actualDimension != expectedDimension)
-            {
-                throw std::invalid_argument((
-                    "VKDescriptorManager binding " + eastl::to_string(layoutEntry.binding) +
-                    " expected texture view dimension " + describeTextureViewDimension(expectedDimension) +
-                    " but received " + describeTextureViewDimension(actualDimension) +
-                    " for texture '" + Private::describeTextureLabel(texture) + "'. Actual state: " +
-                    describeTextureState(texture, actualDescriptor) + ".").c_str());
-            }
-
-            if (actualDimension == TextureViewDimension::e2DArray && actualDescriptor.arrayLayerCount <= 1u)
-            {
-                throw std::invalid_argument((
-                    "VKDescriptorManager binding " + eastl::to_string(layoutEntry.binding) +
-                    " received a 2D-array texture view with arrayLayerCount <= 1 for texture '" +
-                    Private::describeTextureLabel(texture) + "'. Actual state: " +
-                    describeTextureState(texture, actualDescriptor) + ".").c_str());
-            }
-
-            if (actualDimension == TextureViewDimension::Cube && actualDescriptor.arrayLayerCount != 6u)
-            {
-                throw std::invalid_argument((
-                    "VKDescriptorManager binding " + eastl::to_string(layoutEntry.binding) +
-                    " received a cube texture view with arrayLayerCount != 6 for texture '" +
-                    Private::describeTextureLabel(texture) + "'. Actual state: " +
-                    describeTextureState(texture, actualDescriptor) + ".").c_str());
-            }
-
-            if (actualDimension == TextureViewDimension::CubeArray &&
-                (actualDescriptor.arrayLayerCount < 6u || (actualDescriptor.arrayLayerCount % 6u) != 0u))
-            {
-                throw std::invalid_argument((
-                    "VKDescriptorManager binding " + eastl::to_string(layoutEntry.binding) +
-                    " received a cube-array texture view whose layer count is not a positive multiple of 6 for texture '" +
-                    Private::describeTextureLabel(texture) + "'. Actual state: " +
-                    describeTextureState(texture, actualDescriptor) + ".").c_str());
-            }
-
-            if (layoutEntry.storageTexture.access != StorageTextureAccess::Undefined &&
-                view->getResolvedFormat() != layoutEntry.storageTexture.format)
-            {
-                throw std::invalid_argument((
-                    "VKDescriptorManager binding " + eastl::to_string(layoutEntry.binding) +
-                    " expected storage texture format enum " + eastl::to_string(static_cast<uint32_t>(layoutEntry.storageTexture.format)) +
-                    " but received format enum " + eastl::to_string(static_cast<uint32_t>(view->getResolvedFormat())) +
-                    " for texture '" + Private::describeTextureLabel(texture) + "'. Actual state: " +
-                    describeTextureState(texture, actualDescriptor) + ".").c_str());
-            }
+            GVM_REQUIRE(view != nullptr && view->getTexture() != nullptr,
+                "VKDescriptorManager encountered a null texture view or missing parent texture.");
+            const TextureViewDescriptor &actualDesc = view->getDescriptor();
+            const TextureViewDimension actualDim = actualDesc.dimension;
+            const TextureViewDimension expectedDim = layoutEntry.texture.sampleType != TextureSampleType::Undefined
+                ? layoutEntry.texture.viewDimension
+                : (layoutEntry.storageTexture.access != StorageTextureAccess::Undefined ? layoutEntry.storageTexture.viewDimension : TextureViewDimension::Undefined);
+            GVM_REQUIRE(expectedDim == TextureViewDimension::Undefined || actualDim == expectedDim,
+                "VKDescriptorManager texture view dimension does not match bind group layout.");
+            GVM_REQUIRE(actualDim != TextureViewDimension::e2DArray || actualDesc.arrayLayerCount != 0u,
+                "VKDescriptorManager 2D-array texture view requires arrayLayerCount > 0.");
+            GVM_REQUIRE(actualDim != TextureViewDimension::Cube || actualDesc.arrayLayerCount == 6u,
+                "VKDescriptorManager cube texture view requires arrayLayerCount == 6.");
+            GVM_REQUIRE(actualDim != TextureViewDimension::CubeArray || (actualDesc.arrayLayerCount >= 6u && (actualDesc.arrayLayerCount % 6u) == 0u),
+                "VKDescriptorManager cube-array texture view requires arrayLayerCount to be a positive multiple of 6.");
+            GVM_REQUIRE(layoutEntry.storageTexture.access == StorageTextureAccess::Undefined || view->getResolvedFormat() == layoutEntry.storageTexture.format,
+                "VKDescriptorManager storage texture view format does not match bind group layout.");
         }
     } // namespace
 
     VKDescriptorManager::BindGroupWriteResult VKDescriptorManager::writeBindGroupDescriptorSet(
-        VKDevice *device,
-        vk::DescriptorSet descriptorSet,
-        const eastl::vector<VKBindGroup::ResolvedBinding> &bindings)
+        VKDevice *device, vk::DescriptorSet descriptorSet, const eastl::vector<VKBindGroup::ResolvedBinding> &bindings)
     {
-        if (device == nullptr)
-        {
-            throw std::invalid_argument("VKDescriptorManager::writeBindGroupDescriptorSet requires a valid device.");
-        }
-        if (descriptorSet == vk::DescriptorSet{})
-        {
-            throw std::invalid_argument("VKDescriptorManager::writeBindGroupDescriptorSet requires a valid descriptor set.");
-        }
-
-        BindGroupWriteResult result = {};
+        GVM_REQUIRE(device != nullptr && descriptorSet != vk::DescriptorSet{},
+            "VKDescriptorManager::writeBindGroupDescriptorSet requires a valid device and descriptor set.");
         eastl::vector<vk::WriteDescriptorSet> writes;
         eastl::vector<eastl::vector<vk::DescriptorBufferInfo>> bufferInfos;
         eastl::vector<eastl::vector<vk::DescriptorImageInfo>> imageInfos;
@@ -215,95 +127,209 @@ namespace GVM::RHI::Vulkan
             write.dstBinding = binding.layoutEntry.binding;
             write.descriptorType = translateDescriptorType(binding.layoutEntry);
 
-            const auto bindingKind = Detail::getBindGroupLayoutEntryKind(binding.layoutEntry);
-            switch (bindingKind)
+            switch (Private::getBindGroupLayoutEntryKind(binding.layoutEntry))
             {
-            case Detail::BindGroupEntryKind::Buffer:
+            case Private::BindGroupEntryKind::Buffer:
             {
                 auto &infos = bufferInfos.emplace_back();
                 infos.reserve(binding.descriptorEntry.buffer.size());
-                for (const BufferRange &bufferRange : binding.descriptorEntry.buffer)
+                for (const BufferRange &range : binding.descriptorEntry.buffer)
                 {
-                    if (bufferRange.buffer.isNull())
-                    {
-                        throw std::invalid_argument("VKDescriptorManager encountered a null buffer binding.");
-                    }
-                    auto *buffer = static_cast<VKBuffer *>(bufferRange.buffer.get());
-                    if (buffer == nullptr || !bufferSupportsBinding(buffer, binding.layoutEntry.buffer.type))
-                    {
-                        throw std::invalid_argument("VKDescriptorManager received a buffer incompatible with its layout binding.");
-                    }
-                    Private::validateBindGroupBufferRange(buffer->getStorageSize(), bufferRange);
-
-                    infos.push_back(vk::DescriptorBufferInfo{
-                        buffer->getNativeBuffer(),
-                        bufferRange.offset,
-                        bufferRange.size == WholeSize ? VK_WHOLE_SIZE : bufferRange.size});
+                    GVM_REQUIRE(!range.buffer.isNull(), "VKDescriptorManager encountered a null buffer binding.");
+                    auto *buffer = static_cast<VKBuffer *>(range.buffer.get());
+                    const bool ok = buffer != nullptr && (binding.layoutEntry.buffer.type == BufferBindingType::Uniform
+                        ? buffer->supportsUniformBinding()
+                        : ((binding.layoutEntry.buffer.type == BufferBindingType::Storage || binding.layoutEntry.buffer.type == BufferBindingType::ReadOnlyStorage) && buffer->supportsStorageBinding()));
+                    GVM_REQUIRE(ok, "VKDescriptorManager received a buffer incompatible with its layout binding.");
+                    Private::validateBindGroupBufferRange(buffer->getStorageSize(), range);
+                    const bool whole = range.size == WholeSize || (range.offset == 0u && range.size == buffer->getStorageSize());
+                    infos.push_back({buffer->getNativeBuffer(), range.offset, whole ? VK_WHOLE_SIZE : range.size});
                 }
                 write.descriptorCount = static_cast<uint32_t>(infos.size());
                 write.pBufferInfo = infos.data();
                 break;
             }
-            case Detail::BindGroupEntryKind::Sampler:
+            case Private::BindGroupEntryKind::Sampler:
             {
                 auto &infos = imageInfos.emplace_back();
                 infos.reserve(binding.descriptorEntry.sampler.size());
-                for (const Sampler &samplerHandle : binding.descriptorEntry.sampler)
+                for (const Sampler &handle : binding.descriptorEntry.sampler)
                 {
-                    if (samplerHandle.isNull())
-                    {
-                        throw std::invalid_argument("VKDescriptorManager encountered a null sampler binding.");
-                    }
-                    auto *sampler = static_cast<VKSampler *>(samplerHandle.get());
-                    infos.push_back(vk::DescriptorImageInfo{
-                        sampler->getNativeSampler(),
-                        nullptr,
-                        vk::ImageLayout::eUndefined});
+                    GVM_REQUIRE(!handle.isNull(), "VKDescriptorManager encountered a null sampler binding.");
+                    infos.push_back({static_cast<VKSampler *>(handle.get())->getNativeSampler(), nullptr, vk::ImageLayout::eUndefined});
                 }
                 write.descriptorCount = static_cast<uint32_t>(infos.size());
                 write.pImageInfo = infos.data();
                 break;
             }
-            case Detail::BindGroupEntryKind::TextureView:
+            case Private::BindGroupEntryKind::TextureView:
             {
                 auto &infos = imageInfos.emplace_back();
                 infos.reserve(binding.descriptorEntry.textureView.size());
-                for (const TextureView &viewHandle : binding.descriptorEntry.textureView)
+                const bool isStorage = binding.layoutEntry.storageTexture.access != StorageTextureAccess::Undefined;
+                const vk::ImageLayout layout = isStorage ? vk::ImageLayout::eGeneral : vk::ImageLayout::eShaderReadOnlyOptimal;
+                for (const TextureView &handle : binding.descriptorEntry.textureView)
                 {
-                    if (viewHandle.isNull())
-                    {
-                        throw std::invalid_argument("VKDescriptorManager encountered a null texture view binding.");
-                    }
-                    auto *view = static_cast<VKTextureView *>(viewHandle.get());
+                    GVM_REQUIRE(!handle.isNull(), "VKDescriptorManager encountered a null texture view binding.");
+                    auto *view = static_cast<VKTextureView *>(handle.get());
                     auto *texture = view->getTexture();
-                    if (texture == nullptr || !textureSupportsBinding(texture, binding.layoutEntry))
-                    {
-                        throw std::invalid_argument("VKDescriptorManager received a texture view incompatible with its layout binding.");
-                    }
+                    const TextureUsageFlags requiredUsage = isStorage ? TextureUsage::StorageBinding : TextureUsage::TextureBinding;
+                    GVM_REQUIRE(texture != nullptr && (texture->getUsage() & requiredUsage) != 0u,
+                        "VKDescriptorManager received a texture view incompatible with its layout binding.");
                     validateTextureViewAgainstLayoutEntry(view, binding.layoutEntry);
-
-                    vk::ImageLayout descriptorImageLayout = isStorageTextureBinding(binding.layoutEntry)
-                        ? vk::ImageLayout::eGeneral
-                        : vk::ImageLayout::eShaderReadOnlyOptimal;
-
-                    infos.push_back(vk::DescriptorImageInfo{
-                        nullptr,
-                        view->getNativeImageView(),
-                        descriptorImageLayout});
+                    infos.push_back({nullptr, view->getNativeImageView(), layout});
                 }
                 write.descriptorCount = static_cast<uint32_t>(infos.size());
                 write.pImageInfo = infos.data();
                 break;
             }
             default:
-                throw std::invalid_argument("VKDescriptorManager encountered an unsupported binding kind.");
+                GVM_FATAL("VKDescriptorManager encountered an unsupported binding kind.");
             }
-
             writes.push_back(write);
         }
 
-        device->getNativeDevice().updateDescriptorSets(writes, {});
-        result.writeCount = writes.size();
-        return result;
+        if (!writes.empty())
+        {
+            device->getNativeDevice().updateDescriptorSets(writes, {});
+        }
+        return {.writeCount = writes.size()};
+    }
+
+    void VKDescriptorPoolStore::init(VKDevice *device)
+    {
+        mDeviceOwner = device;
+        mLogger = device != nullptr ? device->getLogger() : Logger{};
+        mLogContext = device != nullptr ? device->getLogContext() : eastl::shared_ptr<Internal::LogContext>{};
+        mDevice = device != nullptr ? device->getNativeDevice() : vk::Device{};
+        mDescriptorPools.clear();
+        mNextPoolSequence = 1u;
+        GVMLogInfo(this, DescriptorPoolStoreLogCategory, "event=descriptor_pool_store_config pool_reuse_policy=immediate");
+    }
+
+    void VKDescriptorPoolStore::destroy()
+    {
+        mDescriptorPools.clear();
+        mDeviceOwner = nullptr;
+        mDevice = nullptr;
+        mLogger = nullptr;
+        mLogContext.reset();
+    }
+
+    Logger VKDescriptorPoolStore::getLogger() const { return mLogger; }
+    const eastl::shared_ptr<Internal::LogContext> &VKDescriptorPoolStore::getLogContext() const { return mLogContext; }
+
+    vk::DescriptorSet VKDescriptorPoolStore::allocateDescriptorSet(
+        vk::DescriptorSetLayout layout, const eastl::vector<vk::DescriptorPoolSize> &poolSizesPerSet,
+        vk::DescriptorPoolCreateFlags poolFlags, vk::DescriptorPool &owningPool)
+    {
+        const eastl::vector<vk::DescriptorPoolSize> normalized = normalizePoolSizesPerSet(poolSizesPerSet);
+        for (DescriptorPoolArena &arena : mDescriptorPools)
+        {
+            if (arena.flags != poolFlags || arena.exhausted ||
+                arena.allocationCount - arena.freeCount >= PersistentSetsPerArena || arena.poolSizesPerSet != normalized)
+            {
+                continue;
+            }
+            if (vk::DescriptorSet set = tryAllocateDescriptorSetFromPool(mDevice, arena.pool.get(), layout))
+            {
+                owningPool = arena.pool.get();
+                arena.allocationCount += 1u;
+                GVMLogDebug(this, DescriptorPoolStoreLogCategory,
+                    "event=descriptor_pool_allocate_from_arena descriptor_pool_ptr={} pool_sequence={} descriptor_set_ptr={} allocation_count={} free_count={} reused_existing_pool=true pool_signature={}",
+                    reinterpret_cast<void *>(static_cast<VkDescriptorPool>(owningPool)), arena.sequence,
+                    reinterpret_cast<void *>(static_cast<VkDescriptorSet>(set)), arena.allocationCount, arena.freeCount, normalized.size());
+                return set;
+            }
+            arena.exhausted = true;
+        }
+
+        DescriptorPoolArena arena = {};
+        arena.pool = createScaledDescriptorPool(mDevice, normalized, PersistentSetsPerArena, vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet | poolFlags);
+        arena.poolSizesPerSet = normalized;
+        arena.flags = poolFlags;
+        arena.sequence = mNextPoolSequence++;
+        mDescriptorPools.push_back(eastl::move(arena));
+        owningPool = mDescriptorPools.back().pool.get();
+
+        vk::DescriptorSet set = tryAllocateDescriptorSetFromPool(mDevice, owningPool, layout);
+        GVM_REQUIRE(static_cast<bool>(set), "VKDescriptorPoolStore::allocateDescriptorSet failed to allocate from a fresh pool.");
+        mDescriptorPools.back().allocationCount = 1u;
+        GVMLogInfo(this, DescriptorPoolStoreLogCategory,
+            "event=descriptor_pool_arena_created descriptor_pool_ptr={} pool_sequence={} max_sets={} descriptor_set_ptr={} pool_signature={}",
+            reinterpret_cast<void *>(static_cast<VkDescriptorPool>(owningPool)), mDescriptorPools.back().sequence,
+            PersistentSetsPerArena, reinterpret_cast<void *>(static_cast<VkDescriptorSet>(set)), normalized.size());
+        return set;
+    }
+
+    void VKDescriptorPoolStore::freeDescriptorSet(vk::DescriptorPool pool, vk::DescriptorSet descriptorSet) const
+    {
+        if (!mDevice || pool == vk::DescriptorPool{} || descriptorSet == vk::DescriptorSet{})
+        {
+            return;
+        }
+        if (DescriptorPoolArena *arena = const_cast<VKDescriptorPoolStore *>(this)->findArena(pool))
+        {
+            arena->freeCount += 1u;
+            arena->exhausted = false;
+            GVMLogDebug(this, DescriptorPoolStoreLogCategory,
+                "event=descriptor_pool_arena_free descriptor_pool_ptr={} pool_sequence={} descriptor_set_ptr={} allocation_count={} free_count={}",
+                reinterpret_cast<void *>(static_cast<VkDescriptorPool>(pool)), arena->sequence,
+                reinterpret_cast<void *>(static_cast<VkDescriptorSet>(descriptorSet)), arena->allocationCount, arena->freeCount);
+        }
+        (void)mDevice.freeDescriptorSets(pool, descriptorSet);
+    }
+
+    VKDescriptorPoolStore::DescriptorPoolArena *VKDescriptorPoolStore::findArena(vk::DescriptorPool pool)
+    {
+        for (DescriptorPoolArena &arena : mDescriptorPools)
+        {
+            if (arena.pool.get() == pool)
+            {
+                return &arena;
+            }
+        }
+        return nullptr;
+    }
+
+    void VKTransientDescriptorAllocator::init(VKDevice *device)
+    {
+        GVM_REQUIRE(device != nullptr, "VKTransientDescriptorAllocator::init requires a valid device.");
+        mDevice = device;
+    }
+
+    void VKTransientDescriptorAllocator::clear() { mPoolPages.clear(); }
+
+    VKTransientDescriptorAllocator::AllocationResult VKTransientDescriptorAllocator::allocate(
+        vk::DescriptorSetLayout layout, const eastl::vector<vk::DescriptorPoolSize> &poolSizesPerSet)
+    {
+        GVM_REQUIRE(mDevice != nullptr && layout != vk::DescriptorSetLayout{},
+            "VKTransientDescriptorAllocator::allocate requires an initialized device and valid descriptor set layout.");
+        const vk::Device nativeDevice = mDevice->getNativeDevice();
+        for (PoolPage &page : mPoolPages)
+        {
+            if (page.allocatedSets >= TransientSetsPerPage || page.poolSizes != poolSizesPerSet)
+            {
+                continue;
+            }
+            if (vk::DescriptorSet set = tryAllocateDescriptorSetFromPool(nativeDevice, page.pool.get(), layout))
+            {
+                ++page.allocatedSets;
+                return {.descriptorSet = set, .createdPoolPage = false, .poolCreateNs = 0u};
+            }
+            page.allocatedSets = TransientSetsPerPage;
+        }
+
+        PoolPage page = {};
+        const Clock::time_point begin = Clock::now();
+        page.pool = createScaledDescriptorPool(nativeDevice, poolSizesPerSet, TransientSetsPerPage, {});
+        const uint64_t poolCreateNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count());
+        page.poolSizes = poolSizesPerSet;
+        vk::DescriptorSet set = tryAllocateDescriptorSetFromPool(nativeDevice, page.pool.get(), layout);
+        GVM_REQUIRE(set != vk::DescriptorSet{},
+            "VKTransientDescriptorAllocator::allocate failed to allocate from a fresh transient pool.");
+        page.allocatedSets = 1u;
+        mPoolPages.push_back(eastl::move(page));
+        return {.descriptorSet = set, .createdPoolPage = true, .poolCreateNs = poolCreateNs};
     }
 } // namespace GVM::RHI::Vulkan

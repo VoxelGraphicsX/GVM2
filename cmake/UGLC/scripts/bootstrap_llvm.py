@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -176,7 +177,7 @@ def download_archive(bundle: dict, archive_path: Path) -> None:
     temp_path = archive_path.with_suffix(archive_path.suffix + ".part")
     request = Request(bundle["url"], headers={"User-Agent": "UGLC LLVM bootstrap"})
     try:
-        with urlopen(request) as response, temp_path.open("wb") as output:
+        with urlopen(request, timeout=60) as response, temp_path.open("wb") as output:
             content_length = response.headers.get("Content-Length", "")
             expected_size = int(content_length) if content_length.isdigit() else None
             if content_length.isdigit():
@@ -237,7 +238,19 @@ def _safe_extract_tar(archive_path: Path, destination: Path) -> None:
                 member_path.relative_to(destination_root)
             except ValueError as exc:
                 raise BootstrapError(f"Archive {archive_path} contains an unsafe path: {member.name}") from exc
-        archive.extractall(destination)
+            if member.issym() or member.islnk():
+                link_base = member_path.parent if member.issym() else destination_root
+                link_target = (link_base / member.linkname).resolve()
+                try:
+                    link_target.relative_to(destination_root)
+                except ValueError as exc:
+                    raise BootstrapError(
+                        f"Archive {archive_path} contains an unsafe link target: {member.name} -> {member.linkname}"
+                    ) from exc
+        if sys.version_info >= (3, 12):
+            archive.extractall(destination, filter="data")
+        else:
+            archive.extractall(destination)
 
 
 def _safe_extract_zip(archive_path: Path, destination: Path) -> None:
@@ -318,6 +331,27 @@ class CacheLock:
     def _process_exists(pid: int) -> bool:
         if pid <= 0:
             return False
+        if sys.platform == "win32":
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            kernel32.GetExitCodeProcess.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            ERROR_ACCESS_DENIED = 5
+            STILL_ACTIVE = 259
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+            if not handle:
+                return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+            try:
+                exit_code = ctypes.c_uint32(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) == 0:
+                    return True
+                return exit_code.value == STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
@@ -328,10 +362,14 @@ class CacheLock:
 
     def _remove_stale_lock(self) -> bool:
         try:
+            stat_result = self.lock_path.stat()
             lock_text = self.lock_path.read_text(encoding="utf-8").strip()
         except FileNotFoundError:
             return True
         except OSError:
+            return False
+
+        if not lock_text and (time.time() - stat_result.st_mtime) < 2.0:
             return False
 
         try:

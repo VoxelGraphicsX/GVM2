@@ -11,7 +11,7 @@ namespace UGLC::CodeGen
         constexpr size_t kMaxRawLiteralChunkBytes = 15000;
         if (text.size() <= kMaxRawLiteralChunkBytes)
         {
-            return "R\"(" + std::string(text) + ")\"";
+            return "R\"GVM_MSL(" + std::string(text) + ")GVM_MSL\"";
         }
 
         std::string result = "UGLC::Generated::JoinShaderChunks({";
@@ -41,9 +41,9 @@ namespace UGLC::CodeGen
                 result += ", ";
             }
             firstChunk = false;
-            result += "R\"(";
+            result += "R\"GVM_MSL(";
             result.append(text.data() + offset, chunkLength);
-            result += ")\"";
+            result += ")GVM_MSL\"";
             offset += chunkLength;
         }
         result += "})";
@@ -101,7 +101,6 @@ namespace UGLC::Generated
     struct ShaderArtifact
     {
         eastl::string mslSource;
-        eastl::string hlslSource;
         const uint32_t *spv = nullptr;
         uint32_t spvWordCount = 0;
         eastl::vector<uint8_t> metallib;
@@ -113,14 +112,12 @@ namespace UGLC::Generated
     };
 
     inline ShaderArtifact MakeShaderArtifact(eastl::string mslSource,
-                                             eastl::string hlslSource = {},
                                              const uint32_t *spv = nullptr,
                                              uint32_t spvWordCount = 0,
                                              eastl::vector<uint8_t> metallib = {})
     {
         ShaderArtifact artifact;
-        artifact.mslSource = mslSource;
-        artifact.hlslSource = hlslSource;
+        artifact.mslSource = eastl::move(mslSource);
         artifact.spv = spv;
         artifact.spvWordCount = spvWordCount;
         artifact.metallib = eastl::move(metallib);

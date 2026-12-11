@@ -84,4 +84,111 @@ namespace
         first.reset();
         EXPECT_EQ(destructions.load(eastl::memory_order_relaxed), 1);
     }
+
+    TEST(RefCountedObjectTests, TryAddRefPromotesLiveObjectAndRejectsZeroCountObject)
+    {
+        eastl::atomic<int> destructions{0};
+        auto *object = new DestructionCountedObject(destructions);
+        // Ref count starts at 0 before first intrusive owner; tryAddRef must refuse promotion.
+        EXPECT_FALSE(object->tryAddRef());
+        EXPECT_EQ(object->getReferenceCount(), 0);
+
+        GVM::RHI::ResourceRef<DestructionCountedObject> first(object);
+        EXPECT_FALSE(first.isNull());
+        EXPECT_EQ(object->getReferenceCount(), 1);
+        ASSERT_TRUE(object->tryAddRef());
+        EXPECT_EQ(object->getReferenceCount(), 2);
+
+        GVM::RHI::ResourceRef<DestructionCountedObject> promoted(object, false);
+        EXPECT_EQ(object->getReferenceCount(), 2);
+        EXPECT_EQ(first, promoted);
+
+        first.reset();
+        EXPECT_TRUE(first.isNull());
+        EXPECT_EQ(destructions.load(eastl::memory_order_relaxed), 0);
+        EXPECT_EQ(promoted->getReferenceCount(), 1);
+
+        promoted.reset();
+        EXPECT_EQ(destructions.load(eastl::memory_order_relaxed), 1);
+    }
+
+    TEST(RefCountedObjectTests, ResourceRefConvertingMovesRawAssignAndComparisonsWorkCleanly)
+    {
+        struct DerivedObject final : public GVM::RHI::RefCountedObject
+        {
+            explicit DerivedObject(eastl::atomic<int> &destructions) : mDestructions(destructions) {}
+            ~DerivedObject() override { mDestructions.fetch_add(1, eastl::memory_order_relaxed); }
+            eastl::atomic<int> &mDestructions;
+        };
+
+        eastl::atomic<int> destructions{0};
+        auto *rawA = new DerivedObject(destructions);
+        auto *rawB = new DerivedObject(destructions);
+        const DerivedObject *constRawA = rawA;
+        GVM::RHI::RefCountedObject *baseRawA = rawA;
+        const GVM::RHI::RefCountedObject *constBaseRawA = rawA;
+
+        // Converting move construction from ResourceRef<Derived> must transfer ownership and null the source.
+        GVM::RHI::ResourceRef<DerivedObject> derivedRef(rawA);
+        EXPECT_EQ(rawA->getReferenceCount(), 1);
+        GVM::RHI::ResourceRef<GVM::RHI::RefCountedObject> baseRef(eastl::move(derivedRef));
+        EXPECT_TRUE(derivedRef.isNull());
+        EXPECT_EQ(baseRef.get(), baseRawA);
+        EXPECT_EQ(rawA->getReferenceCount(), 1);
+
+        // Converting move construction from eastl::intrusive_ptr<Derived> must also null the source.
+        eastl::intrusive_ptr<DerivedObject> intrusiveDerived(rawB);
+        EXPECT_EQ(rawB->getReferenceCount(), 1);
+        GVM::RHI::ResourceRef<GVM::RHI::RefCountedObject> baseFromIntrusive(eastl::move(intrusiveDerived));
+        EXPECT_EQ(intrusiveDerived.get(), nullptr);
+        EXPECT_EQ(baseFromIntrusive.get(), rawB);
+        EXPECT_EQ(rawB->getReferenceCount(), 1);
+
+        // Raw pointer and const pointer comparisons must resolve unambiguously without ADL conflicts.
+        EXPECT_TRUE(baseRef == rawA);
+        EXPECT_TRUE(rawA == baseRef);
+        EXPECT_FALSE(baseRef != rawA);
+        EXPECT_FALSE(rawA != baseRef);
+        EXPECT_TRUE(baseRef == constRawA);
+        EXPECT_TRUE(constRawA == baseRef);
+        EXPECT_TRUE(baseRef == baseRawA);
+        EXPECT_TRUE(baseRef == constBaseRawA);
+        EXPECT_TRUE(baseRef != rawB);
+        EXPECT_TRUE(rawB != baseRef);
+        EXPECT_FALSE(baseRef == nullptr);
+        EXPECT_FALSE(nullptr == baseRef);
+        EXPECT_TRUE(baseRef != nullptr);
+        EXPECT_TRUE(nullptr != baseRef);
+
+        // Strict weak ordering via std::less<const void *> must be irreflexive and total for distinct addresses.
+        EXPECT_FALSE(baseRef < baseRef);
+        EXPECT_NE(baseRef < baseFromIntrusive, baseFromIntrusive < baseRef);
+
+        // Converting move assignment must release previous target and null the moved-from source.
+        GVM::RHI::ResourceRef<DerivedObject> derivedRef2(rawB);
+        EXPECT_EQ(rawB->getReferenceCount(), 2);
+        baseRef = eastl::move(derivedRef2);
+        EXPECT_TRUE(derivedRef2.isNull());
+        EXPECT_EQ(destructions.load(eastl::memory_order_relaxed), 1);
+        EXPECT_EQ(baseRef.get(), rawB);
+        EXPECT_EQ(rawB->getReferenceCount(), 2);
+
+        // Raw pointer, nullptr, and empty brace assignment must compile cleanly without ambiguity.
+        baseFromIntrusive = {};
+        EXPECT_TRUE(baseFromIntrusive.isNull());
+        EXPECT_EQ(rawB->getReferenceCount(), 1);
+        baseFromIntrusive = static_cast<GVM::RHI::RefCountedObject *>(rawB);
+        EXPECT_EQ(baseFromIntrusive.get(), rawB);
+        EXPECT_EQ(rawB->getReferenceCount(), 2);
+        baseFromIntrusive = nullptr;
+        EXPECT_TRUE(baseFromIntrusive.isNull());
+        EXPECT_EQ(rawB->getReferenceCount(), 1);
+        baseFromIntrusive = static_cast<GVM::RHI::RefCountedObject *>(rawB);
+        EXPECT_EQ(baseFromIntrusive.get(), rawB);
+        EXPECT_EQ(rawB->getReferenceCount(), 2);
+
+        baseRef.reset();
+        baseFromIntrusive.reset();
+        EXPECT_EQ(destructions.load(eastl::memory_order_relaxed), 2);
+    }
 } // namespace

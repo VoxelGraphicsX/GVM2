@@ -33,8 +33,8 @@ namespace UGLC::CodeGen::SPIRVEmitter
     /** Optimizes direct-writer SPIR-V words after the raw module has already passed writer validation. */
     SPIRVOptimizationResult optimizeSPIRVWordsForRuntime(const std::vector<uint32_t> &words);
 
-    /** Validates SPIR-V words with SPIRV-Tools and returns a human-readable disassembly for debug artifacts. */
-    SPIRVValidationResult validateAndDisassembleSPIRVWords(const std::vector<uint32_t> &words);
+    /** Validates SPIR-V words with SPIRV-Tools and optionally returns a human-readable disassembly for debug artifacts. */
+    SPIRVValidationResult validateAndDisassembleSPIRVWords(const std::vector<uint32_t> &words, bool includeDisassembly = true);
 
     /** Disassembles SPIR-V words without validation so optimized runtime artifacts can be inspected directly. */
     SPIRVDisassemblyResult disassembleSPIRVWords(const std::vector<uint32_t> &words);

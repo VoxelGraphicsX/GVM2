@@ -114,7 +114,25 @@ int main() { return 0; }
   console.log(`${label}: rejected with a configuration diagnostic.`);
 }
 
-if (process.platform === 'win32' && cache.get('CMAKE_CXX_COMPILER_ID') === 'MSVC') {
+function isMsvcToolchain(buildDirectory, cacheMap) {
+  const generator = cacheMap.get('CMAKE_GENERATOR') ?? '';
+  if (generator.startsWith('Visual Studio')) return true;
+  const compiler = (cacheMap.get('CMAKE_CXX_COMPILER') ?? '').toLowerCase();
+  if (compiler.endsWith('cl.exe') && !compiler.endsWith('clang-cl.exe')) return true;
+  const cmakeFilesDir = path.join(buildDirectory, 'CMakeFiles');
+  if (fs.existsSync(cmakeFilesDir)) {
+    for (const entry of fs.readdirSync(cmakeFilesDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const compilerInfo = path.join(cmakeFilesDir, entry.name, 'CMakeCXXCompiler.cmake');
+      if (fs.existsSync(compilerInfo) && fs.readFileSync(compilerInfo, 'utf8').includes('set(CMAKE_CXX_COMPILER_ID "MSVC")')) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+if (process.platform === 'win32' && isMsvcToolchain(consumerBuild, cache)) {
   checkCommand(
     'cmake',
     ['-S', dependencySource, '-B', path.join(checksDirectory, 'msvc-crt-conflict'),

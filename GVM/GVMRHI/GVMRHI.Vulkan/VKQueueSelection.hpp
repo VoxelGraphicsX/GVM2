@@ -1,7 +1,6 @@
 #pragma once
 
 #include "VKCommon.hpp"
-#include "VKDefines.hpp"
 #include <EASTL/array.h>
 #include <EASTL/span.h>
 
@@ -15,6 +14,6 @@ namespace GVM::RHI::Vulkan
     };
 
     /// Selects main, compute, and transfer queues without assigning a native queue twice; transfer-only families take priority.
-    eastl::array<VKQueueSelection, MaxDeviceQueues> selectDeviceQueues(
+    GVM_RHI_TEST_API eastl::array<VKQueueSelection, MaxDeviceQueues> selectDeviceQueues(
         eastl::span<const vk::QueueFamilyProperties> families, uint32_t graphicsFamily);
 }

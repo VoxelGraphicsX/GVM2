@@ -139,8 +139,9 @@ node_modules/
 !**/LICENSE.txt
 !**/NOTICE.md
 
-# The root README is the public project entry point.
+# The root README and CHANGELOG are public project documentation.
 !/README.md
+!/CHANGELOG.md
 
 # Only CI automation is part of the public GitHub configuration.
 .github/*

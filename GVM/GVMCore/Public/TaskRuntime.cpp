@@ -29,7 +29,16 @@ namespace GVM::Core
 
     TaskRuntime::~TaskRuntime()
     {
-        mState->closeAndWait();
+        if (mState != nullptr)
+        {
+            mState->closeAndWait();
+        }
+        if (mOwnedExecutor != nullptr)
+        {
+            mOwnedExecutor->shutdown();
+        }
+        mState.reset();
+        mOwnedExecutor.reset();
     }
 
     eastl::vector<PassProfileFeedbackEntry> TaskRuntime::passProfileSnapshot() const

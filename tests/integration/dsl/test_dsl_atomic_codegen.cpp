@@ -36,7 +36,7 @@ namespace
         if (std::filesystem::exists(directSpirvDisassembly))
         {
             EXPECT_FALSE(std::filesystem::exists(generatedDir / "hlsl"));
-            EXPECT_NE(contents.find("eastl::string{},"), std::string::npos);
+            EXPECT_EQ(contents.find("hlslSource"), std::string::npos);
             EXPECT_EQ(contents.find("InterlockedAdd("), std::string::npos);
             EXPECT_EQ(contents.find("InterlockedAnd("), std::string::npos);
 

@@ -1,17 +1,16 @@
 #pragma once
 #include "MDefines.hpp"
-#include "MReadback.hpp"
-#include "MUploadAllocator.hpp"
-#include <GVMRHI/Private/BufferCopyMultipleRegionExecutor.hpp>
-#include <EASTL/vector.h>
+#include "MSubmissionState.hpp"
+#include <EASTL/deque.h>
 #include <EASTL/unique_ptr.h>
+#include <EASTL/vector.h>
 #include <GVMRHI/GVMRHI.hpp>
 #include <Metal/Metal.hpp>
 #include <mutex>
+
 namespace GVM::RHI::Metal
 {
-
-    /** Retains a committed Metal command buffer together with the queue role that produced it, so its completion status can be reported on the submitting thread instead of a Metal completion thread. */
+    /** Retains a committed Metal command buffer together with the queue role that produced it. */
     struct MCommittedCommandBuffer
     {
         NS::SharedPtr<MTL::CommandBuffer> commandBuffer;
@@ -19,73 +18,36 @@ namespace GVM::RHI::Metal
         uint64_t submitSerial = 0;
     };
 
-    class MQueue final : public QueueImpl
+    class GVM_RHI_TEST_API MQueue final : public QueueImpl
     {
     public:
         static constexpr uint32_t DefaultMaxCommandBufferCount = 512u;
 
-        MQueue();
+        MQueue() = default;
         void init(MDevice *device, const eastl::string &queueName, MTL::CommandQueue *native = nullptr, uint32_t maxCommandBufferCount = 0u);
-        virtual TimestampQuerySupport getTimestampQuerySupport() const override;
-        /// Returns half of the native Metal command queue's command-buffer slot capacity as safe unsubmitted headroom.
+        TimestampQuerySupport getTimestampQuerySupport() const override;
         uint32_t getMaxUnsubmittedCommandEncoderCount() const override;
-        virtual CommandEncoder createCommandEncoder() override;
-
-        virtual void writeBuffer(BufferRange buffer, void const *data, uint64_t size) override;
-        virtual void readBuffer(BufferRange buffer, void *data, uint64_t size) override;
-        virtual void writeTexture(const ImageCopyTexture &destination, void const *data, uint64_t dataSize, const TextureDataLayout &dataLayout, const Extent3D &writeSize) override;
-        virtual void readTexture(const ImageCopyTexture &source, void *data, uint64_t dataSize, const TextureDataLayout &dataLayout, const Extent3D &readSize) override;
-        virtual void uploadTexture(Texture destination, void const *data, uint64_t dataStorageBytes, const eastl::vector<uint64_t> &mipmapOffsetBytes) override;
-        virtual void uploadTexture(Texture destination, GVM::RHI::BufferRange bufferRange, const eastl::vector<uint64_t> &mipmapOffsetBytes) override;
-        virtual void copyBufferToBuffer(BufferRange source, BufferRange destination) override;
-        virtual void copyBufferToTexture(const ImageCopyBuffer &source, const ImageCopyTexture &destination, const Extent3D &copySize) override;
-        virtual void copyTextureToBuffer(const ImageCopyTexture &source, const ImageCopyBuffer &destination, const Extent3D &copySize) override;
-        virtual void copyBufferToBufferMultipleRegion(Buffer source, Buffer destination, Buffer regions, uint32_t regionCount) override;
-        virtual void fillBuffer(BufferRange source, uint8_t value) override;
-        /// Queues a buffer readback executed by the next submission; the Readback becomes ready once that submission completes.
-        virtual Readback readBufferAsync(BufferRange source) override;
-        /// Queues a texture readback executed by the next submission; the Readback becomes ready once that submission completes.
-        virtual Readback readTextureAsync(const ImageCopyTexture &source, const TextureDataLayout &dataLayout, const Extent3D &readSize) override;
-        virtual void submit(const eastl::vector<CommandEncoder> &encoders) override;
-        /// Submits closed encoders with GPU event dependencies and retained completion.
+        CommandEncoder createCommandEncoder() override;
+        void writeBuffer(BufferRange buffer, void const *data, uint64_t size) override;
+        void readBuffer(BufferRange buffer, void *data, uint64_t size) override;
+        void writeTexture(const ImageCopyTexture &destination, void const *data, uint64_t dataSize, const TextureDataLayout &dataLayout, const Extent3D &writeSize) override;
+        void readTexture(const ImageCopyTexture &source, void *data, uint64_t dataSize, const TextureDataLayout &dataLayout, const Extent3D &readSize) override;
+        void uploadTexture(Texture destination, void const *data, uint64_t dataStorageBytes, const eastl::vector<uint64_t> &mipmapOffsetBytes) override;
+        void uploadTexture(Texture destination, BufferRange bufferRange, const eastl::vector<uint64_t> &mipmapOffsetBytes) override;
+        void copyBufferToBuffer(BufferRange source, BufferRange destination) override;
+        void copyBufferToTexture(const ImageCopyBuffer &source, const ImageCopyTexture &destination, const Extent3D &copySize) override;
+        void copyTextureToBuffer(const ImageCopyTexture &source, const ImageCopyBuffer &destination, const Extent3D &copySize) override;
+        void copyBufferToBufferMultipleRegion(Buffer source, Buffer destination, Buffer regions, uint32_t regionCount) override;
+        void fillBuffer(BufferRange source, uint8_t value) override;
+        Readback readBufferAsync(BufferRange source) override;
+        Readback readTextureAsync(const ImageCopyTexture &source, const TextureDataLayout &dataLayout, const Extent3D &readSize) override;
+        void submit(const eastl::vector<CommandEncoder> &encoders) override;
         Submission submit(const eastl::vector<CommandEncoder> &encoders, const eastl::vector<Submission> &waits) override;
-        /// Drains accepted command buffers before releasing queue-owned upload and readback resources.
-        virtual void destroy() override;
+        void destroy() override;
         MTL::CommandQueue *getNativeQueue() const;
+        [[nodiscard]] MDevice *getDevice() const;
 
     private:
-        std::mutex mSubmitMutex;
-        /// Shares legacy transfer ordering, adding dependency and completion command buffers only when requested.
-        Submission submitBatch(const eastl::vector<CommandEncoder> &encoders, const eastl::vector<Submission> *waits);
-        MUploadAllocator mUploadAllocator;
-        eastl::string mQueueName;
-
-        MTL::CommandQueue *mNativeQueue = nullptr;
-        CommandEncoder mWriteBufferCommandEncoder;
-        BlitPassEncoder mWriteBufferBlitPassEncoder;
-
-
-        ComputePassEncoder mComputeCopyPassEncoder;
-        Private::BufferCopyMultipleRegionExecutor mBufferCopyMultipleRegionExecutor;
-
-        CommandEncoder mReadbackCommandEncoder;
-        BlitPassEncoder mReadbackBlitPassEncoder;
-
-        MDevice *mDevice = nullptr;
-    public:
-        /** Returns the owning Metal device. */
-        [[nodiscard]] MDevice *getDevice() const { return mDevice; }
-    private:
-        void writeTextureLocked(const ImageCopyTexture &destination, void const *data, uint64_t dataSize, const TextureDataLayout &dataLayout, const Extent3D &writeSize);
-        void copyBufferToTextureLocked(const ImageCopyBuffer &source, const ImageCopyTexture &destination, const Extent3D &copySize);
-        CommandEncoder getOrCreateWriteBufferCommandEncoder();
-        BlitPassEncoder getOrCreateTopBlitPassEncoder();
-
-        ComputePassEncoder getOrCreateComputeCopyPassEncoder();
-
-        CommandEncoder getOrCreateReadbackCommandEncoder();
-        BlitPassEncoder getOrCreateReadbackBlitPassEncoder();
-
         struct PendingBufferReadback
         {
             BufferRange source;
@@ -108,6 +70,35 @@ namespace GVM::RHI::Metal
             uint32_t depth = 1;
         };
 
+        Submission submitBatch(const eastl::vector<CommandEncoder> &encoders, const eastl::vector<Submission> *waits);
+        void writeTextureLocked(const ImageCopyTexture &destination, void const *data, uint64_t dataSize, const TextureDataLayout &dataLayout, const Extent3D &writeSize);
+        void copyBufferToTextureLocked(const ImageCopyBuffer &source, const ImageCopyTexture &destination, const Extent3D &copySize);
+        Buffer createReadbackStagingBuffer(const char *suffix, uint64_t bytes);
+        CommandEncoder &ensureCommandEncoder(CommandEncoder &slot);
+        void closeWritePasses();
+        void closeReadbackPass();
+        BlitPassEncoder getOrCreateTopBlitPassEncoder();
+        ComputePassEncoder getOrCreateComputeCopyPassEncoder();
+        BlitPassEncoder getOrCreateReadbackBlitPassEncoder();
+        void trackCommittedCommandBuffer(MCommandEncoder &encoder, const char *role, uint64_t submitSerial);
+        void pollCommittedCommandBuffers();
+        void commitCommandEncoder(const CommandEncoder &encoder, const char *role, bool endEncoder);
+        void commitBindlessWaitIfNeeded();
+        void encodeBindlessSignalIfNeeded(const CommandEncoder &encoder);
+        void submitInternal(const eastl::vector<CommandEncoder> &encoders, const CommandEncoder &dependency, const CommandEncoder &completion);
+        void finalizePendingReadbacks(MTL::CommandBuffer *waitCommandBuffer);
+        void postSubmit();
+
+        std::mutex mSubmitMutex;
+        MUploadAllocator mUploadAllocator;
+        eastl::string mQueueName;
+        MTL::CommandQueue *mNativeQueue = nullptr;
+        CommandEncoder mWriteBufferCommandEncoder;
+        BlitPassEncoder mWriteBufferBlitPassEncoder;
+        ComputePassEncoder mComputeCopyPassEncoder;
+        CommandEncoder mReadbackCommandEncoder;
+        BlitPassEncoder mReadbackBlitPassEncoder;
+        MDevice *mDevice = nullptr;
         eastl::vector<PendingBufferReadback> mPendingBufferReadbacks;
         eastl::vector<PendingTextureReadback> mPendingTextureReadbacks;
         eastl::vector<MReadback> mPendingAsyncReadbacks;
@@ -117,26 +108,11 @@ namespace GVM::RHI::Metal
         uint64_t mRetiredSubmitSerial = 0;
         NS::SharedPtr<MTL::Event> mQueueEvent;
         uint64_t mNextEventValue = 1;
+        NS::SharedPtr<MTL::Event> mBindlessSyncEvent;
+        uint64_t mNextBindlessEventValue = 1;
+        uint64_t mPendingBindlessWaitValue = 0;
         uint32_t mMaxCommandBufferCount = 64u;
         MCommandEncoder *mLastCommittedEncoder = nullptr;
-        eastl::vector<eastl::unique_ptr<MCommittedCommandBuffer>> mCommittedCommandBuffers;
-
-        /** Retains the encoder's native command buffer under the given role and submit serial so its completion status can be inspected later on the submitting thread. */
-        void trackCommittedCommandBuffer(MCommandEncoder &encoder, const char *role, uint64_t submitSerial);
-        /**
-         * Removes tracked command buffers that reached a final status, advances mRetiredSubmitSerial to one
-         * below the smallest serial still pending (or the last committed serial when none remain), reclaims
-         * retired upload pages, then throws one runtime_error when any buffer completed with an error.
-         */
-        void pollCommittedCommandBuffers();
-        /**
-         * Commits one encoder during submitInternal: ends it first only when endEncoder is set, then
-         * tracks its command buffer under role, commits it, and records it as the last committed encoder.
-         */
-        void commitCommandEncoder(const CommandEncoder &encoder, const char *role, bool endEncoder);
-        void submitInternal(const eastl::vector<CommandEncoder> &encoders, const CommandEncoder &dependency, const CommandEncoder &completion);
-        void finalizePendingReadbacks();
-        void postSubmit();
+        eastl::deque<MCommittedCommandBuffer> mCommittedCommandBuffers;
     };
-
 } // namespace GVM::RHI::Metal

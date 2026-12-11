@@ -1,25 +1,22 @@
 #pragma once
-#include <EASTL/shared_ptr.h>
-#include <EASTL/unique_ptr.h>
-#include <EASTL/unordered_map.h>
 #include <EASTL/vector.h>
+#include <GVMRHI/GVMAssert.hpp>
+#include <GVMRHI/GVMExport.hpp>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <xGEFoundation/xMath.hpp>
+
 namespace GVM::Core
 {
-    // ======================================================================================
-    // [优化核心 1] 线性分配器 (CPU Staging Arena)
-    // 作用：解决内存碎片，替代 new/delete，提供极快的数据追加能力。
-    // 所有用户线程产生的数据直接追加到这里，形成一个紧凑的内存块。
-    // ======================================================================================
-    class StagingLinearAllocator
+    /** Contiguous CPU staging arena used by RenderSet encoders to batch upload payloads. */
+    class GVM_CORE_API StagingLinearAllocator
     {
     public:
         void reserve(size_t capacity);
-
         void reset();
 
-        // 核心接口：追加数据并返回由于对齐产生的相对偏移量
-        // T 约束为 TriviallyCopyable，确保 memcpy 安全
+        /** Appends count trivially copyable elements with alignment and returns the starting byte offset. */
         template <typename T>
         uint64_t append(const T *data, size_t count, size_t align = 64)
         {
@@ -27,8 +24,9 @@ namespace GVM::Core
             {
                 return mData.size();
             }
-            size_t bytes = sizeof(T) * count;
-            return appendRaw(data, bytes, align);
+            GVM_REQUIRE(count <= std::numeric_limits<size_t>::max() / sizeof(T),
+                "StagingLinearAllocator::append byte size overflow.");
+            return appendRaw(data, sizeof(T) * count, align);
         }
 
         uint64_t appendRaw(const void *data, size_t bytes, size_t align = 64);
@@ -42,5 +40,4 @@ namespace GVM::Core
     private:
         eastl::vector<uint8_t> mData;
     };
-
 } // namespace GVM::Core

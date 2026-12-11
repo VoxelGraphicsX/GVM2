@@ -1,52 +1,73 @@
 #pragma once
 
 #include "VKCommon.hpp"
+#include "VKArgumentTable.hpp"
 #include "VKTaskDependencyResolver.hpp"
 #include <GVMRHI/Private/ArgumentPagePool.hpp>
-#include <GVMRHI/Private/RenderPassRecorder.hpp>
 #include <EASTL/fixed_vector.h>
 
 namespace GVM::RHI::Vulkan
 {
     class VKDevice;
     class VKArgumentPagePool;
-    /** Captures immutable Args bytes and keeps every shader-reachable native allocation alive. */
-    class VKArguments final : public ArgumentsImpl
+    class VKArgumentTable;
+    /** Captures immutable Args bytes and keeps every shader-reachable RHI object alive. */
+    class GVM_RHI_TEST_API VKArguments final : public ArgumentsImpl
     {
     public:
         /** Encodes ordinary values, buffer addresses, and cached resource slots using one immutable layout. */
         void init(VKDevice &device, const ArgumentsDescriptor &descriptor);
-        /** Releases native allocation references and the CPU snapshot reservation. */
+        /** Releases resource references and the CPU snapshot reservation. */
         ~VKArguments() override;
         /** Returns the device whose allocations and layout this snapshot owns. */
-        VKDevice &getDevice() const { return *mDevice; }
+        VKDevice &getDevice() const;
         /** Returns the immutable layout selected when the task was created. */
-        const PipelineLayout &getLayout() const { return mLayout; }
+        const PipelineLayout &getLayout() const;
         /** Returns the encoded ordinary values, device addresses, byte lengths, and resource slots. */
-        eastl::span<const uint8_t> getBytes() const { return mBytes; }
+        eastl::span<const uint8_t> getBytes() const;
         /** Returns exact captured image-view access scopes for ordered synchronization. */
-        eastl::span<const VKTaskDependencyResolver::TextureSubresourceSyncRequest> getTextureUses() const { return mTextureUses; }
+        eastl::span<const VKTaskDependencyResolver::TextureSubresourceSyncRequest> getTextureUses() const;
         /** Returns the persistent resource table, or null for buffer-only Args. */
         vk::DescriptorSet getResourceTable() const;
         /** Returns captured buffer uses without advancing queue state or splitting overlapping ranges. */
-        eastl::span<const VKTaskDependencyResolver::BufferRangeSyncRequest> getBufferUses() const { return mBufferUses; }
-        /** Returns the render-stage texture uses of this snapshot in backend-neutral form for render-pass validation. */
-        eastl::span<const Private::PassTextureUse> getRenderTextureUses() const { return mRenderTextureUses; }
-        /** Returns the texture subresource uses this snapshot exposes to compute shaders. */
-        eastl::span<const Private::PassTextureUse> getComputeTextureUses() const { return mComputeTextureUses; }
+        eastl::span<const VKTaskDependencyResolver::BufferRangeSyncRequest> getBufferUses() const;
     private:
-        /** Records an unmodified buffer use, grouping references so each native buffer is retained once. */
-        void captureBufferUse(VKTaskDependencyResolver::BufferRangeSyncRequest use);
+        /** Captures and validates all buffer bindings, writing device addresses and lengths into mBytes. */
+        void captureBuffers(VKDevice &device, const ArgumentLayoutDescriptor &abi, eastl::span<const BufferRange> buffers);
+        /** Captures and validates all sampler and texture-view bindings into the persistent argument table. */
+        void captureResources(
+            VKDevice &device,
+            VKArgumentTable &table,
+            const ArgumentLayoutDescriptor &abi,
+            eastl::span<const ArgumentResource> resources);
+        /** Validates one sampler binding, allocates its table slot, and returns the encoded handle. */
+        uint64_t captureSamplerResource(
+            VKDevice &device,
+            VKArgumentTable &table,
+            const ArgumentResourceLayout &field,
+            const ArgumentResource &entry);
+        /** Validates one texture-view binding, allocates its table slot, and records its sync scope. */
+        uint64_t captureTextureResource(
+            VKDevice &device,
+            VKArgumentTable &table,
+            const ArgumentResourceLayout &field,
+            const ArgumentResource &entry);
+        /** Merges one visible texture view's layout, pipeline stages, and accesses into mTextureUses. */
+        void recordTextureUse(
+            VKTextureView *view,
+            StorageTextureAccess access,
+            vk::ImageLayout imageLayout,
+            ShaderStageFlags visibility);
+        /** Records an unmodified buffer use, grouping references so each native buffer is kept once. */
+        void captureBufferUse(VKTaskDependencyResolver::BufferRangeSyncRequest use, BufferImpl *bufferHandle);
+        /** Keeps a single strong reference to each distinct RHI object referenced by this snapshot. */
+        void keepObject(RefCountedObject *object);
         VKDevice *mDevice = nullptr;
         PipelineLayout mLayout;
-        eastl::fixed_vector<uint8_t, 128, true> mBytes;
-        eastl::fixed_vector<VKTaskDependencyResolver::BufferRangeSyncRequest, 4, true> mBufferUses;
-        eastl::fixed_vector<VKTaskDependencyResolver::TextureSubresourceSyncRequest, 4, true> mTextureUses;
-        /// Binding's storage access, index-parallel to mTextureUses, merged bitwise when entries alias one view and layout.
-        eastl::fixed_vector<StorageTextureAccess, 4, true> mTextureUseAccesses;
-        eastl::fixed_vector<Private::PassTextureUse, 4, true> mRenderTextureUses;
-        eastl::fixed_vector<Private::PassTextureUse, 4, true> mComputeTextureUses;
-        eastl::fixed_vector<VKSampler *, 4, true> mSamplers;
+        eastl::fixed_vector<uint8_t, Private::kArgumentInlineValueBytes, true> mBytes;
+        eastl::fixed_vector<VKTaskDependencyResolver::BufferRangeSyncRequest, Private::kArgumentInlinePerCategoryCapacity, true> mBufferUses;
+        eastl::fixed_vector<VKTaskDependencyResolver::TextureSubresourceSyncRequest, Private::kArgumentInlinePerCategoryCapacity, true> mTextureUses;
+        eastl::fixed_vector<eastl::intrusive_ptr<RefCountedObject>, Private::kArgumentInlineCombinedResourceCapacity, true> mObjects;
         eastl::intrusive_ptr<VKArgumentPagePool> mPool;
         uint64_t mReserved = 0;
     };
@@ -74,9 +95,9 @@ namespace GVM::RHI::Vulkan
     {
     public:
         /** Creates the device-wide pool; the device must outlive the pool. */
-        explicit VKArgumentPagePool(VKDevice &device) : mDevice(device) {}
+        explicit VKArgumentPagePool(VKDevice &device);
         /** Destroys pooled free pages while the VMA allocator is still alive. */
-        ~VKArgumentPagePool() override { destroyFreePages(); }
+        ~VKArgumentPagePool() override;
     protected:
         /** Allocates one persistently mapped device-address page through VMA. */
         VKArgumentPage createPage(uint64_t size) override;
@@ -104,6 +125,8 @@ namespace GVM::RHI::Vulkan
         VKArgumentAllocation allocate(Arguments arguments);
         /** Moves this storage's page bytes from recording to in-flight once its encoder reaches the GPU. */
         void markSubmitted();
+        /** Releases native VMA parameter pages without dropping Arguments references; safe under registry lock. */
+        void releasePagesNative() noexcept;
         /** Releases pages and captured allocations after native GPU execution has completed. */
         void complete();
     private:
@@ -114,6 +137,29 @@ namespace GVM::RHI::Vulkan
         uint64_t mCursor = 0;
         uint64_t mReserved = 0;
         bool mSubmitted = false;
+    };
+
+    /** Owns the Vulkan Args page pool and lazily created shared Args descriptor table. */
+    class GVM_RHI_TEST_API VKArgumentResources final
+    {
+    public:
+        explicit VKArgumentResources(VKDevice &device);
+        void createPagePool();
+        [[nodiscard]] const eastl::intrusive_ptr<VKArgumentPagePool> &getPagePool() const;
+        [[nodiscard]] VKArgumentTable &getOrCreateTable();
+        void setTableCapacitiesForTesting(uint32_t sampledImages, uint32_t storageImages, uint32_t samplers);
+        [[nodiscard]] const VKArgumentTableCapacities &getTableCapacities() const;
+        void setBudget(uint64_t bytes);
+        [[nodiscard]] ArgumentMemoryStatistics statistics() const;
+        void destroyFreePages();
+        void destroyTable();
+
+    private:
+        VKDevice &mDevice;
+        eastl::intrusive_ptr<VKArgumentPagePool> mPagePool;
+        Mutex mTableMutex;
+        eastl::intrusive_ptr<VKArgumentTable> mTable;
+        VKArgumentTableCapacities mTableCapacities{};
     };
 
     /** Keeps the internal eight-byte root compatible across all directly supported shader stages. */

@@ -5,59 +5,51 @@
 namespace GVM::Core
 {
 
-    class DeviceProxyImpl final : public GVM::RHI::RefCountedObject
+    class GVM_CORE_API DeviceProxyImpl final : public GVM::RHI::RefCountedObject
     {
         GVM::RHI::Device mDevice;
-        friend class DeviceProxy;
 
         eastl::intrusive_ptr<GVM::Core::QueueProxyImpl> mQueueProxy = nullptr;
+
+        /** Instantiates a generated shader class, preferring the device-taking constructor over default+create(). */
+        template <typename T, typename... Args>
+        eastl::intrusive_ptr<T> createShaderClass(Args &&...args)
+        {
+            if constexpr (std::is_constructible_v<T, GVM::RHI::Device, Args...>)
+            {
+                return eastl::intrusive_ptr<T>(new T(mDevice, std::forward<Args>(args)...));
+            }
+            else
+            {
+                eastl::intrusive_ptr<T> instance = new T();
+                instance->mDevice = mDevice;
+                instance->create(std::forward<Args>(args)...);
+                return instance;
+            }
+        }
 
     public:
         DeviceProxyImpl(GVM::RHI::Device device);
         GVM::RHI::Buffer createBuffer(const GVM::RHI::BufferDescriptor &descriptor);
         GVM::RHI::Texture createTexture(const GVM::RHI::TextureDescriptor &descriptor);
-        /** Retires a buffer through the wrapped RHI device once generated host code is done using it. */
-        void freeBuffer(GVM::RHI::Buffer buffer);
-        /** Retires a texture through the wrapped RHI device once generated host code is done using it. */
-        void freeTexture(GVM::RHI::Texture texture);
 
-        // template <typename T>
-        // eastl::intrusive_ptr<T> createBindGroup(const T &t)
         template <typename T, typename... Args>
         eastl::intrusive_ptr<T> createBindGroup(Args &&...args)
         {
-            eastl::intrusive_ptr<T> t1 = new T();
-            t1->mDevice = mDevice;
-            t1->create(std::forward<Args>(args)...);
-            // t1->create();
-            return t1;
+            eastl::intrusive_ptr<T> bindGroup = new T();
+            bindGroup->mDevice = mDevice;
+            bindGroup->create(std::forward<Args>(args)...);
+            return bindGroup;
         }
         template <typename T, typename... Args>
         eastl::intrusive_ptr<T> createRenderClass(Args &&...args)
         {
-            if constexpr (std::is_constructible_v<T, GVM::RHI::Device, Args...>)
-                return eastl::intrusive_ptr<T>(new T(mDevice, std::forward<Args>(args)...));
-            else
-            {
-                eastl::intrusive_ptr<T> t = new T();
-                t->mDevice = mDevice;
-                t->create(std::forward<Args>(args)...);
-                return t;
-            }
+            return createShaderClass<T>(std::forward<Args>(args)...);
         }
-
         template <typename T, typename... Args>
         eastl::intrusive_ptr<T> createComputeClass(Args &&...args)
         {
-            if constexpr (std::is_constructible_v<T, GVM::RHI::Device, Args...>)
-                return eastl::intrusive_ptr<T>(new T(mDevice, std::forward<Args>(args)...));
-            else
-            {
-                eastl::intrusive_ptr<T> t = new T();
-                t->mDevice = mDevice;
-                t->create(std::forward<Args>(args)...);
-                return t;
-            }
+            return createShaderClass<T>(std::forward<Args>(args)...);
         }
 
         template <typename T>
@@ -69,14 +61,13 @@ namespace GVM::Core
         }
 
         QueueProxy graphicsQueue(int index) const;
-        QueueProxy computeQueue(int index) const;
         GVM::RHI::Sampler createSampler(const GVM::RHI::SamplerDescriptor &descriptor);
         GVM::RHI::GpuTimestampFrameProfiler createTimestampFrameProfiler(uint32_t maxScopes, const eastl::string &label = "GpuTimestampFrameProfiler") const;
         GVM::RHI::GpuPassCounterFrameProfiler createPassCounterFrameProfiler(uint32_t maxScopes, const eastl::string &label = "GpuPassCounterFrameProfiler") const;
         GVM::RHI::Device getNativeDevice() const;
     };
 
-    class DeviceProxy final
+    class GVM_CORE_API DeviceProxy final
     {
         eastl::intrusive_ptr<DeviceProxyImpl> mImpl;
 

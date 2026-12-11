@@ -1,17 +1,59 @@
 #include "VKResourceStateDB.hpp"
 #include "VKBuffer.hpp"
-#include "VKQueue.hpp"
 #include "VKCommandEncoder.hpp"
-#include "VKQuerySet.hpp"
 #include "VKDevice.hpp"
-#include <EASTL/algorithm.h>
-#include "VKBufferRangeStateUtils.hpp"
+#include "VKQuerySet.hpp"
+#include "VKQueue.hpp"
 #include "VKSyncUtils.hpp"
 #include "VKTexture.hpp"
-#include "VKTextureSubresourceUtils.hpp"
+
+#include <EASTL/algorithm.h>
 
 namespace GVM::RHI::Vulkan
 {
+    namespace
+    {
+        /** Makes matching ownership barriers; the release's timeline signal and acquire's wait use ALL_COMMANDS. */
+        template <class Barrier>
+        Barrier makeRelease(Barrier &acquire, uint32_t source, uint32_t destination)
+        {
+            acquire.srcQueueFamilyIndex = source;
+            acquire.dstQueueFamilyIndex = destination;
+            acquire.srcStageMask = {};
+            acquire.srcAccessMask = {};
+            acquire.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
+            acquire.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+            Barrier release = acquire;
+            release.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
+            release.srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+            release.dstStageMask = {};
+            release.dstAccessMask = {};
+            return release;
+        }
+    } // namespace
+
+    uint64_t resolveBufferRangeSize(const char *context, const VKBuffer *buffer, uint64_t offset, uint64_t size)
+    {
+        if (buffer == nullptr)
+        {
+            return 0u;
+        }
+        const uint64_t storageSize = buffer->getStorageSize();
+        (void)context;
+        GVM_REQUIRE(offset <= storageSize, "Vulkan buffer offset exceeds the buffer size.");
+        if (size == WholeSize)
+        {
+            return storageSize - offset;
+        }
+        GVM_REQUIRE(size <= storageSize - offset, "Vulkan buffer range exceeds the buffer size.");
+        return size;
+    }
+
+    bool bufferRangesOverlap(uint64_t lhsOffset, uint64_t lhsSize, uint64_t rhsOffset, uint64_t rhsSize) noexcept
+    {
+        return lhsSize != 0u && rhsSize != 0u && lhsOffset < rhsOffset + rhsSize && rhsOffset < lhsOffset + lhsSize;
+    }
+
     bool operator==(const VKResourceQueueState &left, const VKResourceQueueState &right)
     {
         return left.lastExclusiveQueueId == right.lastExclusiveQueueId &&
@@ -31,55 +73,26 @@ namespace GVM::RHI::Vulkan
 
     eastl::vector<VKResourceBufferState> &VKResourceStateDB::editBuffer(VKBuffer &buffer)
     {
-        ScopedLock lock(mMutex);
         auto [it, inserted] = mBuffers.try_emplace(&buffer);
         if (inserted)
         {
-            if (mHistory != nullptr)
-            {
-                ScopedLock historyLock(mHistory->mMutex);
-                auto [history, created] = mHistory->mBuffers.try_emplace(&buffer);
-                if (created)
-                {
-                    history->second.push_back({&buffer, 0, buffer.getStorageSize(), {}});
-                }
-                it->second = history->second;
-            }
-            else
-            {
-                it->second.push_back({&buffer, 0, buffer.getStorageSize(), {}});
-            }
+            it->second.push_back({&buffer, 0, buffer.getStorageSize(), {}});
         }
         return it->second;
     }
 
     VKResourceTextureState &VKResourceStateDB::editTexture(const VKTexture &texture)
     {
-        ScopedLock lock(mMutex);
         auto [it, inserted] = mTextures.try_emplace(&texture);
         if (inserted)
         {
-            if (mHistory != nullptr)
-            {
-                ScopedLock historyLock(mHistory->mMutex);
-                auto [history, created] = mHistory->mTextures.try_emplace(&texture);
-                if (created)
-                {
-                    history->second = makeTextureState(texture);
-                }
-                it->second = history->second;
-            }
-            else
-            {
-                it->second = makeTextureState(texture);
-            }
+            it->second = makeTextureState(texture);
         }
         return it->second;
     }
 
     bool VKResourceStateDB::tryGetCurrentBufferState(const VKBuffer &buffer, VKResourceBufferState &out) const
     {
-        ScopedLock lock(mMutex);
         out = {const_cast<VKBuffer *>(&buffer), 0, buffer.getStorageSize(), {}};
         const auto it = mBuffers.find(&buffer);
         if (it == mBuffers.end())
@@ -100,27 +113,24 @@ namespace GVM::RHI::Vulkan
 
     uint64_t VKResourceStateDB::lastBufferWriter(const VKBuffer &buffer, uint64_t offset, uint64_t size, uint32_t lane) const
     {
-        ScopedLock lock(mMutex);
-        uint64_t writer = 0;
+        uint64_t writer = 0u;
         if (const auto it = mBuffers.find(&buffer); it != mBuffers.end())
         {
             for (const auto &range : it->second)
             {
-                if (bufferRangesOverlap(range.offset, range.size, offset, size))
+                if (bufferRangesOverlap(range.offset, range.size, offset, size) && range.queueState.lastExclusiveQueueId == lane)
                 {
-                    if (range.queueState.lastExclusiveQueueId == lane)
-                    {
-                        writer = eastl::max(writer, range.queueState.lastExclusiveValue);
-                    }
+                    writer = eastl::max(writer, range.queueState.lastExclusiveValue);
                 }
             }
         }
         return writer;
     }
 
-    bool VKResourceStateDB::tryGetSharedTextureStateForTransition(const VKTexture &texture, TextureAspectFlags aspect, uint32_t mip, uint32_t mipCount, uint32_t layer, uint32_t layerCount, vk::ImageLayout &layout, vk::PipelineStageFlags2 &stages, vk::AccessFlags2 &accesses) const
+    bool VKResourceStateDB::tryGetSharedTextureStateForTransition(
+        const VKTexture &texture, TextureAspectFlags aspect, uint32_t mip, uint32_t mipCount, uint32_t layer, uint32_t layerCount,
+        vk::ImageLayout &layout, vk::PipelineStageFlags2 &stages, vk::AccessFlags2 &accesses) const
     {
-        ScopedLock lock(mMutex);
         const auto it = mTextures.find(&texture);
         if (it == mTextures.end())
         {
@@ -162,7 +172,8 @@ namespace GVM::RHI::Vulkan
         return !first;
     }
 
-    void VKResourceStateDB::recordExternalBufferUsage(VKBuffer &buffer, uint64_t offset, uint64_t size, vk::PipelineStageFlags2 stages, vk::AccessFlags2 accesses)
+    void VKResourceStateDB::recordExternalBufferUsage(
+        VKBuffer &buffer, uint64_t offset, uint64_t size, vk::PipelineStageFlags2 stages, vk::AccessFlags2 accesses)
     {
         size = resolveBufferRangeSize("recordExternalBufferUsage", &buffer, offset, size);
         auto &ranges = editBuffer(buffer);
@@ -189,7 +200,9 @@ namespace GVM::RHI::Vulkan
         recordExternalBufferUsage(buffer, 0, WholeSize, stages, accesses);
     }
 
-    void VKResourceStateDB::recordExternalTextureState(VKTexture &texture, TextureAspectFlags aspect, uint32_t mip, uint32_t mipCount, uint32_t layer, uint32_t layerCount, vk::ImageLayout layout, vk::PipelineStageFlags2 stages, vk::AccessFlags2 accesses)
+    void VKResourceStateDB::recordExternalTextureState(
+        VKTexture &texture, TextureAspectFlags aspect, uint32_t mip, uint32_t mipCount, uint32_t layer, uint32_t layerCount,
+        vk::ImageLayout layout, vk::PipelineStageFlags2 stages, vk::AccessFlags2 accesses)
     {
         ScopedLock submitLock(texture.getDevice().submissionMutex());
         auto &state = editTexture(texture);
@@ -216,87 +229,56 @@ namespace GVM::RHI::Vulkan
         }
     }
 
-    bool VKResourceStateDB::isTextureInSteadyStateLayout(const VKTexture &texture) const
-    {
-        ScopedLock lock(mMutex);
-        if (!texture.hasSteadyStateLayout())
-        {
-            return true;
-        }
-        const auto it = mTextures.find(&texture);
-        if (it == mTextures.end())
-        {
-            return false;
-        }
-        for (const auto &cell : it->second.subresources)
-        {
-            if (cell.layout != texture.getSteadyStateLayout())
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
     void VKResourceStateDB::discardBufferState(const VKBuffer &buffer)
     {
-        ScopedLock lock(mMutex);
         mBuffers.erase(&buffer);
     }
+
     void VKResourceStateDB::discardTextureState(const VKTexture &texture)
     {
-        ScopedLock lock(mMutex);
         mTextures.erase(&texture);
     }
+
     void VKResourceStateDB::reset()
     {
-        ScopedLock lock(mMutex);
+        eastl::array<VKOwnershipRelease, MaxDeviceQueues> releasesToDrop;
         mBuffers.clear();
         mTextures.clear();
-        mAcceptedReleases.fill(0);
-        mForeignWaits.fill(0);
+        mForeignWaits.fill(0u);
+        releasesToDrop.swap(mReleases);
+        mQueries.clear();
+        mQueueIndex = UINT32_MAX;
+        mQueueFamily = VK_QUEUE_FAMILY_IGNORED;
+        mValue = 0u;
+    }
+
+    void VKResourceStateDB::beginSubmission(uint32_t queueIndex, uint32_t queueFamily, uint64_t value)
+    {
+        GVM_REQUIRE(queueIndex < MaxDeviceQueues && queueFamily != VK_QUEUE_FAMILY_IGNORED && value != 0u,
+            "VKResourceStateDB::beginSubmission requires a valid queue index, family, and nonzero timeline value.");
+        mQueueIndex = queueIndex;
+        mQueueFamily = queueFamily;
+        mValue = value;
+        mForeignWaits.fill(0u);
+        mQueries.clear();
         for (auto &release : mReleases)
         {
             release = {};
         }
-        mQueries.clear();
-        mQueueIndex = UINT32_MAX;
-        mQueueFamily = VK_QUEUE_FAMILY_IGNORED;
-        mHistory = nullptr;
-    }
-
-    void VKResourceStateDB::beginSubmission(VKResourceStateDB &history, uint32_t queueIndex, uint32_t queueFamily, uint64_t value)
-    {
-        if (&history == this || mHistory != nullptr || !mBuffers.empty() || !mTextures.empty())
-        {
-            throw std::logic_error("A submission resource overlay must start empty and borrow a distinct history.");
-        }
-        if (queueIndex >= MaxDeviceQueues || queueFamily == VK_QUEUE_FAMILY_IGNORED || value == 0)
-        {
-            throw std::invalid_argument("A submission resource overlay requires a valid queue index, family and nonzero timeline value.");
-        }
-        mHistory = &history;
-        mQueueIndex = queueIndex;
-        mQueueFamily = queueFamily;
-        mValue = value;
-        mForeignWaits.fill(0);
     }
 
     bool VKResourceStateDB::prepareQueueAccess(VKResourceQueueState &state, bool exclusive, bool concurrent)
     {
-        if (mHistory == nullptr)
-        {
-            throw std::logic_error("Queue access requires an active submission resource overlay.");
-        }
+        GVM_REQUIRE(mValue != 0u, "VKResourceStateDB::prepareQueueAccess requires an active submission.");
         const bool transfer = !concurrent && state.ownerFamily != VK_QUEUE_FAMILY_IGNORED && state.ownerFamily != mQueueFamily;
-        if (state.lastExclusiveValue != 0 && state.lastExclusiveQueueId != mQueueIndex)
+        if (state.lastExclusiveValue != 0u && state.lastExclusiveQueueId != mQueueIndex)
         {
             auto &wait = mForeignWaits[state.lastExclusiveQueueId];
             wait = eastl::max(wait, state.lastExclusiveValue);
         }
         if (exclusive || transfer)
         {
-            for (uint32_t index = 0; index < MaxDeviceQueues; ++index)
+            for (uint32_t index = 0u; index < MaxDeviceQueues; ++index)
             {
                 if (index != mQueueIndex)
                 {
@@ -305,7 +287,7 @@ namespace GVM::RHI::Vulkan
             }
             state.lastExclusiveQueueId = mQueueIndex;
             state.lastExclusiveValue = mValue;
-            state.lastReadValues.fill(0);
+            state.lastReadValues.fill(0u);
         }
         else
         {
@@ -316,41 +298,17 @@ namespace GVM::RHI::Vulkan
         return transfer;
     }
 
-    const eastl::array<uint64_t, MaxDeviceQueues> &VKResourceStateDB::queueWaitValues() const
-    {
-        return mForeignWaits;
-    }
-
-    namespace
-    {
-        /// Makes matching ownership barriers; the release's timeline signal and acquire's wait use ALL_COMMANDS.
-        template<class Barrier>
-        Barrier makeRelease(Barrier &acquire, uint32_t source, uint32_t destination)
-        {
-            acquire.srcQueueFamilyIndex = source;
-            acquire.dstQueueFamilyIndex = destination;
-            acquire.srcStageMask = {};
-            acquire.srcAccessMask = {};
-            acquire.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
-            acquire.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
-            Barrier release = acquire;
-            release.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
-            release.srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
-            release.dstStageMask = {};
-            release.dstAccessMask = {};
-            return release;
-        }
-    }
+    const eastl::array<uint64_t, MaxDeviceQueues> &VKResourceStateDB::queueWaitValues() const { return mForeignWaits; }
 
     VKOwnershipRelease &VKResourceStateDB::prepareOwnershipRelease(const VKResourceQueueState &previous)
     {
         auto &release = mReleases.at(previous.releaseQueueId);
-        if (previous.lastExclusiveValue != 0)
+        if (previous.lastExclusiveValue != 0u)
         {
             auto &wait = release.waits[previous.lastExclusiveQueueId];
             wait = eastl::max(wait, previous.lastExclusiveValue);
         }
-        for (uint32_t index = 0; index < MaxDeviceQueues; ++index)
+        for (uint32_t index = 0u; index < MaxDeviceQueues; ++index)
         {
             release.waits[index] = eastl::max(release.waits[index], previous.lastReadValues[index]);
         }
@@ -360,9 +318,10 @@ namespace GVM::RHI::Vulkan
     void VKResourceStateDB::transferOwnership(vk::BufferMemoryBarrier2 &acquire, const VKBuffer &buffer, const VKResourceQueueState &previous)
     {
         auto &release = prepareOwnershipRelease(previous);
-        if (release.bufferOwners.empty() || release.bufferOwners.back() != buffer.getHandle())
+        Buffer handle(const_cast<VKBuffer *>(&buffer));
+        if (release.bufferOwners.empty() || release.bufferOwners.back() != handle)
         {
-            release.bufferOwners.push_back(buffer.getHandle());
+            release.bufferOwners.push_back(eastl::move(handle));
         }
         release.buffers.push_back(makeRelease(acquire, previous.ownerFamily, mQueueFamily));
     }
@@ -370,9 +329,10 @@ namespace GVM::RHI::Vulkan
     void VKResourceStateDB::transferOwnership(vk::ImageMemoryBarrier2 &acquire, const VKTexture &texture, const VKResourceQueueState &previous)
     {
         auto &release = prepareOwnershipRelease(previous);
-        if (release.imageOwners.empty() || release.imageOwners.back() != texture.getHandle())
+        Texture handle(const_cast<VKTexture *>(&texture));
+        if (release.imageOwners.empty() || release.imageOwners.back() != handle)
         {
-            release.imageOwners.push_back(texture.getHandle());
+            release.imageOwners.push_back(eastl::move(handle));
         }
         release.images.push_back(makeRelease(acquire, previous.ownerFamily, mQueueFamily));
     }
@@ -384,7 +344,7 @@ namespace GVM::RHI::Vulkan
             for (const auto &query : static_cast<VKCommandEncoder *>(encoder.get())->getRetainedQuerySets())
             {
                 auto *native = static_cast<VKQuerySet *>(query.get());
-                for (uint32_t index = 0; index < device.queueCount(); ++index)
+                for (uint32_t index = 0u; index < device.queueCount(); ++index)
                 {
                     if (index != mQueueIndex)
                     {
@@ -394,65 +354,38 @@ namespace GVM::RHI::Vulkan
                 mQueries.push_back(native);
             }
         }
-        for (uint32_t index = 0; index < device.queueCount(); ++index)
+        for (uint32_t index = 0u; index < device.queueCount(); ++index)
         {
             auto &release = mReleases[index];
             if (!release.buffers.empty() || !release.images.empty())
             {
                 const uint64_t value = device.queue(index).submitOwnershipRelease(release);
                 mForeignWaits[index] = eastl::max(mForeignWaits[index], value);
-                // Preserve every accepted source release if a later release or the consumer fails.
-                ScopedLock lock(mHistory->mMutex);
-                mHistory->mAcceptedReleases[index] = value;
-                eastl::swap(mHistory->mReleases[index], release);
+                release = {};
             }
         }
-        for (uint32_t index = 0; index < device.queueCount(); ++index)
+        for (uint32_t index = 0u; index < device.queueCount(); ++index)
         {
-            if (index != mQueueIndex && mForeignWaits[index] != 0)
+            if (index != mQueueIndex && mForeignWaits[index] != 0u)
             {
                 mergeTimelineWait(waits, device.queue(index).timelineWait(mForeignWaits[index]));
             }
         }
     }
 
-    bool VKResourceStateDB::hasUnacquiredRelease() const
+    void VKResourceStateDB::endSubmission() noexcept
     {
-        ScopedLock lock(mMutex);
-        for (uint64_t value : mAcceptedReleases)
-        {
-            if (value != 0)
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void VKResourceStateDB::commitSubmission() noexcept
-    {
-        ScopedLock lock(mMutex);
-        ScopedLock historyLock(mHistory->mMutex);
         for (auto *query : mQueries)
         {
             query->acceptUse(mQueueIndex, mValue);
         }
-        mHistory->mAcceptedReleases.fill(0);
-        for (auto &release : mHistory->mReleases)
+        mQueries.clear();
+        for (auto &release : mReleases)
         {
             release = {};
         }
-        for (auto &entry : mBuffers)
-        {
-            mHistory->mBuffers.at(entry.first).swap(entry.second);
-        }
-        for (auto &entry : mTextures)
-        {
-            auto &target = mHistory->mTextures.at(entry.first);
-            target.planeAspects.swap(entry.second.planeAspects);
-            eastl::swap(target.subresourceCountPerPlane, entry.second.subresourceCountPerPlane);
-            target.subresources.swap(entry.second.subresources);
-        }
-        mHistory = nullptr;
+        mQueueIndex = UINT32_MAX;
+        mQueueFamily = VK_QUEUE_FAMILY_IGNORED;
+        mValue = 0u;
     }
 } // namespace GVM::RHI::Vulkan

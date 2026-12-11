@@ -7,7 +7,6 @@
 #include "clang/AST/Decl.h"
 #include "clang/AST/ExprCXX.h"
 
-#include <stdexcept>
 #include <unordered_set>
 #include <utility>
 
@@ -61,7 +60,8 @@ namespace UGLC::CodeGen::PixelLocalInputPlan
         plan.recordDecl = PixelLocalFieldAnalysis::getSelfOrPointeeCXXRecordDecl(param->getType());
         if (plan.recordDecl == nullptr || !visitor.checkDerivedClassByName(plan.recordDecl, mUGLFrameBufferBaseName))
         {
-            throw std::runtime_error("Pixel-local input parameter \"" + param->getNameAsString() + "\" must use a UGL::IFrameBuffer record type.");
+            visitor.reportError(param, "Pixel-local input parameter \"" + param->getNameAsString() + "\" must use a UGL::IFrameBuffer record type.");
+            return plan;
         }
 
         const std::unordered_set<std::string> readFields = PixelLocalFieldAnalysis::collectPixelLocalReadFields(shaderFunc, param);

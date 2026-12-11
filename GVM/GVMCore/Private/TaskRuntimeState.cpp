@@ -3,18 +3,17 @@
 #include "PassWeightProfiler.hpp"
 
 #include <EASTL/algorithm.h>
-#include <stdexcept>
+#include <GVMRHI/GVMAssert.hpp>
 
 namespace GVM::Core::Private
 {
     TaskRuntimeState::TaskRuntimeState(ITaskExecutor &executor, const TaskRuntimeDescriptor &descriptor, RHI::DeviceImpl *device)
         : mExecutor(executor), mDescriptor(descriptor), mMaximumInFlight(executor.concurrency())
     {
-        if (mMaximumInFlight == 0 || descriptor.maximumActiveExecutions == 0 || descriptor.maximumTasksPerExecution == 0 ||
-            descriptor.maximumPassesPerExecution == 0 || descriptor.maximumPassesPerBatch == 0)
-        {
-            throw std::invalid_argument("TaskRuntime requires a usable executor and nonzero admission limits.");
-        }
+        GVM_REQUIRE(mMaximumInFlight != 0u && descriptor.maximumActiveExecutions != 0u &&
+                descriptor.maximumTasksPerExecution != 0u && descriptor.maximumPassesPerExecution != 0u &&
+                descriptor.maximumPassesPerBatch != 0u,
+            "TaskRuntime requires a usable executor and nonzero admission limits.");
         if (descriptor.maximumInFlightTasksPerExecution != 0)
         {
             mMaximumInFlight = eastl::min(mMaximumInFlight, descriptor.maximumInFlightTasksPerExecution);

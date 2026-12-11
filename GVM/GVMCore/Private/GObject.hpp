@@ -1,9 +1,10 @@
 #pragma once
 #include <EASTL/atomic.h>
 #include <EASTL/intrusive_ptr.h>
+#include <GVMRHI/GVMExport.hpp>
 namespace GVM::Core
 {
-    class UObject
+    class GVM_CORE_API UObject
     {
         eastl::atomic<int> mRefCount = 0;
 

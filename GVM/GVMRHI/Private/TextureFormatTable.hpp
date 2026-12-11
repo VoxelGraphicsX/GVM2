@@ -89,10 +89,10 @@ namespace GVM::RHI::Private
             {.format = TextureFormat::ETC2RGB8UnormSrgb, .blockWidth = 4u, .blockHeight = 4u, .bytesPerBlock = 8u, .isDepth = false, .hasStencil = false},
             {.format = TextureFormat::ETC2RGB8A1Unorm, .blockWidth = 4u, .blockHeight = 4u, .bytesPerBlock = 8u, .isDepth = false, .hasStencil = false},
             {.format = TextureFormat::ETC2RGB8A1UnormSrgb, .blockWidth = 4u, .blockHeight = 4u, .bytesPerBlock = 8u, .isDepth = false, .hasStencil = false},
-            {.format = TextureFormat::ETC2RGBA8Unorm, .blockWidth = 1u, .blockHeight = 1u, .bytesPerBlock = 0u, .isDepth = false, .hasStencil = false},
-            {.format = TextureFormat::ETC2RGBA8UnormSrgb, .blockWidth = 1u, .blockHeight = 1u, .bytesPerBlock = 0u, .isDepth = false, .hasStencil = false},
-            {.format = TextureFormat::EACR11Unorm, .blockWidth = 4u, .blockHeight = 4u, .bytesPerBlock = 16u, .isDepth = false, .hasStencil = false},
-            {.format = TextureFormat::EACR11Snorm, .blockWidth = 4u, .blockHeight = 4u, .bytesPerBlock = 16u, .isDepth = false, .hasStencil = false},
+            {.format = TextureFormat::ETC2RGBA8Unorm, .blockWidth = 4u, .blockHeight = 4u, .bytesPerBlock = 16u, .isDepth = false, .hasStencil = false},
+            {.format = TextureFormat::ETC2RGBA8UnormSrgb, .blockWidth = 4u, .blockHeight = 4u, .bytesPerBlock = 16u, .isDepth = false, .hasStencil = false},
+            {.format = TextureFormat::EACR11Unorm, .blockWidth = 4u, .blockHeight = 4u, .bytesPerBlock = 8u, .isDepth = false, .hasStencil = false},
+            {.format = TextureFormat::EACR11Snorm, .blockWidth = 4u, .blockHeight = 4u, .bytesPerBlock = 8u, .isDepth = false, .hasStencil = false},
             {.format = TextureFormat::EACRG11Unorm, .blockWidth = 4u, .blockHeight = 4u, .bytesPerBlock = 16u, .isDepth = false, .hasStencil = false},
             {.format = TextureFormat::EACRG11Snorm, .blockWidth = 4u, .blockHeight = 4u, .bytesPerBlock = 16u, .isDepth = false, .hasStencil = false},
             {.format = TextureFormat::ASTC4x4Unorm, .blockWidth = 4u, .blockHeight = 4u, .bytesPerBlock = 16u, .isDepth = false, .hasStencil = false},
@@ -139,14 +139,11 @@ namespace GVM::RHI::Private
     }
     static_assert(textureFormatTableIsOrdered(), "TextureFormatTable rows must appear in TextureFormat order.");
 
-    /** Returns the table row for format; throws std::invalid_argument for values outside the table. */
+    /** Returns the table row for format; fails fast for values outside the table. */
     inline const TextureFormatInfo &getTextureFormatInfo(TextureFormat format)
     {
         const uint32_t index = static_cast<uint32_t>(format);
-        if (index >= TextureFormatCount)
-        {
-            throw std::invalid_argument("TextureFormat value has no property table row.");
-        }
+        GVM_REQUIRE(index < TextureFormatCount, "TextureFormat value has no property table row.");
         return TextureFormatTable[index];
     }
 } // namespace GVM::RHI::Private

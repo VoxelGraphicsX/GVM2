@@ -47,10 +47,10 @@ namespace
         const auto dslSource = GVM::Tests::requireEnvPath("GVM_TEST_DSL_SOURCE");
 
         const auto generatedHeader = generatedDir / "generate_result.hpp";
-        const auto stampFile = generatedDir / "temp_output.abc";
+        const auto exportsHeader = generatedDir / "exports.hpp";
 
         EXPECT_TRUE(std::filesystem::exists(dslSource));
-        ASSERT_TRUE(std::filesystem::exists(stampFile));
+        ASSERT_TRUE(std::filesystem::exists(exportsHeader));
         ASSERT_TRUE(std::filesystem::exists(generatedHeader));
 
         const auto contents = GVM::Tests::readTextFile(generatedHeader);
@@ -166,7 +166,7 @@ namespace
         EXPECT_FALSE(std::filesystem::exists(hlslDir));
 
         const auto generatedHeader = GVM::Tests::readTextFile(generatedDir / "generate_result.hpp");
-        EXPECT_NE(generatedHeader.find("eastl::string{},"), std::string::npos);
+        EXPECT_EQ(generatedHeader.find("hlslSource"), std::string::npos);
 
         const auto uglirDump = GVM::Tests::readTextFile(generatedDir / "uglir" / "CheckerBoardBackground.uglir.txt");
         size_t outParameterCount = 0;

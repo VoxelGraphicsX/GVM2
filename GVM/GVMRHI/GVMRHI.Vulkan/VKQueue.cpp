@@ -4,16 +4,13 @@
 #include "Private/TimeUtils.hpp"
 #include "VKBlitPassEncoder.hpp"
 #include "VKBuffer.hpp"
-#include "VKBufferRangeStateUtils.hpp"
-#include "VKSyncUtils.hpp"
-#include "VKBufferCopyMultipleRegionSpirv.hpp"
 #include "VKCommandEncoder.hpp"
 #include "VKDevice.hpp"
-#include "VKPresentManager.hpp"
-#include "VKQueueDiagnostics.hpp"
+#include "VKDiagnostics.hpp"
+#include "VKSwapchain.hpp"
+#include "VKSyncUtils.hpp"
 #include "VKTaskDependencyResolver.hpp"
 #include "VKTexture.hpp"
-#include "VKTextureSubresourceUtils.hpp"
 
 #include <EASTL/algorithm.h>
 #include <EASTL/make_intrusive.h>
@@ -33,17 +30,177 @@ namespace GVM::RHI::Vulkan
     namespace
     {
         constexpr eastl::string_view QueueLogCategory = "gvmrhi.vulkan.queue";
+        // High-water mark for tracked submissions; queue-internal commands can expand one frame into multiple submissions.
+        constexpr size_t kMaxTrackedSubmissions = 64u;
+        constexpr uint64_t kHostGpuWaitTimeoutMilliseconds = 2000u;
+        constexpr uint64_t kHostGpuWaitTimeoutNanoseconds = 2'000'000'000ull;
+
+        /** Temporarily unlocks a held recursive mutex lock for a blocking wait and re-acquires it on scope exit. */
+        class ScopedUnlock final
+        {
+        public:
+            explicit ScopedUnlock(std::unique_lock<std::recursive_mutex> &lock) : mLock(lock) { mLock.unlock(); }
+            ScopedUnlock(const ScopedUnlock &) = delete;
+            ScopedUnlock &operator=(const ScopedUnlock &) = delete;
+            ~ScopedUnlock() { mLock.lock(); }
+
+        private:
+            std::unique_lock<std::recursive_mutex> &mLock;
+        };
+
+        /** Ends and clears an optional pass encoder handle. */
+        template <typename PassHandle>
+        void endAndResetPass(PassHandle &pass)
+        {
+            if (pass != nullptr)
+            {
+                pass->end();
+                pass = nullptr;
+            }
+        }
+
+        /** Resolves a WholeSize or explicit transfer size against a BufferRange. */
+        uint64_t resolveBufferTransferSize(const BufferRange &range, uint64_t requestedSize, const char *apiName)
+        {
+            (void)apiName;
+            const uint64_t resolved = requestedSize == WholeSize ? range.size : requestedSize;
+            GVM_REQUIRE(resolved <= range.size, "VKQueue transfer requested more bytes than the supplied BufferRange.");
+            return resolved;
+        }
+
+        /** Validates that a Buffer handle refers to a live VKBuffer belonging to device. */
+        VKBuffer *validateQueueBuffer(const char *apiName, const Buffer &buffer, const VKDevice *device)
+        {
+            (void)apiName;
+            auto *vkBuffer = static_cast<VKBuffer *>(buffer.get());
+            GVM_REQUIRE(vkBuffer != nullptr && !vkBuffer->isDestroyed(), "VKQueue operation requires a live Vulkan buffer.");
+            GVM_REQUIRE(&vkBuffer->getDevice() == device, "VKQueue buffer belongs to a different Vulkan device.");
+            return vkBuffer;
+        }
+
+        /** Validates a texture host transfer target and returns its minimum required byte footprint. */
+        uint64_t validateTextureTransferBytes(
+            const char *apiName, const Texture &texture, const TextureDataLayout &layout, const Extent3D &extent,
+            const void *hostData, uint64_t hostDataSize, bool requireHostData)
+        {
+            GVM_REQUIRE(!texture.isNull() && (!requireHostData || hostData != nullptr),
+                "VKQueue texture transfer requires a valid texture and host data pointer.");
+            const uint64_t requiredBytes = Private::computeTextureCopyFootprint(apiName, texture->getFormat(), layout, extent, 1u).minimumDataBytes;
+            GVM_REQUIRE(!requireHostData || hostDataSize >= requiredBytes,
+                "VKQueue texture transfer dataSize is smaller than the required footprint.");
+            return requiredBytes;
+        }
+
+        /** Allocates one host-readable staging buffer for a queue readback operation. */
+        [[nodiscard]] Buffer createQueueReadbackBuffer(
+            VKDevice &device, const eastl::string &queueName, const char *labelSuffix, uint64_t readbackId, uint64_t size)
+        {
+            return device.createBuffer({.label = queueName + labelSuffix + eastl::to_string(readbackId), .usage = BufferUsage::CopyDst | BufferUsage::MapRead, .size = size});
+        }
+
+        /** Adds a binary WSI semaphore once and merges its required pipeline stages. */
+        void appendPresentSemaphore(eastl::vector<vk::SemaphoreSubmitInfo> &infos, vk::Semaphore semaphore, vk::PipelineStageFlags2 stageMask)
+        {
+            for (auto &info : infos)
+            {
+                if (info.semaphore == semaphore)
+                {
+                    info.stageMask |= stageMask;
+                    return;
+                }
+            }
+            infos.push_back(vk::SemaphoreSubmitInfo{}.setSemaphore(semaphore).setStageMask(stageMask));
+        }
+
+        /** Returns the diagnostic submit-kind label for a collected queue batch. */
+        [[nodiscard]] const char *selectCollectedSubmitKind(
+            size_t commandBufferCount, size_t internalCommandBufferCount, bool includedDeferredCopies)
+        {
+            if (commandBufferCount <= internalCommandBufferCount)
+            {
+                return includedDeferredCopies ? "internal_deferred_copy" : "internal_batch";
+            }
+            if (internalCommandBufferCount == 0u)
+            {
+                return "user_render";
+            }
+            return includedDeferredCopies ? "user_render_with_internal_deferred_copy" : "user_render_with_internal_batch";
+        }
+
+        /** Locates any pending direct-present swapchain synchronization across submitted encoders. */
+        void collectDirectPresentSubmitSync(
+            VKQueue *queue, const eastl::vector<CommandEncoder> &encoders,
+            VKPresentManager::DirectPresentSubmitSync &outPresentSync)
+        {
+            const VKPresentManager *presentManager = queue->getDevice() != nullptr ? &queue->getDevice()->getPresentManager() : nullptr;
+            if (presentManager == nullptr || !presentManager->hasActive())
+            {
+                return;
+            }
+            for (const CommandEncoder &encoder : encoders)
+            {
+                auto *vkEnc = static_cast<VKCommandEncoder *>(encoder.get());
+                if (vkEnc == nullptr)
+                {
+                    continue;
+                }
+                VKPresentManager::DirectPresentSubmitSync sync = {};
+                if (presentManager->tryFindPendingDirectPresentSubmit(vkEnc->getRetainedTextures(), sync))
+                {
+                    GVM_REQUIRE(outPresentSync.texture == nullptr || outPresentSync.texture == sync.texture,
+                        "VKQueue cannot submit multiple pending direct-present swapchain textures in one submission.");
+                    outPresentSync = sync;
+                }
+            }
+        }
+
+        /** Collects binary WSI waits/signals without changing caller-owned submit data. */
+        void prepareSubmitInfoSynchronization(
+            const vk::SubmitInfo2 *submitTemplate, const VKPresentManager::DirectPresentSubmitSync &directPresentSync,
+            eastl::vector<vk::SemaphoreSubmitInfo> &waits, eastl::vector<vk::SemaphoreSubmitInfo> &signals)
+        {
+            if (submitTemplate != nullptr)
+            {
+                if (submitTemplate->waitSemaphoreInfoCount != 0u)
+                {
+                    waits.assign(submitTemplate->pWaitSemaphoreInfos, submitTemplate->pWaitSemaphoreInfos + submitTemplate->waitSemaphoreInfoCount);
+                }
+                if (submitTemplate->signalSemaphoreInfoCount != 0u)
+                {
+                    signals.assign(submitTemplate->pSignalSemaphoreInfos, submitTemplate->pSignalSemaphoreInfos + submitTemplate->signalSemaphoreInfoCount);
+                }
+            }
+            if (directPresentSync.texture != nullptr)
+            {
+                appendPresentSemaphore(waits, directPresentSync.acquireSemaphore, directPresentSync.acquireStageMask);
+                appendPresentSemaphore(signals, directPresentSync.renderCompleteSemaphore, vk::PipelineStageFlagBits2::eAllCommands);
+            }
+        }
     } // namespace
 
-    vk::Queue VKQueue::getNativeQueue() const
-    {
-        return mQueue;
-    }
-
-    uint32_t VKQueue::getQueueFamilyIndex() const
-    {
-        return mQueueFamilyIndex;
-    }
+    vk::Queue VKQueue::getNativeQueue() const { return mQueue; }
+    uint32_t VKQueue::getQueueFamilyIndex() const { return mQueueFamilyIndex; }
+    uint64_t VKQueue::getLastRetiredSubmissionId() const { return mSubmissionManager.getLastRetiredSubmissionId(); }
+    VKDevice *VKQueue::getDevice() const { return mDevice; }
+    const eastl::string &VKQueue::getQueueName() const { return mQueueName; }
+    VKResourceStateDB &VKQueue::getResourceStateDB() { return mDevice->getResourceStateDB(); }
+    const VKResourceStateDB &VKQueue::getResourceStateDB() const { return mDevice->getResourceStateDB(); }
+    const eastl::shared_ptr<Internal::LogContext> &VKQueue::getLogContext() const { return mLogContext; }
+    Logger VKQueue::getLogger() const { return mLogger; }
+    bool VKQueue::hasPendingInternalCommands() const { return mInternalCopyCommandEncoder != nullptr || mInternalReadbackCommandEncoder != nullptr; }
+    eastl::weak_ptr<VKQueueCommandContextPool> VKQueue::getCommandContextPoolHandle() const { return mCommandContextPool; }
+    vk::SemaphoreSubmitInfo VKQueue::timelineWait(uint64_t value) const { return mSubmissionManager.timelineWait(value); }
+    uint32_t VKQueue::getDeviceQueueIndex() const { return mDeviceQueueIndex; }
+    bool VKQueue::isRetired(VKSubmissionSerial serial) const { return mSubmissionManager.isRetired(serial); }
+    uint64_t VKQueue::getUserSubmitCount() const { ScopedLock lock(mDevice->submissionMutex()); return mSubmissionManager.getUserSubmitCount(); }
+    uint64_t VKQueue::getBackendSubmitCount() const { ScopedLock lock(mDevice->submissionMutex()); return mSubmissionManager.getBackendSubmitCount(); }
+    VKSubmissionSerial VKQueue::getMostRecentSubmissionSerial() const { ScopedLock lock(mDevice->submissionMutex()); return mSubmissionManager.getMostRecentSubmissionSerial(); }
+    bool VKQueue::isSubmissionSignaled(VKSubmissionSerial serial) const { ScopedLock lock(mDevice->submissionMutex()); return mSubmissionManager.isSubmissionSignaled(serial); }
+    void VKQueue::submit(const eastl::vector<CommandEncoder> &encoders) { submitInternal(encoders, nullptr); }
+    Submission VKQueue::submit(const eastl::vector<CommandEncoder> &encoders, const eastl::vector<Submission> &waits) { return submitInternal(encoders, &waits); }
+    void VKQueue::destroy() { destroyInternal(true); }
+    void VKQueue::destroyAfterDeviceIdle() { destroyInternal(false); }
+    void VKQueue::ensureUsable(const char *apiName) const { ensureAlive(apiName); }
 
     Extent3D VKQueue::getImageTransferGranularity() const
     {
@@ -56,8 +213,8 @@ namespace GVM::RHI::Vulkan
         {
             return {1u, 1u, 1u};
         }
-        const auto &granularity = families[mQueueFamilyIndex].minImageTransferGranularity;
-        return {granularity.width, granularity.height, granularity.depth};
+        const auto &g = families[mQueueFamilyIndex].minImageTransferGranularity;
+        return {g.width, g.height, g.depth};
     }
 
     TimestampQuerySupport VKQueue::getTimestampQuerySupport() const
@@ -77,8 +234,7 @@ namespace GVM::RHI::Vulkan
             return {};
         }
         const auto &family = families[mQueueFamilyIndex];
-        const bool supportsInLineReset =
-            (family.queueFlags & (vk::QueueFlagBits::eGraphics | vk::QueueFlagBits::eCompute)) != vk::QueueFlags{};
+        const bool supportsInLineReset = (family.queueFlags & (vk::QueueFlagBits::eGraphics | vk::QueueFlagBits::eCompute)) != vk::QueueFlags{};
         if (family.timestampValidBits == 0u || !supportsInLineReset)
         {
             support.supported = False;
@@ -90,213 +246,9 @@ namespace GVM::RHI::Vulkan
         return support;
     }
 
-    uint64_t VKQueue::getUserSubmitCount() const
-    {
-        ScopedLock lock(mDevice->submissionMutex());
-        return mSubmissionManager.getUserSubmitCount();
-    }
-
-    uint64_t VKQueue::getBackendSubmitCount() const
-    {
-        ScopedLock lock(mDevice->submissionMutex());
-        return mSubmissionManager.getBackendSubmitCount();
-    }
-
-    uint64_t VKQueue::getPresentInternalSubmitCount() const
-    {
-        ScopedLock lock(mDevice->submissionMutex());
-        return mSubmissionManager.getPresentInternalSubmitCount();
-    }
-
-    VKSubmissionSerial VKQueue::getMostRecentSubmissionSerial() const
-    {
-        ScopedLock lock(mDevice->submissionMutex());
-        return mSubmissionManager.getMostRecentSubmissionSerial();
-    }
-
-    uint64_t VKQueue::getLastRetiredSubmissionId() const
-    {
-        return mSubmissionManager.getLastRetiredSubmissionId();
-    }
-
-    VKDevice *VKQueue::getDevice() const
-    {
-        return mDevice;
-    }
-
-    const eastl::string &VKQueue::getQueueName() const
-    {
-        return mQueueName;
-    }
-
-    VKResourceStateDB &VKQueue::getResourceStateDB()
-    {
-        return mDevice->getResourceStateDB();
-    }
-
-    const VKResourceStateDB &VKQueue::getResourceStateDB() const
-    {
-        return mDevice->getResourceStateDB();
-    }
-
-
-    namespace
-    {
-        // This is an emergency high-water mark for tracked submissions, not the
-        // CPU/GPU inflight-frame count. Queue-internal commands can legitimately
-        // expand one frame into multiple same-queue submissions.
-        constexpr size_t kMaxTrackedSubmissions = 64u;
-        constexpr uint64_t kHostGpuWaitTimeoutMilliseconds = 2000u;
-        constexpr uint64_t kHostGpuWaitTimeoutNanoseconds = 2'000'000'000ull;
-
-        uint64_t resolveBufferTransferSize(const BufferRange &range, uint64_t requestedSize, const char *apiName)
-        {
-            const uint64_t resolvedSize = requestedSize == WholeSize ? range.size : requestedSize;
-            if (resolvedSize > range.size)
-            {
-                throw std::out_of_range((eastl::string(apiName) + " requested more bytes than the supplied BufferRange.").c_str());
-            }
-            return resolvedSize;
-        }
-
-        [[nodiscard]]
-        double durationMilliseconds(std::chrono::steady_clock::time_point startTime)
-        {
-            return Internal::elapsedMilliseconds(startTime);
-        }
-
-        [[nodiscard]]
-        Buffer createQueueReadbackBuffer(VKDevice &device, const eastl::string &queueName, const char *labelSuffix, uint64_t readbackId, uint64_t size)
-        {
-            return device.createBuffer({
-                .label = queueName + labelSuffix + eastl::to_string(readbackId),
-                .usage = BufferUsage::CopyDst | BufferUsage::MapRead,
-                .size = size,
-            });
-        }
-
-        /** Adds a binary WSI semaphore once and merges its required pipeline stages. */
-        void appendPresentSemaphore(eastl::vector<vk::SemaphoreSubmitInfo> &infos,
-            vk::Semaphore semaphore, vk::PipelineStageFlags2 stageMask)
-        {
-            for (auto &info : infos)
-            {
-                if (info.semaphore == semaphore)
-                {
-                    info.stageMask |= stageMask;
-                    return;
-                }
-            }
-            infos.push_back(vk::SemaphoreSubmitInfo{}.setSemaphore(semaphore).setStageMask(stageMask));
-        }
-
-        [[nodiscard]]
-        const char *selectCollectedSubmitKind(size_t commandBufferCount, size_t internalCommandBufferCount, bool includedDeferredCopies, bool internalPresentSubmit)
-        {
-            if (commandBufferCount <= internalCommandBufferCount)
-            {
-                if (includedDeferredCopies)
-                {
-                    return "internal_deferred_copy";
-                }
-                return "internal_batch";
-            }
-
-            if (internalCommandBufferCount == 0u)
-            {
-                if (internalPresentSubmit)
-                {
-                    return "present_tracked";
-                }
-                return "user_render";
-            }
-
-            if (includedDeferredCopies)
-            {
-                if (internalPresentSubmit)
-                {
-                    return "present_tracked_with_internal_deferred_copy";
-                }
-                return "user_render_with_internal_deferred_copy";
-            }
-
-            if (internalPresentSubmit)
-            {
-                return "present_tracked_with_internal_batch";
-            }
-            return "user_render_with_internal_batch";
-        }
-
-        void collectEncoderSubmitStatistics(VKQueue *queue, const eastl::vector<vk::CommandBuffer> &commandBuffers, const eastl::vector<CommandEncoder> &encoders, QueueDiagnostics::SubmissionStatistics &outStatistics, VKPresentManager::DirectPresentSubmitSync &outDirectPresentSync)
-        {
-            const VKPresentManager *presentManager = nullptr;
-            if (const VKDevice *device = queue->getDevice(); device != nullptr)
-            {
-                presentManager = &device->getPresentManager();
-            }
-
-            for (size_t encoderIndex = 0; encoderIndex < encoders.size(); ++encoderIndex)
-            {
-                auto *vulkanEncoder = static_cast<VKCommandEncoder *>(encoders[encoderIndex].get());
-                const vk::CommandBuffer encoderCommandBuffer = encoderIndex < commandBuffers.size() ? commandBuffers[encoderIndex] : vk::CommandBuffer{};
-                if (vulkanEncoder != nullptr)
-                {
-                    QueueDiagnostics::collectEncoderStatistics(outStatistics, vulkanEncoder);
-                    if (presentManager != nullptr)
-                    {
-                        VKPresentManager::DirectPresentSubmitSync encoderDirectPresentSync = {};
-                        if (presentManager->tryFindPendingDirectPresentSubmit(vulkanEncoder->getRetainedTextures(), encoderDirectPresentSync))
-                        {
-                            if (outDirectPresentSync.texture != nullptr && outDirectPresentSync.texture != encoderDirectPresentSync.texture)
-                            {
-                                throw std::logic_error("VKQueue::submitRecordedCommandBuffersLocked found multiple pending direct-present swapchain textures in a single submission.");
-                            }
-
-                            outDirectPresentSync = encoderDirectPresentSync;
-                        }
-                    }
-                }
-                GVMLogTrace(queue,
-                            QueueLogCategory,
-                            "event=queue_submit_encoder queue={} encoder_index={} command_encoder_ptr={} command_buffer_ptr={} encoder_ended={} encoder_matches_submit_buffer={}",
-                            queue->getQueueName().c_str(),
-                            encoderIndex,
-                            static_cast<void *>(vulkanEncoder),
-                            reinterpret_cast<void *>(static_cast<VkCommandBuffer>(encoderCommandBuffer)),
-                            vulkanEncoder != nullptr ? vulkanEncoder->isEnded() : false,
-                            vulkanEncoder != nullptr && vulkanEncoder->getNativeCommandBuffer() == encoderCommandBuffer);
-            }
-        }
-
-        /** Collects binary WSI waits/signals without changing caller-owned submit data. */
-        void prepareSubmitInfoSynchronization(const vk::SubmitInfo2 *submitTemplate,
-            const VKPresentManager::DirectPresentSubmitSync &directPresentSync,
-            eastl::vector<vk::SemaphoreSubmitInfo> &waits,
-            eastl::vector<vk::SemaphoreSubmitInfo> &signals)
-        {
-            if (submitTemplate != nullptr)
-            {
-                if (submitTemplate->waitSemaphoreInfoCount != 0u)
-                    waits.assign(submitTemplate->pWaitSemaphoreInfos, submitTemplate->pWaitSemaphoreInfos + submitTemplate->waitSemaphoreInfoCount);
-                if (submitTemplate->signalSemaphoreInfoCount != 0u)
-                    signals.assign(submitTemplate->pSignalSemaphoreInfos, submitTemplate->pSignalSemaphoreInfos + submitTemplate->signalSemaphoreInfoCount);
-            }
-            if (directPresentSync.texture != nullptr)
-            {
-                appendPresentSemaphore(waits, directPresentSync.acquireSemaphore, directPresentSync.acquireStageMask);
-                appendPresentSemaphore(signals, directPresentSync.renderCompleteSemaphore, vk::PipelineStageFlagBits2::eAllCommands);
-            }
-        }
-
-    } // namespace
-
     void VKQueue::init(VKDevice *device, uint32_t queueFamilyIndex, vk::Queue queue, const eastl::string &queueName, uint32_t deviceQueueIndex)
     {
-        if (device == nullptr || queue == vk::Queue{})
-        {
-            throw std::invalid_argument("VKQueue::init requires a valid device and queue.");
-        }
-
+        GVM_REQUIRE(device != nullptr && queue != vk::Queue{}, "VKQueue::init requires a valid device and queue.");
         mDevice = device;
         mLogger = device->getLogger();
         mLogContext = device->getLogContext();
@@ -306,7 +258,8 @@ namespace GVM::RHI::Vulkan
         mQueueName = queueName;
         mDestroyed.store(false, eastl::memory_order_release);
 
-        mCommandContextPool.init(mDevice->getNativeDevice(), queueFamilyIndex);
+        mCommandContextPool = eastl::make_shared<VKQueueCommandContextPool>();
+        mCommandContextPool->init(mDevice->getNativeDevice(), queueFamilyIndex);
         mSubmissionManager.init(*mDevice, queueName);
         mUploadAllocator.init(mDevice);
         mPendingReadbackTracker.init(this);
@@ -315,200 +268,112 @@ namespace GVM::RHI::Vulkan
         mInternalComputeCopyPassEncoder = nullptr;
         mInternalReadbackCommandEncoder = nullptr;
         mInternalReadbackBlitPassEncoder = nullptr;
-        const ShaderModule copyShader = mDevice->createShaderModule({
-            .label = "BufferCopyMultipleRegionShader",
-            .spirv = eastl::vector<uint32_t>(Detail::CopyBufferToBufferMultipleRegionSpirvWords,
-                Detail::CopyBufferToBufferMultipleRegionSpirvWords + Detail::CopyBufferToBufferMultipleRegionSpirvWordCount),
-        });
-        mBufferCopyMultipleRegionExecutor.init(*mDevice, {.module = copyShader, .entryPoint = "main"});
-        const auto &queueFamilies = mDevice->getCapabilities().getQueueFamilyProperties();
-        const uint32_t timestampValidBits = mQueueFamilyIndex < queueFamilies.size() ? queueFamilies[mQueueFamilyIndex].timestampValidBits : 0u;
-        GVMLogInfo(this, QueueLogCategory, "event=queue_init queue={} queue_family_index={} deferred_copy_mode=per_submission_encoder crash_breadcrumbs_macro={} timestamp_valid_bits={}", mQueueName.c_str(), mQueueFamilyIndex, false, timestampValidBits);
+        const auto &families = mDevice->getCapabilities().getQueueFamilyProperties();
+        GVMLogInfo(this, QueueLogCategory,
+            "event=queue_init queue={} queue_family_index={} deferred_copy_mode=per_submission_encoder crash_breadcrumbs_macro={} timestamp_valid_bits={}",
+            mQueueName.c_str(), mQueueFamilyIndex, false, mQueueFamilyIndex < families.size() ? families[mQueueFamilyIndex].timestampValidBits : 0u);
     }
 
-    const eastl::shared_ptr<Internal::LogContext> &VKQueue::getLogContext() const
+    CommandEncoder &VKQueue::ensureInternalEncoderLocked(CommandEncoder &slot)
     {
-        return mLogContext;
-    }
-
-    Logger VKQueue::getLogger() const
-    {
-        return mLogger;
-    }
-
-    CommandEncoder VKQueue::getOrCreateInternalCopyCommandEncoderLocked()
-    {
-        if (mInternalCopyCommandEncoder == nullptr)
+        if (slot == nullptr)
         {
-            mInternalCopyCommandEncoder = createCommandEncoderLocked();
+            slot = createCommandEncoderLocked();
         }
-        return mInternalCopyCommandEncoder;
+        return slot;
     }
 
     VKBlitPassEncoder &VKQueue::getOrCreateInternalBlitCopyPassLocked()
     {
-        if (mInternalComputeCopyPassEncoder != nullptr)
-        {
-            mInternalComputeCopyPassEncoder->end();
-            mInternalComputeCopyPassEncoder = nullptr;
-        }
+        endAndResetPass(mInternalComputeCopyPassEncoder);
         if (mInternalBlitCopyPassEncoder == nullptr)
         {
-            mInternalBlitCopyPassEncoder = getOrCreateInternalCopyCommandEncoderLocked()->beginBlitPass({});
+            mInternalBlitCopyPassEncoder = ensureInternalEncoderLocked(mInternalCopyCommandEncoder)->beginBlitPass({});
         }
         return *static_cast<VKBlitPassEncoder *>(mInternalBlitCopyPassEncoder.get());
     }
 
-    void VKQueue::endInternalCopyPassLocked()
-    {
-        if (mInternalBlitCopyPassEncoder != nullptr)
-        {
-            mInternalBlitCopyPassEncoder->end();
-            mInternalBlitCopyPassEncoder = nullptr;
-        }
-        if (mInternalComputeCopyPassEncoder != nullptr)
-        {
-            mInternalComputeCopyPassEncoder->end();
-            mInternalComputeCopyPassEncoder = nullptr;
-        }
-    }
-
     ComputePassEncoder VKQueue::getOrCreateInternalComputeCopyPassEncoderLocked()
     {
-        if (mInternalBlitCopyPassEncoder != nullptr)
-        {
-            mInternalBlitCopyPassEncoder->end();
-            mInternalBlitCopyPassEncoder = nullptr;
-        }
+        endAndResetPass(mInternalBlitCopyPassEncoder);
         if (mInternalComputeCopyPassEncoder == nullptr)
         {
-            mInternalComputeCopyPassEncoder = getOrCreateInternalCopyCommandEncoderLocked()->beginComputePass({});
+            mInternalComputeCopyPassEncoder = ensureInternalEncoderLocked(mInternalCopyCommandEncoder)->beginComputePass({});
         }
         return mInternalComputeCopyPassEncoder;
-    }
-
-    CommandEncoder VKQueue::getOrCreateInternalReadbackCommandEncoderLocked()
-    {
-        if (mInternalReadbackCommandEncoder == nullptr)
-        {
-            mInternalReadbackCommandEncoder = createCommandEncoderLocked();
-        }
-        return mInternalReadbackCommandEncoder;
     }
 
     VKBlitPassEncoder &VKQueue::getOrCreateInternalReadbackBlitPassLocked()
     {
         if (mInternalReadbackBlitPassEncoder == nullptr)
         {
-            mInternalReadbackBlitPassEncoder = getOrCreateInternalReadbackCommandEncoderLocked()->beginBlitPass({});
+            mInternalReadbackBlitPassEncoder = ensureInternalEncoderLocked(mInternalReadbackCommandEncoder)->beginBlitPass({});
         }
         return *static_cast<VKBlitPassEncoder *>(mInternalReadbackBlitPassEncoder.get());
     }
 
-    void VKQueue::endInternalReadbackPassLocked()
+    void VKQueue::appendInternalEncoderLocked(
+        CommandEncoder &encoderSlot, BlitPassEncoder &blitPass, ComputePassEncoder *computePass,
+        eastl::vector<vk::CommandBuffer> &commandBuffers, eastl::vector<CommandEncoder> &encoders, bool &containsDeferredCopies)
     {
-        if (mInternalReadbackBlitPassEncoder != nullptr)
-        {
-            mInternalReadbackBlitPassEncoder->end();
-            mInternalReadbackBlitPassEncoder = nullptr;
-        }
-    }
-
-    void VKQueue::appendInternalPendingCommandsLocked(eastl::vector<vk::CommandBuffer> &commandBuffers, eastl::vector<CommandEncoder> &encoders, bool &containsDeferredCopies)
-    {
-        if (mInternalCopyCommandEncoder == nullptr)
+        if (encoderSlot == nullptr)
         {
             return;
         }
-
-        endInternalCopyPassLocked();
-        auto *encoder = static_cast<VKCommandEncoder *>(mInternalCopyCommandEncoder.get());
+        endAndResetPass(blitPass);
+        if (computePass != nullptr)
+        {
+            endAndResetPass(*computePass);
+        }
+        auto *encoder = static_cast<VKCommandEncoder *>(encoderSlot.get());
         if (!encoder->isEnded())
         {
             encoder->end();
         }
         containsDeferredCopies = true;
         commandBuffers.push_back(encoder->getNativeCommandBuffer());
-        encoders.push_back(mInternalCopyCommandEncoder);
-    }
-
-    void VKQueue::appendInternalReadbackPendingCommandsLocked(eastl::vector<vk::CommandBuffer> &commandBuffers, eastl::vector<CommandEncoder> &encoders, bool &containsDeferredCopies)
-    {
-        if (mInternalReadbackCommandEncoder == nullptr)
-        {
-            return;
-        }
-
-        endInternalReadbackPassLocked();
-        auto *encoder = static_cast<VKCommandEncoder *>(mInternalReadbackCommandEncoder.get());
-        if (!encoder->isEnded())
-        {
-            encoder->end();
-        }
-        containsDeferredCopies = true;
-        commandBuffers.push_back(encoder->getNativeCommandBuffer());
-        encoders.push_back(mInternalReadbackCommandEncoder);
+        encoders.push_back(encoderSlot);
     }
 
     void VKQueue::destroyInternalPendingCommandsLocked()
     {
-        endInternalCopyPassLocked();
-        endInternalReadbackPassLocked();
-
-        if (mInternalCopyCommandEncoder != nullptr)
+        endAndResetPass(mInternalBlitCopyPassEncoder);
+        endAndResetPass(mInternalComputeCopyPassEncoder);
+        endAndResetPass(mInternalReadbackBlitPassEncoder);
+        for (CommandEncoder *slot : {&mInternalCopyCommandEncoder, &mInternalReadbackCommandEncoder})
         {
-            auto *encoder = static_cast<VKCommandEncoder *>(mInternalCopyCommandEncoder.get());
-            if (!encoder->isEnded())
+            if (*slot != nullptr)
             {
-                encoder->end();
+                recycleCommandBufferContext(static_cast<VKCommandEncoder *>(slot->get())->takeCommandBufferContext());
+                *slot = nullptr;
             }
-            recycleCommandBufferContextLocked(encoder->takeCommandBufferContext());
-            mInternalCopyCommandEncoder = nullptr;
         }
-        if (mInternalReadbackCommandEncoder != nullptr)
-        {
-            auto *encoder = static_cast<VKCommandEncoder *>(mInternalReadbackCommandEncoder.get());
-            if (!encoder->isEnded())
-            {
-                encoder->end();
-            }
-            recycleCommandBufferContextLocked(encoder->takeCommandBufferContext());
-            mInternalReadbackCommandEncoder = nullptr;
-        }
-    }
-
-    bool VKQueue::hasPendingInternalCommands() const
-    {
-        return mInternalCopyCommandEncoder != nullptr || mInternalReadbackCommandEncoder != nullptr;
     }
 
     void VKQueue::recycleCommandBufferContext(eastl::shared_ptr<VKCommandBufferContext> context)
     {
-        if (!context || mDestroyed.load(eastl::memory_order_acquire))
+        if (context && !mDestroyed.load(eastl::memory_order_acquire) && mCommandContextPool)
         {
-            return;
+            mCommandContextPool->recycle(eastl::move(context));
         }
-        mCommandContextPool.recycle(eastl::move(context));
     }
 
     CommandEncoder VKQueue::createCommandEncoder()
     {
-        ensureAlive("VKQueue::createCommandEncoder");
-        ensureNotLost();
-        eastl::shared_ptr<VKCommandBufferContext> commandContext = mCommandContextPool.tryAcquire();
-        if (!commandContext)
+        ensureUsable("VKQueue::createCommandEncoder");
+        eastl::shared_ptr<VKCommandBufferContext> context = mCommandContextPool->tryAcquire();
+        if (!context)
         {
             if (std::unique_lock<std::recursive_mutex> lock(mDevice->submissionMutex(), std::try_to_lock); lock.owns_lock())
             {
                 pollCompletedSubmissions();
             }
-            commandContext = mCommandContextPool.acquire();
+            context = mCommandContextPool->acquire();
         }
         CommandEncoder encoder = new VKCommandEncoder();
-        static_cast<VKCommandEncoder *>(encoder.get())->init(*this, eastl::move(commandContext));
+        static_cast<VKCommandEncoder *>(encoder.get())->init(*this, eastl::move(context));
         return encoder;
     }
-
 
     void VKQueue::recordHostWrite(VKBuffer &buffer)
     {
@@ -518,557 +383,429 @@ namespace GVM::RHI::Vulkan
 
     void VKQueue::writeBuffer(BufferRange buffer, void const *data, uint64_t size)
     {
-        ensureAlive("VKQueue::writeBuffer");
-        ensureNotLost();
-        if (data == nullptr)
-        {
-            throw std::invalid_argument("VKQueue::writeBuffer requires a valid destination buffer and source data.");
-        }
-        if (buffer.buffer.isNull())
-        {
-            throw std::invalid_argument("VKQueue::writeBuffer requires a valid destination buffer and source data.");
-        }
-
-        const uint64_t bytesToWrite = resolveBufferTransferSize(buffer, size, "VKQueue::writeBuffer");
-        if (bytesToWrite == 0)
+        ensureUsable("VKQueue::writeBuffer");
+        GVM_REQUIRE(data != nullptr && !buffer.buffer.isNull(),
+            "VKQueue::writeBuffer requires a valid destination buffer and source data.");
+        const uint64_t bytes = resolveBufferTransferSize(buffer, size, "VKQueue::writeBuffer");
+        ScopedLock lock(mDevice->submissionMutex());
+        (void)validateQueueBuffer("VKQueue::writeBuffer", buffer.buffer, mDevice);
+        if (bytes == 0u)
         {
             return;
         }
-
-        ScopedLock lock(mDevice->submissionMutex());
-
-        const VKUploadSlice slice = allocateUploadSliceLocked(data, bytesToWrite);
-        BufferRange destination = buffer;
-        destination.size = bytesToWrite;
-        getOrCreateInternalBlitCopyPassLocked().copyNativeBufferToBuffer(slice.buffer, slice.offset, destination);
+        const VKUploadSlice slice = allocateUploadSliceLocked(data, bytes);
+        getOrCreateInternalBlitCopyPassLocked().copyNativeBufferToBuffer(slice.buffer, slice.offset, {buffer.buffer, buffer.offset, bytes});
     }
 
     void VKQueue::readBuffer(BufferRange buffer, void *data, uint64_t size)
     {
-        ensureAlive("VKQueue::readBuffer");
-        ensureNotLost();
-        if (data == nullptr)
-        {
-            throw std::invalid_argument("VKQueue::readBuffer requires a valid source buffer and destination pointer.");
-        }
-        if (buffer.buffer.isNull())
-        {
-            throw std::invalid_argument("VKQueue::readBuffer requires a valid source buffer and destination pointer.");
-        }
-
-        const uint64_t bytesToRead = resolveBufferTransferSize(buffer, size, "VKQueue::readBuffer");
-        if (bytesToRead == 0)
+        ensureUsable("VKQueue::readBuffer");
+        GVM_REQUIRE(data != nullptr && !buffer.buffer.isNull(),
+            "VKQueue::readBuffer requires a valid source buffer and destination pointer.");
+        const uint64_t bytes = resolveBufferTransferSize(buffer, size, "VKQueue::readBuffer");
+        ScopedLock lock(mDevice->submissionMutex());
+        auto *sourceBuffer = validateQueueBuffer("VKQueue::readBuffer", buffer.buffer, mDevice);
+        if (bytes == 0u)
         {
             return;
         }
-
-        ScopedLock lock(mDevice->submissionMutex());
-
-        auto *sourceBuffer = static_cast<VKBuffer *>(buffer.buffer.get());
+        const uint64_t readbackId = mReadbackSequence++;
         if (sourceBuffer->isHostVisible() && sourceBuffer->supportsCpuRead() && sourceBuffer->getPersistentMappedData() != nullptr)
         {
-            const uint64_t readbackId = mReadbackSequence++;
-            sourceBuffer->retainReference();
-            mPendingReadbackTracker.enqueueDirect(readbackId, BufferRange(buffer.buffer, buffer.offset, bytesToRead), data, bytesToRead);
+            mPendingReadbackTracker.enqueueDirect(readbackId, BufferRange(buffer.buffer, buffer.offset, bytes), data, bytes);
             return;
         }
-
-        const uint64_t readbackId = mReadbackSequence++;
-        Buffer stagingBuffer = createQueueReadbackBuffer(*mDevice, mQueueName, "_ReadbackBuffer_", readbackId, bytesToRead);
-        getOrCreateInternalReadbackBlitPassLocked().copyBufferToBuffer(BufferRange(buffer.buffer, buffer.offset, bytesToRead), BufferRange(stagingBuffer, 0u, bytesToRead));
-        mPendingReadbackTracker.enqueueStaging(readbackId, stagingBuffer, data, bytesToRead);
+        Buffer staging = createQueueReadbackBuffer(*mDevice, mQueueName, "_ReadbackBuffer_", readbackId, bytes);
+        getOrCreateInternalReadbackBlitPassLocked().copyBufferToBuffer(BufferRange(buffer.buffer, buffer.offset, bytes), BufferRange(staging, 0u, bytes));
+        mPendingReadbackTracker.enqueueStaging(readbackId, staging, data, bytes);
     }
 
     Readback VKQueue::readBufferAsync(BufferRange source)
     {
-        ensureAlive("VKQueue::readBufferAsync");
-        ensureNotLost();
-        if (source.buffer.isNull())
-        {
-            throw std::invalid_argument("VKQueue::readBufferAsync requires a valid source buffer.");
-        }
+        ensureUsable("VKQueue::readBufferAsync");
+        GVM_REQUIRE(!source.buffer.isNull(), "VKQueue::readBufferAsync requires a valid source buffer.");
         ScopedLock lock(mDevice->submissionMutex());
-        auto *sourceBuffer = static_cast<VKBuffer *>(source.buffer.get());
-        const uint64_t bytesToRead = resolveBufferRangeSize("VKQueue::readBufferAsync", sourceBuffer, source.offset, source.size);
-        auto readback = VKReadback(new VKReadbackImpl(*this));
-        if (sourceBuffer->isHostVisible() && sourceBuffer->supportsCpuRead() && sourceBuffer->getPersistentMappedData() != nullptr)
+        auto *sourceBuffer = validateQueueBuffer("VKQueue::readBufferAsync", source.buffer, mDevice);
+        const uint64_t bytes = resolveBufferRangeSize("VKQueue::readBufferAsync", sourceBuffer, source.offset, source.size);
+        auto readback = VKReadback(new VKReadbackImpl(mSubmissionManager.timeline()));
+        if (bytes == 0u)
         {
-            const uint64_t readbackId = mReadbackSequence++;
-            readback->initDirect(source.buffer, source.offset, bytesToRead);
-            mPendingReadbackTracker.enqueueAsyncDirect(readbackId, readback, BufferRange(source.buffer, source.offset, bytesToRead));
             return readback;
         }
         const uint64_t readbackId = mReadbackSequence++;
-        Buffer stagingBuffer = createQueueReadbackBuffer(*mDevice, mQueueName, "_ReadbackBuffer_", readbackId, bytesToRead);
-        readback->initStaging(stagingBuffer, bytesToRead);
-        getOrCreateInternalReadbackBlitPassLocked().copyBufferToBuffer(BufferRange(source.buffer, source.offset, bytesToRead), BufferRange(stagingBuffer, 0u, bytesToRead));
-        mPendingReadbackTracker.enqueueAsyncStaging(readbackId, readback, stagingBuffer);
+        if (sourceBuffer->isHostVisible() && sourceBuffer->supportsCpuRead() && sourceBuffer->getPersistentMappedData() != nullptr)
+        {
+            readback->initDirect(source.buffer, source.offset, bytes);
+            mPendingReadbackTracker.enqueueAsyncDirect(readbackId, readback, BufferRange(source.buffer, source.offset, bytes));
+            return readback;
+        }
+        Buffer staging = createQueueReadbackBuffer(*mDevice, mQueueName, "_ReadbackBuffer_", readbackId, bytes);
+        readback->initStaging(staging, bytes);
+        getOrCreateInternalReadbackBlitPassLocked().copyBufferToBuffer(BufferRange(source.buffer, source.offset, bytes), BufferRange(staging, 0u, bytes));
+        mPendingReadbackTracker.enqueueAsyncStaging(readbackId, readback, staging);
         return readback;
     }
 
     Readback VKQueue::readTextureAsync(const ImageCopyTexture &source, const TextureDataLayout &dataLayout, const Extent3D &readSize)
     {
-        ensureAlive("VKQueue::readTextureAsync");
-        ensureNotLost();
-        if (source.texture.isNull())
-        {
-            throw std::invalid_argument("VKQueue::readTextureAsync requires a valid source texture.");
-        }
-        const uint64_t requiredBytes = Private::computeTextureCopyFootprint(
-            "VKQueue::readTextureAsync", source.texture->getFormat(), dataLayout, readSize, 1u).minimumDataBytes;
+        ensureUsable("VKQueue::readTextureAsync");
+        const uint64_t requiredBytes = validateTextureTransferBytes("VKQueue::readTextureAsync", source.texture, dataLayout, readSize, nullptr, 0u, false);
+        GVM_REQUIRE((static_cast<const VKTexture *>(source.texture.get())->getUsage() & TextureUsage::CopySrc) != 0u,
+            "VKQueue::readTextureAsync requires TextureUsage::CopySrc on the source texture.");
         ScopedLock lock(mDevice->submissionMutex());
+        auto readback = VKReadback(new VKReadbackImpl(mSubmissionManager.timeline()));
+        if (readSize.width == 0u || readSize.height == 0u || readSize.depth == 0u)
+        {
+            return readback;
+        }
         const uint64_t readbackId = mReadbackSequence++;
-        auto readback = VKReadback(new VKReadbackImpl(*this));
-        Buffer stagingBuffer = createQueueReadbackBuffer(*mDevice, mQueueName, "_ReadbackTextureBuffer_", readbackId, requiredBytes);
-        readback->initStaging(stagingBuffer, requiredBytes);
-        getOrCreateInternalReadbackBlitPassLocked().copyTextureToBuffer(source, stagingBuffer, static_cast<VKBuffer *>(stagingBuffer.get())->getNativeBuffer(), 0u, requiredBytes, dataLayout, readSize);
-        mPendingReadbackTracker.enqueueAsyncStaging(readbackId, readback, stagingBuffer);
+        Buffer staging = createQueueReadbackBuffer(*mDevice, mQueueName, "_ReadbackTextureBuffer_", readbackId, requiredBytes);
+        readback->initStaging(staging, requiredBytes - dataLayout.offset, dataLayout.offset);
+        getOrCreateInternalReadbackBlitPassLocked().copyTextureToBuffer(
+            source, staging, static_cast<VKBuffer *>(staging.get())->getNativeBuffer(), 0u, requiredBytes, dataLayout, readSize);
+        mPendingReadbackTracker.enqueueAsyncStaging(readbackId, readback, staging);
         return readback;
     }
 
     void VKQueue::writeTexture(const ImageCopyTexture &destination, void const *data, uint64_t dataSize, const TextureDataLayout &dataLayout, const Extent3D &writeSize)
     {
-        ensureAlive("VKQueue::writeTexture");
-        ensureNotLost();
-        if (data == nullptr)
+        ensureUsable("VKQueue::writeTexture");
+        const uint64_t requiredBytes = validateTextureTransferBytes("VKQueue::writeTexture", destination.texture, dataLayout, writeSize, data, dataSize, true);
+        if (writeSize.width == 0u || writeSize.height == 0u || writeSize.depth == 0u)
         {
-            throw std::invalid_argument("VKQueue::writeTexture requires a valid destination texture and source data.");
+            return;
         }
-        if (destination.texture.isNull())
-        {
-            throw std::invalid_argument("VKQueue::writeTexture requires a valid destination texture and source data.");
-        }
-        const uint64_t requiredBytes = Private::computeTextureCopyFootprint(
-            "VKQueue::writeTexture", destination.texture->getFormat(), dataLayout, writeSize, 1u).minimumDataBytes;
-        if (dataSize < requiredBytes)
-        {
-            throw std::invalid_argument("VKQueue::writeTexture dataSize is smaller than the required upload footprint.");
-        }
-
         ScopedLock lock(mDevice->submissionMutex());
-
         const VKUploadSlice slice = allocateUploadSliceLocked(data, requiredBytes);
         getOrCreateInternalBlitCopyPassLocked().copyBufferToTexture({}, slice.buffer, slice.offset, requiredBytes, dataLayout, destination, writeSize);
     }
 
     void VKQueue::readTexture(const ImageCopyTexture &source, void *data, uint64_t dataSize, const TextureDataLayout &dataLayout, const Extent3D &readSize)
     {
-        ensureAlive("VKQueue::readTexture");
-        ensureNotLost();
-        if (data == nullptr)
+        ensureUsable("VKQueue::readTexture");
+        const uint64_t requiredBytes = validateTextureTransferBytes("VKQueue::readTexture", source.texture, dataLayout, readSize, data, dataSize, true);
+        if (readSize.width == 0u || readSize.height == 0u || readSize.depth == 0u)
         {
-            throw std::invalid_argument("VKQueue::readTexture requires a valid source texture and destination pointer.");
+            return;
         }
-        if (source.texture.isNull())
-        {
-            throw std::invalid_argument("VKQueue::readTexture requires a valid source texture and destination pointer.");
-        }
-        const uint64_t requiredBytes = Private::computeTextureCopyFootprint(
-            "VKQueue::readTexture", source.texture->getFormat(), dataLayout, readSize, 1u).minimumDataBytes;
-        if (dataSize < requiredBytes)
-        {
-            throw std::invalid_argument("VKQueue::readTexture dataSize is smaller than the required readback footprint.");
-        }
-
         ScopedLock lock(mDevice->submissionMutex());
-
         const uint64_t readbackId = mReadbackSequence++;
-        Buffer stagingBuffer = createQueueReadbackBuffer(*mDevice, mQueueName, "_ReadbackTextureBuffer_", readbackId, dataSize);
-        getOrCreateInternalReadbackBlitPassLocked().copyTextureToBuffer(source, stagingBuffer, static_cast<VKBuffer *>(stagingBuffer.get())->getNativeBuffer(), 0u, requiredBytes, dataLayout, readSize);
-        mPendingReadbackTracker.enqueueStaging(readbackId, stagingBuffer, data, dataSize);
+        Buffer staging = createQueueReadbackBuffer(*mDevice, mQueueName, "_ReadbackTextureBuffer_", readbackId, requiredBytes);
+        getOrCreateInternalReadbackBlitPassLocked().copyTextureToBuffer(
+            source, staging, static_cast<VKBuffer *>(staging.get())->getNativeBuffer(), 0u, requiredBytes, dataLayout, readSize);
+        const uint64_t copyBytes = requiredBytes - dataLayout.offset;
+        mPendingReadbackTracker.enqueueStaging(
+            readbackId, staging, static_cast<uint8_t *>(data) + dataLayout.offset, copyBytes, dataLayout.offset);
     }
 
     void VKQueue::uploadTexture(Texture destination, void const *data, uint64_t dataStorageBytes, const eastl::vector<uint64_t> &mipmapOffsetBytes)
     {
-        ensureAlive("VKQueue::uploadTexture");
-        ensureNotLost();
-        if (data == nullptr)
-        {
-            throw std::invalid_argument("VKQueue::uploadTexture requires a valid destination texture and source data.");
-        }
-        if (destination.isNull())
-        {
-            throw std::invalid_argument("VKQueue::uploadTexture requires a valid destination texture and source data.");
-        }
-        if (mipmapOffsetBytes.size() < destination->getMipLevelCount())
-        {
-            throw std::invalid_argument("VKQueue::uploadTexture requires one mip offset per destination mip level.");
-        }
-
+        ensureUsable("VKQueue::uploadTexture");
+        GVM_REQUIRE(data != nullptr && !destination.isNull(),
+            "VKQueue::uploadTexture requires a valid destination texture and source data.");
+        GVM_REQUIRE(mipmapOffsetBytes.size() >= destination->getMipLevelCount(),
+            "VKQueue::uploadTexture requires one mip offset per destination mip level.");
         ScopedLock lock(mDevice->submissionMutex());
-
         const VKUploadSlice slice = allocateUploadSliceLocked(data, dataStorageBytes);
         getOrCreateInternalBlitCopyPassLocked().copyBufferToTextureMipChain({}, slice.buffer, slice.offset, dataStorageBytes, destination, mipmapOffsetBytes);
     }
 
     void VKQueue::uploadTexture(Texture destination, BufferRange bufferRange, const eastl::vector<uint64_t> &mipmapOffsetBytes)
     {
-        ensureAlive("VKQueue::uploadTexture");
-        ensureNotLost();
-        if (destination.isNull() || bufferRange.buffer.isNull())
-        {
-            throw std::invalid_argument("VKQueue::uploadTexture requires a valid destination texture and source buffer.");
-        }
-        if (mipmapOffsetBytes.size() < destination->getMipLevelCount())
-        {
-            throw std::invalid_argument("VKQueue::uploadTexture requires one mip offset per destination mip level.");
-        }
-
+        ensureUsable("VKQueue::uploadTexture");
+        GVM_REQUIRE(!destination.isNull() && !bufferRange.buffer.isNull(),
+            "VKQueue::uploadTexture requires a valid destination texture and source buffer.");
+        GVM_REQUIRE(mipmapOffsetBytes.size() >= destination->getMipLevelCount(),
+            "VKQueue::uploadTexture requires one mip offset per destination mip level.");
         ScopedLock lock(mDevice->submissionMutex());
         getOrCreateInternalBlitCopyPassLocked().copyBufferToTextureMipChain(bufferRange, destination, mipmapOffsetBytes);
     }
 
     void VKQueue::copyBufferToBuffer(BufferRange source, BufferRange destination)
     {
-        ensureAlive("VKQueue::copyBufferToBuffer");
-        ensureNotLost();
-        {
-            ScopedLock lock(mDevice->submissionMutex());
-            getOrCreateInternalBlitCopyPassLocked().copyBufferToBuffer(source, destination);
-        }
+        ensureUsable("VKQueue::copyBufferToBuffer");
+        ScopedLock lock(mDevice->submissionMutex());
+        getOrCreateInternalBlitCopyPassLocked().copyBufferToBuffer(source, destination);
     }
 
     void VKQueue::copyBufferToTexture(const ImageCopyBuffer &source, const ImageCopyTexture &destination, const Extent3D &copySize)
     {
-        ensureAlive("VKQueue::copyBufferToTexture");
-        ensureNotLost();
+        ensureUsable("VKQueue::copyBufferToTexture");
         ScopedLock lock(mDevice->submissionMutex());
-        auto *sourceBuffer = source.buffer.isNull() ? nullptr : static_cast<VKBuffer *>(source.buffer.get());
-        const vk::Buffer nativeSourceBuffer = sourceBuffer != nullptr ? sourceBuffer->getNativeBuffer() : vk::Buffer{};
-        uint64_t sourceSize = 0u;
-        if (!destination.texture.isNull())
-        {
-            sourceSize = Private::computeTextureCopyFootprint(
-                "VKQueue::copyBufferToTexture", destination.texture->getFormat(), source.layout, copySize, 1u).minimumDataBytes;
-        }
-        getOrCreateInternalBlitCopyPassLocked().copyBufferToTexture(source.buffer, nativeSourceBuffer, 0u, sourceSize, source.layout, destination, copySize);
+        const vk::Buffer nativeBuf = source.buffer.isNull() ? vk::Buffer{} : static_cast<VKBuffer *>(source.buffer.get())->getNativeBuffer();
+        const uint64_t size = destination.texture.isNull() ? 0u
+            : Private::computeTextureCopyFootprint("VKQueue::copyBufferToTexture", destination.texture->getFormat(), source.layout, copySize, 1u).minimumDataBytes;
+        getOrCreateInternalBlitCopyPassLocked().copyBufferToTexture(source.buffer, nativeBuf, 0u, size, source.layout, destination, copySize);
     }
 
     void VKQueue::copyTextureToBuffer(const ImageCopyTexture &source, const ImageCopyBuffer &destination, const Extent3D &copySize)
     {
-        ensureAlive("VKQueue::copyTextureToBuffer");
-        ensureNotLost();
+        ensureUsable("VKQueue::copyTextureToBuffer");
         ScopedLock lock(mDevice->submissionMutex());
-        auto *destinationBuffer = destination.buffer.isNull() ? nullptr : static_cast<VKBuffer *>(destination.buffer.get());
-        const vk::Buffer nativeDestinationBuffer = destinationBuffer != nullptr ? destinationBuffer->getNativeBuffer() : vk::Buffer{};
-        uint64_t destinationSize = 0u;
-        if (!source.texture.isNull())
-        {
-            destinationSize = Private::computeTextureCopyFootprint(
-                "VKQueue::copyTextureToBuffer", source.texture->getFormat(), destination.layout, copySize, 1u).minimumDataBytes;
-        }
-        getOrCreateInternalReadbackBlitPassLocked().copyTextureToBuffer(source, destination.buffer, nativeDestinationBuffer, 0u, destinationSize, destination.layout, copySize);
+        const vk::Buffer nativeBuf = destination.buffer.isNull() ? vk::Buffer{} : static_cast<VKBuffer *>(destination.buffer.get())->getNativeBuffer();
+        const uint64_t size = source.texture.isNull() ? 0u
+            : Private::computeTextureCopyFootprint("VKQueue::copyTextureToBuffer", source.texture->getFormat(), destination.layout, copySize, 1u).minimumDataBytes;
+        getOrCreateInternalReadbackBlitPassLocked().copyTextureToBuffer(source, destination.buffer, nativeBuf, 0u, size, destination.layout, copySize);
     }
 
     void VKQueue::copyBufferToBufferMultipleRegion(Buffer source, Buffer destination, Buffer regions, uint32_t regionCount)
     {
-        ensureAlive("VKQueue::copyBufferToBufferMultipleRegion");
-        ensureNotLost();
+        ensureUsable("VKQueue::copyBufferToBufferMultipleRegion");
         if (regionCount == 0u)
         {
             return;
         }
-
         ScopedLock lock(mDevice->submissionMutex());
-
-        Private::BufferCopyMultipleRegionInputs inputs = {};
-        inputs.source = source;
-        inputs.destination = destination;
-        inputs.regions = regions;
-        inputs.regionCount = regionCount;
-        if (source.get() != nullptr)
-        {
-            inputs.sourceUsage = static_cast<VKBuffer *>(source.get())->getUsage();
-        }
-        if (destination.get() != nullptr)
-        {
-            inputs.destinationUsage = static_cast<VKBuffer *>(destination.get())->getUsage();
-        }
-        if (regions.get() != nullptr)
-        {
-            auto *regionsBuffer = static_cast<VKBuffer *>(regions.get());
-            inputs.regionsUsage = regionsBuffer->getUsage();
-            inputs.cpuRegions = static_cast<const BufferCopyRegion *>(regionsBuffer->getPersistentMappedData());
-        }
-        mBufferCopyMultipleRegionExecutor.validate(inputs);
-        mBufferCopyMultipleRegionExecutor.encode(*getOrCreateInternalComputeCopyPassEncoderLocked(), inputs);
+        getOrCreateInternalComputeCopyPassEncoderLocked()->copyBufferToBufferMultipleRegion(source, destination, regions, regionCount);
     }
 
     void VKQueue::fillBuffer(BufferRange source, uint8_t value)
     {
-        ensureAlive("VKQueue::fillBuffer");
-        ensureNotLost();
+        ensureUsable("VKQueue::fillBuffer");
         ScopedLock lock(mDevice->submissionMutex());
         getOrCreateInternalBlitCopyPassLocked().fillBuffer(source, value);
     }
 
-    void VKQueue::submit(const eastl::vector<CommandEncoder> &encoders)
-    {
-        submitInternal(encoders, nullptr);
-    }
-
-    Submission VKQueue::submit(const eastl::vector<CommandEncoder> &encoders, const eastl::vector<Submission> &waits)
-    {
-        return submitInternal(encoders, &waits);
-    }
-
     Submission VKQueue::submitInternal(const eastl::vector<CommandEncoder> &encoders, const eastl::vector<Submission> *waits)
     {
-        ensureAlive("VKQueue::submit");
-        ensureNotLost();
-        GVMCpuProbeScopeDetail(this, QueueLogCategory, "VKQueue::submit", "queue={} requested_encoders={} pending_readbacks_before={}", mQueueName.c_str(), encoders.size(), mPendingReadbackTracker.pendingCount());
+        ensureUsable("VKQueue::submit");
+        GVMCpuProbeScopeDetail(this, QueueLogCategory, "VKQueue::submit",
+            "queue={} requested_encoders={} pending_readbacks_before={}", mQueueName.c_str(), encoders.size(), mPendingReadbackTracker.pendingCount());
+
         VKSubmissionSerial readbackWaitSerial = 0u;
-        bool assignedPendingReadbacks = false;
         eastl::shared_ptr<VKSubmissionState> completion;
         eastl::vector<vk::SemaphoreSubmitInfo> dependencies;
         if (waits != nullptr)
         {
             for (const auto &dependency : *waits)
             {
-                const auto state = eastl::dynamic_pointer_cast<VKSubmissionState>(getSubmissionState(dependency));
-                if (!state)
-                {
-                    throw std::invalid_argument("Submission dependency belongs to a different backend.");
-                }
-                mergeTimelineWait(dependencies, state->dependency(mDevice->getLostStateHandle()));
+                const auto state = eastl::static_pointer_cast<VKSubmissionState>(getSubmissionState(dependency));
+                GVM_REQUIRE(static_cast<bool>(state), "Submission dependency requires a valid Vulkan submission.");
+                mergeTimelineWait(dependencies, state->dependency(mDevice->getDeviceId()));
             }
             for (const auto &encoder : encoders)
             {
-                const auto *native = encoder ? dynamic_cast<const VKCommandEncoder *>(encoder.get()) : nullptr;
-                if (native == nullptr || native->getQueue() != this || !native->isEnded())
-                {
-                    throw std::invalid_argument("Submission requires closed encoders from this queue.");
-                }
+                const auto *native = static_cast<const VKCommandEncoder *>(encoder.get());
+                GVM_REQUIRE(native != nullptr && native->getQueue() == this && native->isEnded(),
+                    "Submission requires closed encoders from this queue.");
             }
         }
 
         {
             std::unique_lock<std::recursive_mutex> lock(mDevice->submissionMutex());
-            // A source release or consumer may have failed while this caller waited for acceptance.
-            ensureNotLost();
             pollCompletedSubmissions();
             enforceTrackedSubmissionLimit(lock);
-            eastl::unordered_set<const VKCommandEncoder *> uniqueEncoders;
             for (const CommandEncoder &encoder : encoders)
             {
-                auto *vulkanEncoder = dynamic_cast<VKCommandEncoder *>(encoder.get());
-                if (encoder && (vulkanEncoder == nullptr || vulkanEncoder->getQueue() != this))
-                {
-                    throw std::invalid_argument("Vulkan encoder belongs to a different queue.");
-                }
-                if (vulkanEncoder != nullptr &&
-                    (vulkanEncoder->isSubmitted() || !uniqueEncoders.insert(vulkanEncoder).second))
-                {
-                    throw std::logic_error("Vulkan command encoder was already submitted.");
-                }
+                auto *vkEnc = static_cast<VKCommandEncoder *>(encoder.get());
+                GVM_REQUIRE(!encoder || (vkEnc != nullptr && vkEnc->getQueue() == this),
+                    "Vulkan encoder belongs to a different queue.");
+                GVM_REQUIRE(vkEnc == nullptr || !vkEnc->isSubmitted(),
+                    "Vulkan command encoder was already submitted.");
             }
-            for (uint32_t index = 0; index < mDevice->queueCount(); ++index)
+            for (uint32_t i = 0u; i < mDevice->queueCount(); ++i)
             {
-                auto &other = mDevice->queue(index);
+                auto &other = mDevice->queue(i);
                 if (&other == this)
                 {
                     continue;
                 }
                 other.pollCompletedSubmissions();
-                const uint64_t value = mPendingReadbackTracker.lastDirectWriter(getResourceStateDB(), index);
+                const uint64_t value = mPendingReadbackTracker.lastDirectWriter(getResourceStateDB(), i);
                 if (value > other.mSubmissionManager.getLastRetiredSubmissionId())
                 {
                     mergeTimelineWait(dependencies, other.timelineWait(value));
                 }
             }
+
             eastl::vector<vk::CommandBuffer> commandBuffers;
             eastl::vector<CommandEncoder> submittedEncoders;
             commandBuffers.reserve(encoders.size() + 2u);
             submittedEncoders.reserve(encoders.size() + 2u);
 
-            bool internalContainsDeferredCopies = false;
-            appendInternalPendingCommandsLocked(commandBuffers, submittedEncoders, internalContainsDeferredCopies);
-            const size_t headInternalCommandBufferCount = commandBuffers.size();
-
+            bool hasDeferredCopies = false;
+            appendInternalEncoderLocked(mInternalCopyCommandEncoder, mInternalBlitCopyPassEncoder, &mInternalComputeCopyPassEncoder, commandBuffers, submittedEncoders, hasDeferredCopies);
+            const size_t headInternalCount = commandBuffers.size();
             for (const CommandEncoder &encoder : encoders)
             {
                 if (encoder == nullptr)
                 {
                     continue;
                 }
-
-                auto *vulkanEncoder = static_cast<VKCommandEncoder *>(encoder.get());
-                if (!vulkanEncoder->isEnded())
+                auto *vkEnc = static_cast<VKCommandEncoder *>(encoder.get());
+                if (!vkEnc->isEnded())
                 {
-                    vulkanEncoder->end();
+                    vkEnc->end();
                 }
-                commandBuffers.push_back(vulkanEncoder->getNativeCommandBuffer());
+                commandBuffers.push_back(vkEnc->getNativeCommandBuffer());
                 submittedEncoders.push_back(encoder);
             }
+            const size_t userCount = commandBuffers.size() - headInternalCount;
+            appendInternalEncoderLocked(mInternalReadbackCommandEncoder, mInternalReadbackBlitPassEncoder, nullptr, commandBuffers, submittedEncoders, hasDeferredCopies);
+            const size_t internalCount = commandBuffers.size() - userCount;
 
-            const size_t userCommandBufferCount = commandBuffers.size() - headInternalCommandBufferCount;
-            appendInternalReadbackPendingCommandsLocked(commandBuffers, submittedEncoders, internalContainsDeferredCopies);
-            const size_t internalCommandBufferCount = commandBuffers.size() - userCommandBufferCount;
-
-            VKSubmissionSerial submissionSerial = 0u;
+            VKSubmissionSerial serial = 0u;
             if (!commandBuffers.empty() || waits != nullptr || !dependencies.empty())
             {
                 const auto submitInfo = vk::SubmitInfo2{}.setWaitSemaphoreInfos(dependencies);
-                const bool includesUserCommandBuffers = commandBuffers.size() > internalCommandBufferCount;
-                submissionSerial = submitRecordedCommandBuffersLocked(
-                    commandBuffers,
-                    submittedEncoders,
-                    false,
-                    includesUserCommandBuffers,
-                    &submitInfo,
-                    selectCollectedSubmitKind(commandBuffers.size(), internalCommandBufferCount, internalContainsDeferredCopies, false),
+                serial = submitRecordedCommandBuffersLocked(
+                    commandBuffers, submittedEncoders, commandBuffers.size() > internalCount, &submitInfo,
+                    selectCollectedSubmitKind(commandBuffers.size(), internalCount, hasDeferredCopies),
                     waits != nullptr ? &completion : nullptr);
             }
 
-            assignedPendingReadbacks = assignPendingReadbackCompletionLocked(submissionSerial, readbackWaitSerial);
-            if (submissionSerial == 0u && !assignedPendingReadbacks)
+            const bool assignedReadbacks = assignPendingReadbackCompletionLocked(serial, readbackWaitSerial);
+            if (serial == 0u && !assignedReadbacks)
             {
                 GVMCpuProbeInstantDetail(this, QueueLogCategory, "queue.submit.noop", "queue={}", mQueueName.c_str());
                 GVMLogDebug(this, QueueLogCategory, "event=queue_submit_noop queue={}", mQueueName.c_str());
             }
-
             processCompletedSubmissionCleanupLocked();
         }
 
         mDevice->getObjectCache().releaseUnreferenced();
-
-        if (readbackWaitSerial == 0u)
+        if (readbackWaitSerial != 0u)
         {
-            return completion ? makeSubmission(eastl::move(completion)) : Submission{};
+            if (!mSubmissionManager.isRetired(readbackWaitSerial))
+            {
+                eastl::shared_ptr<VKSubmissionTimeline> timeline;
+                {
+                    ScopedLock lock(mDevice->submissionMutex());
+                    pollCompletedSubmissions();
+                    if (!mSubmissionManager.isRetired(readbackWaitSerial) && mSubmissionManager.getInFlightCount() > 0u)
+                    {
+                        timeline = mSubmissionManager.timeline();
+                    }
+                }
+                if (timeline != nullptr)
+                {
+                    if (!timeline->wait(readbackWaitSerial, kHostGpuWaitTimeoutNanoseconds))
+                    {
+                        {
+                            ScopedLock lock(mDevice->submissionMutex());
+                            mPendingReadbackTracker.discardHostCopiesUpTo(readbackWaitSerial);
+                        }
+                        GVMLogError(this, QueueLogCategory, "event=submission_wait_timeout queue={} target_submission_id={} timeout_ms={} wait_source=readback_resolve",
+                            mQueueName.c_str(), readbackWaitSerial, kHostGpuWaitTimeoutMilliseconds);
+                        flushLogger(mDevice != nullptr ? mDevice->getLogger() : Logger{});
+                        GVM_FATAL("VKQueue::submit timed out waiting for synchronous readback completion.");
+                    }
+                }
+            }
+            ScopedLock lock(mDevice->submissionMutex());
+            pollCompletedSubmissions();
         }
-
-        if (!mSubmissionManager.isRetired(readbackWaitSerial))
-        {
-            waitForSubmission(readbackWaitSerial, "readback_resolve");
-        }
-
-        ScopedLock lock(mDevice->submissionMutex());
-        pollCompletedSubmissions();
         return completion ? makeSubmission(eastl::move(completion)) : Submission{};
     }
 
-    VKSubmissionSerial VKQueue::submitTracked(const vk::SubmitInfo2 &submitInfo, bool internalPresentSubmit)
+    VKSubmissionSerial VKQueue::submitTracked(const vk::SubmitInfo2 &submitInfo)
     {
-        const char *submitKind = internalPresentSubmit ? "tracked_internal_present" : "tracked_external";
-        ensureAlive("VKQueue::submitTracked");
-        ensureNotLost();
-        GVMCpuProbeScopeDetail(this, QueueLogCategory, "VKQueue::submitTracked", "queue={} command_buffers={} internal_present={} submit_kind={}", mQueueName.c_str(), submitInfo.commandBufferInfoCount, internalPresentSubmit, submitKind);
+        const char *submitKind = "tracked_external";
+        ensureUsable("VKQueue::submitTracked");
+        GVMCpuProbeScopeDetail(this, QueueLogCategory, "VKQueue::submitTracked",
+            "queue={} command_buffers={} submit_kind={}",
+            mQueueName.c_str(), submitInfo.commandBufferInfoCount, submitKind);
         GVMCpuProbeValueU64(this, QueueLogCategory, "queue.submit_tracked.command_buffer_count", submitInfo.commandBufferInfoCount);
 
         std::unique_lock<std::recursive_mutex> lock(mDevice->submissionMutex());
-        ensureNotLost();
         pollCompletedSubmissions();
         enforceTrackedSubmissionLimit(lock);
-        if (hasPendingInternalCommands() || mPendingReadbackTracker.hasUnsubmitted())
-        {
-            throw std::logic_error("VKQueue::submitTracked cannot bypass explicit user submit while queue-internal commands or pending readbacks still exist.");
-        }
+        GVM_REQUIRE(!hasPendingInternalCommands() && !mPendingReadbackTracker.hasUnsubmitted(),
+            "VKQueue::submitTracked cannot bypass explicit user submit while queue-internal commands or pending readbacks exist.");
 
         eastl::vector<vk::CommandBuffer> commandBuffers;
         commandBuffers.reserve(submitInfo.commandBufferInfoCount);
-        for (uint32_t index = 0; index < submitInfo.commandBufferInfoCount; ++index)
-            commandBuffers.push_back(submitInfo.pCommandBufferInfos[index].commandBuffer);
-
+        for (uint32_t i = 0u; i < submitInfo.commandBufferInfoCount; ++i)
+        {
+            commandBuffers.push_back(submitInfo.pCommandBufferInfos[i].commandBuffer);
+        }
         const eastl::vector<CommandEncoder> noEncoders;
-        const VKSubmissionSerial submissionSerial = submitRecordedCommandBuffersLocked(commandBuffers, noEncoders, internalPresentSubmit, false, &submitInfo, submitKind);
-        if (submissionSerial == 0u)
+        const VKSubmissionSerial serial = submitRecordedCommandBuffersLocked(commandBuffers, noEncoders, false, &submitInfo, submitKind);
+        if (serial == 0u)
         {
             GVMCpuProbeInstantDetail(this, QueueLogCategory, "queue.submit.noop", "queue={}", mQueueName.c_str());
             GVMLogDebug(this, QueueLogCategory, "event=queue_submit_noop queue={}", mQueueName.c_str());
         }
         processCompletedSubmissionCleanupLocked();
-        return submissionSerial;
+        return serial;
     }
 
     uint64_t VKQueue::submitOwnershipRelease(const VKOwnershipRelease &release)
     {
+        ensureUsable("VKQueue::submitOwnershipRelease");
         ScopedLock lock(mDevice->submissionMutex());
         pollCompletedSubmissions();
         const auto encoder = createCommandEncoderLocked();
         auto &native = *static_cast<VKCommandEncoder *>(encoder.get());
         native.recordOwnershipRelease(release);
         eastl::vector<vk::SemaphoreSubmitInfo> waits;
-        for (uint32_t index = 0; index < mDevice->queueCount(); ++index)
+        for (uint32_t i = 0u; i < mDevice->queueCount(); ++i)
         {
-            if (index != mDeviceQueueIndex && release.waits[index] != 0)
+            if (i != mDeviceQueueIndex && release.waits[i] != 0u)
             {
-                mergeTimelineWait(waits, mDevice->queue(index).timelineWait(release.waits[index]));
+                mergeTimelineWait(waits, mDevice->queue(i).timelineWait(release.waits[i]));
             }
         }
-        const auto serial = mSubmissionManager.executeTrackedSubmit(mQueue, {native.getNativeCommandBuffer()}, waits, {},
-            {encoder}, false, false, {}, "ownership_release");
+        const eastl::vector<vk::CommandBuffer> releaseBuffers = {native.getNativeCommandBuffer()};
+        const eastl::vector<vk::SemaphoreSubmitInfo> emptySignals;
+        const eastl::vector<CommandEncoder> releaseEncoders = {encoder};
+        const VKSubmissionSerial serial = mSubmissionManager.executeTrackedSubmit({
+            .queue = mQueue, .commandBuffers = &releaseBuffers, .waitSemaphores = &waits,
+            .signalSemaphores = &emptySignals, .encoders = &releaseEncoders,
+            .countUserSubmit = false, .submitKind = "ownership_release",
+        });
         native.onSubmitted();
         return serial;
     }
 
-    vk::SemaphoreSubmitInfo VKQueue::timelineWait(uint64_t value) const
+    void VKQueue::destroyInternal(bool waitDeviceIdle)
     {
-        return mSubmissionManager.timelineWait(value);
-    }
-
-    uint32_t VKQueue::getDeviceQueueIndex() const
-    {
-        return mDeviceQueueIndex;
-    }
-
-    void VKQueue::destroy()
-    {
-        if (mDestroyed.load(eastl::memory_order_acquire))
+        if (mDestroyed.exchange(true, eastl::memory_order_acq_rel))
         {
             return;
         }
         size_t inFlightCount = 0u;
         size_t pendingReadbackCount = 0u;
         bool hasPendingDeferredCopies = false;
+        if (mDevice != nullptr)
         {
             ScopedLock lock(mDevice->submissionMutex());
             inFlightCount = mSubmissionManager.getInFlightCount();
             pendingReadbackCount = mPendingReadbackTracker.pendingCount();
-            hasPendingDeferredCopies = mInternalCopyCommandEncoder != nullptr || mInternalReadbackCommandEncoder != nullptr;
+            hasPendingDeferredCopies = hasPendingInternalCommands();
         }
-        GVMLogWarn(this, QueueLogCategory, "event=queue_destroy_begin queue={} in_flight={} pending_readbacks={} has_pending_deferred_copy={}", mQueueName.c_str(), inFlightCount, pendingReadbackCount, hasPendingDeferredCopies);
+        GVMLogWarn(this, QueueLogCategory,
+            "event=queue_destroy_begin queue={} in_flight={} pending_readbacks={} has_pending_deferred_copy={}",
+            mQueueName.c_str(), inFlightCount, pendingReadbackCount, hasPendingDeferredCopies);
 
-        if (mDevice != nullptr && mDevice->getNativeDevice())
+        if (waitDeviceIdle && mDevice != nullptr && mDevice->getNativeDevice())
         {
-            const auto waitIdleStartTime = std::chrono::steady_clock::now();
-            GVMLogWarn(this, QueueLogCategory, "event=queue_destroy_wait_idle_begin queue={}", mQueueName.c_str());
-            try
-            {
-                mDevice->getNativeDevice().waitIdle();
-            }
-            catch (const vk::DeviceLostError &error)
-            {
-                mDevice->getLostState().markLost(DeviceLostReason::GpuFault, error.what());
-                GVMLogWarn(this, QueueLogCategory, "event=queue_destroy_wait_idle_device_lost reason={}", error.what());
-            }
-            GVMLogWarn(this, QueueLogCategory, "event=queue_destroy_wait_idle_end queue={} duration_ms={:.3f}", mQueueName.c_str(), durationMilliseconds(waitIdleStartTime));
+            const auto start = std::chrono::steady_clock::now();
+            vkCheck(mDevice->getNativeDevice().waitIdle(), "vkDeviceWaitIdle");
+            GVMLogWarn(this, QueueLogCategory, "event=queue_destroy_wait_idle_end queue={} duration_ms={:.3f}",
+                mQueueName.c_str(), Internal::elapsedMilliseconds(start));
         }
 
+        if (mDevice != nullptr)
         {
             ScopedLock lock(mDevice->submissionMutex());
-            try
-            {
-                pollCompletedSubmissions();
-            }
-            catch (const DeviceLostError &)
-            {
-                // The idle wait already observed device loss; the driver can no longer execute these encoders.
-                mSubmissionManager.discardLostSubmissions(std::bind(&VKQueue::handleRetiredSubmissionLocked, this, std::placeholders::_1));
-            }
+            (void)mSubmissionManager.pollCompletedSubmissions(
+                std::bind(&VKQueue::handleRetiredSubmissionLocked, this, std::placeholders::_1));
+            processCompletedSubmissionCleanupLocked();
             destroyInternalPendingCommandsLocked();
             mPendingReadbackTracker.destroy(mDevice);
             mSubmissionManager.destroy();
-            mCommandContextPool.destroy();
+            if (mCommandContextPool)
+            {
+                mCommandContextPool->destroy();
+            }
+            mUploadAllocator.destroy();
         }
-
-        mUploadAllocator.destroy();
-        if (mDevice != nullptr)
+        else
         {
-            mDevice->getResourceRegistry().collectReleasedResources();
+            mUploadAllocator.destroy();
         }
-        mBufferCopyMultipleRegionExecutor = Private::BufferCopyMultipleRegionExecutor{};
         mQueue = nullptr;
-        mDestroyed.store(true, eastl::memory_order_release);
         GVMLogWarn(this, QueueLogCategory, "event=queue_destroy_end queue={}", mQueueName.c_str());
         if (mLogger != nullptr)
         {
@@ -1076,6 +813,16 @@ namespace GVM::RHI::Vulkan
         }
         mLogger = nullptr;
         mLogContext.reset();
+    }
+
+    void VKQueue::waitAndPollTimeline(const eastl::shared_ptr<VKSubmissionTimeline> &timeline, VKSubmissionSerial serial, const char *waitSource)
+    {
+        if (timeline)
+        {
+            waitForTimelineSerialUnlocked(*timeline, serial, waitSource);
+        }
+        ScopedLock lock(mDevice->submissionMutex());
+        pollCompletedSubmissions();
     }
 
     void VKQueue::waitForSubmission(VKSubmissionSerial serial, const char *waitSource)
@@ -1087,11 +834,12 @@ namespace GVM::RHI::Vulkan
             processCompletedSubmissionCleanupLocked();
             return;
         }
-
         eastl::shared_ptr<VKSubmissionTimeline> timeline;
         {
             ScopedLock lock(mDevice->submissionMutex());
-            GVMCpuProbeScopeDetail(this, QueueLogCategory, "VKQueue::waitForSubmission", "queue={} target_submission_id={} pending_readbacks={} wait_source={}", mQueueName.c_str(), serial, mPendingReadbackTracker.pendingCount(), waitSource != nullptr ? waitSource : "unspecified");
+            GVMCpuProbeScopeDetail(this, QueueLogCategory, "VKQueue::waitForSubmission",
+                "queue={} target_submission_id={} pending_readbacks={} wait_source={}",
+                mQueueName.c_str(), serial, mPendingReadbackTracker.pendingCount(), waitSource != nullptr ? waitSource : "unspecified");
             pollCompletedSubmissions();
             if (mSubmissionManager.isRetired(serial) || mSubmissionManager.getInFlightCount() == 0u)
             {
@@ -1099,25 +847,7 @@ namespace GVM::RHI::Vulkan
             }
             timeline = mSubmissionManager.timeline();
         }
-
-        if (timeline)
-        {
-            waitForTimelineSerialUnlocked(*timeline, serial, waitSource);
-        }
-
-        ScopedLock lock(mDevice->submissionMutex());
-        pollCompletedSubmissions();
-    }
-
-    bool VKQueue::trySampleSubmissionStatus(VKSubmissionSerial serial, SubmissionStatusSnapshot &outStatus) const
-    {
-        ScopedLock lock(mDevice->submissionMutex());
-        return mSubmissionManager.trySampleSubmissionStatus(serial, outStatus);
-    }
-
-    bool VKQueue::isRetired(VKSubmissionSerial serial) const
-    {
-        return mSubmissionManager.isRetired(serial);
+        waitAndPollTimeline(timeline, serial, waitSource);
     }
 
     bool VKQueue::waitForOldestPendingSubmission()
@@ -1127,10 +857,6 @@ namespace GVM::RHI::Vulkan
         {
             ScopedLock lock(mDevice->submissionMutex());
             pollCompletedSubmissions();
-            if (mSubmissionManager.getInFlightCount() == 0u)
-            {
-                return false;
-            }
             oldestSerial = mSubmissionManager.getOldestSubmissionSerial();
             if (oldestSerial == 0u)
             {
@@ -1138,47 +864,37 @@ namespace GVM::RHI::Vulkan
             }
             timeline = mSubmissionManager.timeline();
         }
-
-        if (timeline)
-        {
-            waitForTimelineSerialUnlocked(*timeline, oldestSerial, "oldest_pending_submission");
-        }
-
-        ScopedLock lock(mDevice->submissionMutex());
-        pollCompletedSubmissions();
+        waitAndPollTimeline(timeline, oldestSerial, "oldest_pending_submission");
         return true;
     }
 
     void VKQueue::ensureAlive(const char *apiName) const
     {
-        if (mDestroyed.load(eastl::memory_order_acquire) || mDevice == nullptr)
-        {
-            throw std::runtime_error((eastl::string(apiName) + " was called on a destroyed Vulkan queue.").c_str());
-        }
-    }
-
-    void VKQueue::ensureNotLost() const
-    {
-        mDevice->getLostState().throwIfLost("VKQueue::ensureNotLost");
+        (void)apiName;
+        GVM_REQUIRE(!mDestroyed.load(eastl::memory_order_acquire) && mDevice != nullptr,
+            "Vulkan queue API was called on a destroyed queue.");
     }
 
     CommandEncoder VKQueue::createCommandEncoderLocked()
     {
-        eastl::shared_ptr<VKCommandBufferContext> commandContext = acquireCommandBufferContextLocked();
         CommandEncoder encoder = new VKCommandEncoder();
-        static_cast<VKCommandEncoder *>(encoder.get())->init(*this, eastl::move(commandContext));
+        static_cast<VKCommandEncoder *>(encoder.get())->init(*this, acquireCommandBufferContextLocked());
         return encoder;
     }
 
     void VKQueue::pollCompletedSubmissions()
     {
-        GVMCpuProbeScopeDetail(this, QueueLogCategory, "VKQueue::pollCompletedSubmissions", "queue={} in_flight_before={} pending_readbacks_before={}", mQueueName.c_str(), mSubmissionManager.getInFlightCount(), mPendingReadbackTracker.pendingCount());
-        const size_t retiredSubmissionCount = mSubmissionManager.pollCompletedSubmissions(std::bind(&VKQueue::handleRetiredSubmissionLocked, this, std::placeholders::_1));
-        GVMCpuProbeValueU64(this, QueueLogCategory, "queue.poll_completed.retired_submission_count", retiredSubmissionCount);
+        GVMCpuProbeScopeDetail(this, QueueLogCategory, "VKQueue::pollCompletedSubmissions",
+            "queue={} in_flight_before={} pending_readbacks_before={}",
+            mQueueName.c_str(), mSubmissionManager.getInFlightCount(), mPendingReadbackTracker.pendingCount());
+        const size_t retired = mSubmissionManager.pollCompletedSubmissions(std::bind(&VKQueue::handleRetiredSubmissionLocked, this, std::placeholders::_1));
+        GVMCpuProbeValueU64(this, QueueLogCategory, "queue.poll_completed.retired_submission_count", retired);
         processCompletedSubmissionCleanupLocked();
-        if (retiredSubmissionCount > 0u)
+        if (retired > 0u)
         {
-            GVMLogDebug(this, QueueLogCategory, "event=queue_poll_completed queue={} retired_submission_count={} in_flight_after={} pending_readbacks_after={}", mQueueName.c_str(), retiredSubmissionCount, mSubmissionManager.getInFlightCount(), mPendingReadbackTracker.pendingCount());
+            GVMLogDebug(this, QueueLogCategory,
+                "event=queue_poll_completed queue={} retired_submission_count={} in_flight_after={} pending_readbacks_after={}",
+                mQueueName.c_str(), retired, mSubmissionManager.getInFlightCount(), mPendingReadbackTracker.pendingCount());
         }
     }
 
@@ -1186,31 +902,26 @@ namespace GVM::RHI::Vulkan
     {
         while (mSubmissionManager.getInFlightCount() >= kMaxTrackedSubmissions)
         {
-            const VKSubmissionSerial oldestSerial = mSubmissionManager.getOldestSubmissionSerial();
+            const VKSubmissionSerial oldest = mSubmissionManager.getOldestSubmissionSerial();
             const eastl::shared_ptr<VKSubmissionTimeline> timeline = mSubmissionManager.timeline();
-            if (oldestSerial == 0u || !timeline)
+            if (oldest == 0u || !timeline)
             {
                 break;
             }
-
             const size_t inFlightBefore = mSubmissionManager.getInFlightCount();
-            GVMLogWarn(this, QueueLogCategory, "event=queue_submission_limit_wait_begin queue={} in_flight={} limit={} oldest_submission_id={}", mQueueName.c_str(), inFlightBefore, kMaxTrackedSubmissions, oldestSerial);
-            GVMCpuProbeScopeDetail(this, QueueLogCategory, "VKQueue::enforceTrackedSubmissionLimit.waitForSubmission", "queue={} target_submission_id={} in_flight_before={} limit={} wait_source={}", mQueueName.c_str(), oldestSerial, inFlightBefore, kMaxTrackedSubmissions, "tracked_submission_limit");
-            lock.unlock();
-            try
+            GVMLogWarn(this, QueueLogCategory, "event=queue_submission_limit_wait_begin queue={} in_flight={} limit={} oldest_submission_id={}",
+                mQueueName.c_str(), inFlightBefore, kMaxTrackedSubmissions, oldest);
+            GVMCpuProbeScopeDetail(this, QueueLogCategory, "VKQueue::enforceTrackedSubmissionLimit.waitForSubmission",
+                "queue={} target_submission_id={} in_flight_before={} limit={} wait_source={}",
+                mQueueName.c_str(), oldest, inFlightBefore, kMaxTrackedSubmissions, "tracked_submission_limit");
             {
-                waitForTimelineSerialUnlocked(*timeline, oldestSerial, "tracked_submission_limit");
+                ScopedUnlock unlocked(lock);
+                waitForTimelineSerialUnlocked(*timeline, oldest, "tracked_submission_limit");
             }
-            catch (...)
-            {
-                lock.lock();
-                throw;
-            }
-            lock.lock();
-            ensureAlive("VKQueue::enforceTrackedSubmissionLimit");
-            ensureNotLost();
+            ensureUsable("VKQueue::enforceTrackedSubmissionLimit");
             pollCompletedSubmissions();
-            GVMLogWarn(this, QueueLogCategory, "event=queue_submission_limit_wait_end queue={} in_flight_after={} limit={} oldest_submission_id={}", mQueueName.c_str(), mSubmissionManager.getInFlightCount(), kMaxTrackedSubmissions, oldestSerial);
+            GVMLogWarn(this, QueueLogCategory, "event=queue_submission_limit_wait_end queue={} in_flight_after={} limit={} oldest_submission_id={}",
+                mQueueName.c_str(), mSubmissionManager.getInFlightCount(), kMaxTrackedSubmissions, oldest);
         }
     }
 
@@ -1220,40 +931,33 @@ namespace GVM::RHI::Vulkan
         {
             return;
         }
-        GVMLogError(
-            this,
-            QueueLogCategory,
-            "event=submission_wait_timeout queue={} target_submission_id={} timeout_ms={} wait_source={}",
-            mQueueName.c_str(),
-            serial,
-            kHostGpuWaitTimeoutMilliseconds,
-            waitSource != nullptr ? waitSource : "unspecified");
+        GVMLogError(this, QueueLogCategory, "event=submission_wait_timeout queue={} target_submission_id={} timeout_ms={} wait_source={}",
+            mQueueName.c_str(), serial, kHostGpuWaitTimeoutMilliseconds, waitSource != nullptr ? waitSource : "unspecified");
         flushLogger(mDevice != nullptr ? mDevice->getLogger() : Logger{});
-        throw std::runtime_error((
-            eastl::string{"VKSubmissionManager::waitForSubmission timed out while waiting for queue='"} +
-            mQueueName +
-            "' targetSubmissionId=" +
-            eastl::to_string(serial) +
-            " timeoutMs=" +
-            eastl::to_string(kHostGpuWaitTimeoutMilliseconds)).c_str());
+        GVM_FATAL("VKSubmissionManager::waitForSubmission timed out waiting for Vulkan timeline semaphore.");
     }
 
     void VKQueue::handleRetiredSubmissionLocked(InFlightSubmission &submission)
     {
-        GVMLogDebug(this, QueueLogCategory, "{}", QueueDiagnostics::buildRetiredSubmissionLogMessage(mQueueName, submission, durationMilliseconds(submission.submittedAt)).c_str());
+#if GVM_LOGGING_ENABLED
+        GVMLogDebug(this, QueueLogCategory,
+            "event=queue_submission_retire queue={} submission_id={} encoders={} lifetime_ms={:.3f}",
+            mQueueName.c_str(), submission.submissionId, submission.encoders.size(),
+            Internal::elapsedMilliseconds(submission.submittedAt));
+#endif
         for (const CommandEncoder &encoder : submission.encoders)
         {
-            if (auto *vulkanEncoder = static_cast<VKCommandEncoder *>(encoder.get()); vulkanEncoder != nullptr)
+            if (auto *vkEnc = static_cast<VKCommandEncoder *>(encoder.get()); vkEnc != nullptr)
             {
-                vulkanEncoder->onExecutionCompleted();
-                recycleCommandBufferContextLocked(vulkanEncoder->takeCommandBufferContext());
+                vkEnc->onExecutionCompleted();
+                recycleCommandBufferContext(vkEnc->takeCommandBufferContext());
             }
         }
     }
 
     eastl::shared_ptr<VKCommandBufferContext> VKQueue::acquireCommandBufferContextLocked()
     {
-        if (auto reused = mCommandContextPool.tryAcquire())
+        if (auto reused = mCommandContextPool->tryAcquire())
         {
             return reused;
         }
@@ -1261,16 +965,7 @@ namespace GVM::RHI::Vulkan
         {
             pollCompletedSubmissions();
         }
-        return mCommandContextPool.acquire();
-    }
-
-    void VKQueue::recycleCommandBufferContextLocked(eastl::shared_ptr<VKCommandBufferContext> context)
-    {
-        if (mDestroyed.load(eastl::memory_order_acquire))
-        {
-            return;
-        }
-        mCommandContextPool.recycle(eastl::move(context));
+        return mCommandContextPool->acquire();
     }
 
     VKUploadSlice VKQueue::allocateUploadSliceLocked(const void *data, uint64_t size)
@@ -1292,113 +987,83 @@ namespace GVM::RHI::Vulkan
         {
             return false;
         }
-
-        const VKSubmissionSerial readbackSerial = submissionSerial != 0u ? submissionSerial : mSubmissionManager.getMostRecentSubmissionSerial();
-        mPendingReadbackTracker.assignUnassignedSubmissionSerial(readbackSerial);
+        const VKSubmissionSerial serial = submissionSerial != 0u ? submissionSerial : mSubmissionManager.getMostRecentSubmissionSerial();
+        mPendingReadbackTracker.assignUnassignedSubmissionSerial(serial);
         outAssignedSerial = mPendingReadbackTracker.lastHostCopySerial();
         return true;
     }
 
     void VKQueue::processCompletedSubmissionCleanupLocked()
     {
-        const uint64_t lastRetiredSubmissionId = mSubmissionManager.getLastRetiredSubmissionId();
-        mUploadAllocator.onCompleted(lastRetiredSubmissionId);
-        mPendingReadbackTracker.resolveCompleted(mDevice, lastRetiredSubmissionId);
-        if (mDevice != nullptr)
-        {
-            mDevice->getResourceRegistry().collectReleasedResources();
-        }
+        const uint64_t lastRetired = mSubmissionManager.getLastRetiredSubmissionId();
+        mUploadAllocator.onCompleted(lastRetired);
+        mPendingReadbackTracker.resolveCompleted(mDevice, lastRetired);
     }
 
-    VKSubmissionSerial VKQueue::submitRecordedCommandBuffersLocked(const eastl::vector<vk::CommandBuffer> &commandBuffers, const eastl::vector<CommandEncoder> &encoders, bool internalPresentSubmit, bool noteUserSubmit, const vk::SubmitInfo2 *submitTemplate, const char *submitKind, eastl::shared_ptr<VKSubmissionState> *completion)
+    VKSubmissionSerial VKQueue::submitRecordedCommandBuffersLocked(
+        const eastl::vector<vk::CommandBuffer> &commandBuffers, const eastl::vector<CommandEncoder> &encoders,
+        bool noteUserSubmit, const vk::SubmitInfo2 *submitTemplate,
+        const char *submitKind, eastl::shared_ptr<VKSubmissionState> *completion)
     {
-        const char *effectiveSubmitKind = submitKind;
-        GVMCpuProbeScopeDetail(this, QueueLogCategory, "VKQueue::submitRecordedCommandBuffersLocked", "queue={} command_buffers={} encoders={} internal_present={} submit_kind={}", mQueueName.c_str(), commandBuffers.size(), encoders.size(), internalPresentSubmit, effectiveSubmitKind);
+        GVMCpuProbeScopeDetail(this, QueueLogCategory, "VKQueue::submitRecordedCommandBuffersLocked",
+            "queue={} command_buffers={} encoders={} submit_kind={}",
+            mQueueName.c_str(), commandBuffers.size(), encoders.size(), submitKind);
         GVMCpuProbeValueU64(this, QueueLogCategory, "queue.submit_recorded.command_buffer_count", commandBuffers.size());
 
-        QueueDiagnostics::SubmissionStatistics submitStatistics = {};
-        VKPresentManager::DirectPresentSubmitSync directPresentSync = {};
-        eastl::vector<vk::SemaphoreSubmitInfo> submitWaitSemaphores;
-        eastl::vector<vk::SemaphoreSubmitInfo> submitSignalSemaphores;
-        const uint32_t templateWaitSemaphoreCount = submitTemplate != nullptr ? submitTemplate->waitSemaphoreInfoCount : 0u;
-        const uint32_t templateSignalSemaphoreCount = submitTemplate != nullptr ? submitTemplate->signalSemaphoreInfoCount : 0u;
-        {
-            GVMCpuProbeScopeDetail(this, QueueLogCategory, "VKQueue::submitRecordedCommandBuffersLocked.prepareSubmitInfo", "queue={} command_buffers={} encoders={} internal_present={} submit_kind={} has_submit_template={} template_wait_semaphores={} template_signal_semaphores={}", mQueueName.c_str(), commandBuffers.size(), encoders.size(), internalPresentSubmit, effectiveSubmitKind, submitTemplate != nullptr, templateWaitSemaphoreCount, templateSignalSemaphoreCount);
-            collectEncoderSubmitStatistics(this, commandBuffers, encoders, submitStatistics, directPresentSync);
-            const bool hasDirectPresentSync = directPresentSync.texture != nullptr;
-            GVMCpuProbeInstantDetail(this, QueueLogCategory, "queue.submit.prepare_submit_info_end", "queue={} submit_kind={} direct_present_texture={} wait_semaphores={} signal_semaphores={} retained_buffers={} retained_textures={}", mQueueName.c_str(), effectiveSubmitKind, hasDirectPresentSync, submitWaitSemaphores.size(), submitSignalSemaphores.size(), submitStatistics.retainedBufferCount, submitStatistics.retainedTextureCount);
-        }
+        VKPresentManager::DirectPresentSubmitSync presentSync = {};
+        eastl::vector<vk::SemaphoreSubmitInfo> waits;
+        eastl::vector<vk::SemaphoreSubmitInfo> signals;
+        collectDirectPresentSubmitSync(this, encoders, presentSync);
 
-        const bool hasDirectPresentSync = directPresentSync.texture != nullptr;
-        VKSubmissionSerial submissionSerial = 0u;
-        try
+        const bool hasDirectPresent = presentSync.texture != nullptr;
+        auto &stateDB = getResourceStateDB();
+        stateDB.beginSubmission(mDeviceQueueIndex, mQueueFamilyIndex, mSubmissionManager.nextValue());
+        eastl::vector<vk::CommandBuffer> orderedCommands;
+        orderedCommands.reserve(encoders.size() * 2u + 1u);
+        for (const auto &encoder : encoders)
         {
-            VKResourceStateDB pending;
-            pending.beginSubmission(getResourceStateDB(), mDeviceQueueIndex, mQueueFamilyIndex, mSubmissionManager.nextValue());
-            eastl::vector<vk::CommandBuffer> orderedCommands;
-            orderedCommands.reserve(encoders.size() * 2 + 1);
-            for (const auto &encoder : encoders)
-            {
-                auto &nativeEncoder = *static_cast<VKCommandEncoder *>(encoder.get());
-                nativeEncoder.encodeNative();
-                nativeEncoder.appendSubmissionCommands(pending, orderedCommands);
-            }
-            if (hasDirectPresentSync)
-            {
-                static_cast<VKCommandEncoder *>(encoders.back().get())->appendPresentTransition(
-                    pending, *directPresentSync.texture, orderedCommands);
-                if (!mDevice->getPresentManager().tryGetDirectPresentSubmitSync(directPresentSync.texture, directPresentSync))
-                {
-                    throw std::logic_error("Direct-present acquisition disappeared during submission.");
-                }
-            }
-            prepareSubmitInfoSynchronization(submitTemplate, directPresentSync, submitWaitSemaphores, submitSignalSemaphores);
-            pending.prepareQueueWaits(*mDevice, encoders, submitWaitSemaphores);
-            submissionSerial = mSubmissionManager.executeTrackedSubmit(mQueue, encoders.empty() ? commandBuffers : orderedCommands,
-                submitWaitSemaphores, submitSignalSemaphores,
-                encoders, internalPresentSubmit, noteUserSubmit, submitStatistics, effectiveSubmitKind, completion);
-            pending.commitSubmission();
-            if (noteUserSubmit && mDevice != nullptr && mDevice->getAllocator() != nullptr)
-            {
-                vmaSetCurrentFrameIndex(mDevice->getAllocator(), static_cast<uint32_t>(submissionSerial));
-            }
+            static_cast<VKCommandEncoder *>(encoder.get())->appendSubmissionCommands(stateDB, orderedCommands);
         }
-        catch (const vk::DeviceLostError &error)
+        if (hasDirectPresent)
         {
-            mDevice->getLostState().markLost(DeviceLostReason::GpuFault, error.what());
-            throw DeviceLostError(error.what());
+            static_cast<VKCommandEncoder *>(encoders.back().get())->appendPresentTransition(stateDB, *presentSync.texture, orderedCommands);
+            GVM_REQUIRE(mDevice->getPresentManager().tryGetDirectPresentSubmitSync(presentSync.texture, presentSync),
+                "Direct-present acquisition disappeared during submission.");
         }
-        catch (const std::exception &error)
+        prepareSubmitInfoSynchronization(submitTemplate, presentSync, waits, signals);
+        stateDB.prepareQueueWaits(*mDevice, encoders, waits);
+        const auto &submittedBuffers = encoders.empty() ? commandBuffers : orderedCommands;
+
+        const VKSubmissionSerial serial = mSubmissionManager.executeTrackedSubmit({
+            .queue = mQueue, .commandBuffers = &submittedBuffers, .waitSemaphores = &waits,
+            .signalSemaphores = &signals, .encoders = &encoders,
+            .countUserSubmit = noteUserSubmit, .submitKind = submitKind,
+        }, completion);
+
+        stateDB.endSubmission();
+        if (noteUserSubmit && mDevice != nullptr && mDevice->getAllocator() != nullptr)
         {
-            mDevice->getLostState().markLost(DeviceLostReason::SubmissionFailed, error.what());
-            throw DeviceLostError(error.what());
-        }
-        catch (...)
-        {
-            mDevice->getLostState().markLost(DeviceLostReason::SubmissionFailed, "unknown exception");
-            throw DeviceLostError("unknown exception");
+            vmaSetCurrentFrameIndex(mDevice->getAllocator(), static_cast<uint32_t>(serial));
         }
         mInternalCopyCommandEncoder = nullptr;
         mInternalReadbackCommandEncoder = nullptr;
-        const uint64_t submissionId = submissionSerial;
-        if (hasDirectPresentSync)
+        if (hasDirectPresent)
         {
-            mDevice->getPresentManager().setDirectPresentSubmissionArmed(directPresentSync.texture);
+            mDevice->getPresentManager().setDirectPresentSubmissionArmed(presentSync.texture);
         }
 
-        const size_t inFlightAfter = mSubmissionManager.getInFlightCount();
-        GVMCpuProbeScopeDetail(this, QueueLogCategory, "VKQueue::submitRecordedCommandBuffersLocked.trackSubmission", "queue={} submission_id={} encoders={} internal_present={} submit_kind={}", mQueueName.c_str(), submissionId, encoders.size(), internalPresentSubmit, effectiveSubmitKind);
-        GVMLogDebug(this, QueueLogCategory, "{}", QueueDiagnostics::buildTrackedSubmissionLogMessage(mQueueName, submissionId, encoders.size(), submitStatistics, inFlightAfter, internalPresentSubmit).c_str());
+        GVMLogDebug(this, QueueLogCategory,
+            "event=queue_track_submission queue={} submission_id={} encoders={} in_flight_after={}",
+            mQueueName.c_str(), serial, encoders.size(), mSubmissionManager.getInFlightCount());
         for (const CommandEncoder &encoder : encoders)
         {
-            if (auto *vulkanEncoder = static_cast<VKCommandEncoder *>(encoder.get()); vulkanEncoder != nullptr)
+            if (auto *vkEnc = static_cast<VKCommandEncoder *>(encoder.get()); vkEnc != nullptr)
             {
-                vulkanEncoder->onSubmitted();
+                vkEnc->onSubmitted();
             }
         }
-        mUploadAllocator.onSubmission(submissionSerial);
-        GVMCpuProbeValueU64(this, QueueLogCategory, "queue.track_submission.total_pass_count", submitStatistics.totalPassCount);
+        mUploadAllocator.onSubmission(serial);
         GVMCpuProbeValueU64(this, QueueLogCategory, "queue.track_submission.in_flight_after", mSubmissionManager.getInFlightCount());
-        return submissionSerial;
+        return serial;
     }
 } // namespace GVM::RHI::Vulkan

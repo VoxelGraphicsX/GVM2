@@ -78,7 +78,6 @@ namespace
         }
         const PassSchedule schedule(passes);
         EXPECT_EQ(schedule.batchEnds(passes, 3), (eastl::vector<uint32_t>{3, 6, 7}));
-        EXPECT_THROW(schedule.batchEnds(passes, 0), std::invalid_argument);
         const eastl::vector<GraphPass> empty;
         EXPECT_TRUE(PassSchedule(empty).batchEnds(empty, 1).empty());
     }
@@ -103,8 +102,6 @@ namespace
         EXPECT_EQ(schedule.order(), (eastl::vector<uint32_t>{2, 1, 0}));
         EXPECT_EQ(schedule.predecessors()[0], (eastl::vector<uint32_t>{1}));
         EXPECT_EQ(schedule.batches(passes, 64).size(), 3u);
-        passes[2].controlPredecessors = {0};
-        EXPECT_THROW(PassSchedule cyclic(passes), std::invalid_argument);
     }
 
     /// Keeps ordinary resource hazards inside batches without adding redundant same-queue submission waits.

@@ -1,12 +1,13 @@
 #include "VKSubmissionManager.hpp"
 
 #include "VKDevice.hpp"
-#include "VKLogging.hpp"
+#include "VKDiagnostics.hpp"
 #include "Private/TimeUtils.hpp"
 
 #include <EASTL/atomic.h>
-
 #include <GVMRHI/GVMCpuProbe.hpp>
+
+#include <cstring>
 
 namespace GVM::RHI::Vulkan
 {
@@ -15,51 +16,62 @@ namespace GVM::RHI::Vulkan
         constexpr eastl::string_view SubmissionManagerLogCategory = "gvmrhi.vulkan.submission_manager";
         constexpr double kFrontNotReadyLogThresholdMs = 50.0;
         constexpr double kFrontNotReadyLogIntervalMs = 100.0;
-        constexpr uint64_t kHostGpuWaitTimeoutMilliseconds = 2000u;
-        constexpr uint64_t kHostGpuWaitTimeoutNanoseconds = 2'000'000'000ull;
 
-        [[noreturn]] void throwQueueResultException(
-            vk::Result result,
-            const char *apiName,
-            const eastl::string &queueName,
-            size_t inFlightSubmissionCount)
+        /** Creates one persistently mapped upload staging page through VMA. */
+        VKUploadPage createUploadPage(VKDevice *device, uint64_t size)
         {
-            eastl::string message = eastl::string{apiName} + " failed for queue='" + queueName +
-                                    " inFlight=" + eastl::to_string(inFlightSubmissionCount) +
-                                    " vk::Result=" + eastl::to_string(static_cast<int32_t>(result));
-            vk::detail::throwResultException(result, message.c_str());
+            GVM_REQUIRE(device != nullptr && size != 0u,
+                "VKUploadAllocator requires a valid Vulkan device and non-zero page size.");
+            VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bufferInfo.size = size;
+            bufferInfo.usage = static_cast<VkBufferUsageFlags>(vk::BufferUsageFlagBits::eTransferSrc);
+            bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+            VmaAllocationCreateInfo allocInfo = {};
+            allocInfo.usage = VMA_MEMORY_USAGE_AUTO;
+            allocInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+
+            VKUploadPage page = {};
+            page.size = size;
+            VmaAllocationInfo outInfo = {};
+            VkBuffer nativeBuffer = VK_NULL_HANDLE;
+            GVM_REQUIRE(vmaCreateBuffer(device->getAllocator(), &bufferInfo, &allocInfo, &nativeBuffer, &page.allocation, &outInfo) == VK_SUCCESS,
+                "VKUploadAllocator failed to allocate upload staging memory.");
+            page.buffer = nativeBuffer;
+            device->setDebugObjectName(vk::ObjectType::eBuffer, reinterpret_cast<uint64_t>(nativeBuffer), "GVM upload page");
+            page.mappedData = static_cast<uint8_t *>(outInfo.pMappedData);
+            GVM_REQUIRE(page.mappedData != nullptr, "VKUploadAllocator expected persistently mapped host memory.");
+            return page;
         }
 
-        [[nodiscard]]
-        double submissionAgeMilliseconds(const VKSubmissionManager::InFlightSubmission &submission)
+        /** Destroys a list of upload staging pages through VMA. */
+        void destroyUploadPages(VKDevice *device, eastl::vector<VKUploadPage> &pages)
         {
-            return Internal::elapsedMilliseconds(submission.submittedAt);
+            for (VKUploadPage &page : pages)
+            {
+                if (device != nullptr && page.buffer && page.allocation != nullptr)
+                {
+                    vmaDestroyBuffer(device->getAllocator(), static_cast<VkBuffer>(page.buffer), page.allocation);
+                }
+                page = {};
+            }
+        }
+
+        /** Queries a timeline semaphore counter value; fails fast on any Vulkan error. */
+        uint64_t queryTimelineCounter(VKDevice *device, vk::Semaphore semaphore)
+        {
+            const auto rv = device->getNativeDevice().getSemaphoreCounterValue(semaphore);
+            vkCheck(rv.result, "vkGetSemaphoreCounterValue");
+            return rv.value;
         }
     } // namespace
 
     void VKSubmissionManager::init(VKDevice &device, const eastl::string &queueName)
     {
+        destroy();
         mDevice = &device;
         mQueueName = queueName;
-        mInFlightSubmissions.clear();
         mTimeline = eastl::make_shared<VKSubmissionTimeline>(device);
-        mNextSubmissionId = 1u;
-        mUserSubmitCount = 0u;
-        mBackendSubmitCount = 0u;
-        mPresentInternalSubmitCount = 0u;
-        mMostRecentSubmissionSerial = 0u;
-        mLastRetiredSubmissionId.store(0u, eastl::memory_order_release);
-        mLastFrontNotReadyLoggedSubmissionId = 0u;
-        mLastFrontNotReadyLoggedAgeMs = 0.0;
-    }
-
-    void VKSubmissionManager::discardLostSubmissions(const eastl::function<void(InFlightSubmission &)> &discard)
-    {
-        for (auto &submission : mInFlightSubmissions)
-        {
-            discard(submission);
-        }
-        mInFlightSubmissions.clear();
     }
 
     void VKSubmissionManager::destroy()
@@ -76,200 +88,128 @@ namespace GVM::RHI::Vulkan
         mNextSubmissionId = 1u;
         mUserSubmitCount = 0u;
         mBackendSubmitCount = 0u;
-        mPresentInternalSubmitCount = 0u;
         mLastRetiredSubmissionId.store(0u, eastl::memory_order_release);
         mLastFrontNotReadyLoggedSubmissionId = 0u;
         mLastFrontNotReadyLoggedAgeMs = 0.0;
     }
 
-    VKSubmissionSerial VKSubmissionManager::executeTrackedSubmit(
-        vk::Queue queue,
-        const eastl::vector<vk::CommandBuffer> &commandBuffers,
-        const eastl::vector<vk::SemaphoreSubmitInfo> &waitSemaphores,
-        const eastl::vector<vk::SemaphoreSubmitInfo> &signalSemaphores,
-        const eastl::vector<CommandEncoder> &encoders,
-        bool internalPresentSubmit,
-        bool countUserSubmit,
-        const QueueDiagnostics::SubmissionStatistics &statistics,
-        const char *submitKind,
-        eastl::shared_ptr<VKSubmissionState> *completion)
+    void VKSubmissionManager::recordAcceptedSubmission(
+        const TrackedSubmitRequest &request,
+        eastl::shared_ptr<VKSubmissionState> &&acceptedCompletion,
+        eastl::shared_ptr<VKSubmissionState> *outCompletion) noexcept
     {
-        if (mDevice == nullptr || queue == vk::Queue{})
+        const VKSubmissionSerial submissionId = mInFlightSubmissions.back().submissionId;
+        if (outCompletion != nullptr)
         {
-            throw std::invalid_argument("VKSubmissionManager::executeTrackedSubmit requires a valid device and queue.");
+            *outCompletion = eastl::move(acceptedCompletion);
         }
-        if (submitKind == nullptr)
-        {
-            throw std::invalid_argument("VKSubmissionManager::executeTrackedSubmit requires a valid submit kind.");
-        }
+        mMostRecentSubmissionSerial = submissionId;
+        mUserSubmitCount += request.countUserSubmit ? 1u : 0u;
+        ++mBackendSubmitCount;
+    }
+
+    void VKSubmissionManager::validateTrackedSubmitRequest(const TrackedSubmitRequest &request) const
+    {
+        GVM_REQUIRE(mDevice != nullptr && request.queue != vk::Queue{} && request.commandBuffers != nullptr &&
+            request.waitSemaphores != nullptr && request.signalSemaphores != nullptr &&
+            request.encoders != nullptr && request.submitKind != nullptr,
+            "VKSubmissionManager::executeTrackedSubmit requires valid submission request inputs.");
+    }
+
+    VKSubmissionSerial VKSubmissionManager::executeTrackedSubmit(
+        const TrackedSubmitRequest &request, eastl::shared_ptr<VKSubmissionState> *completion)
+    {
+        validateTrackedSubmitRequest(request);
         const uint64_t submissionId = mNextSubmissionId++;
         auto acceptedCompletion = completion != nullptr ? eastl::make_shared<VKSubmissionState>(mTimeline, submissionId) : nullptr;
         eastl::vector<vk::CommandBufferSubmitInfo> commands;
-        commands.reserve(commandBuffers.size());
-        for (vk::CommandBuffer commandBuffer : commandBuffers)
+        commands.reserve(request.commandBuffers->size());
+        for (vk::CommandBuffer commandBuffer : *request.commandBuffers)
+        {
             commands.push_back(vk::CommandBufferSubmitInfo{}.setCommandBuffer(commandBuffer));
-        eastl::vector<vk::SemaphoreSubmitInfo> signals = signalSemaphores;
-        signals.push_back(vk::SemaphoreSubmitInfo{}.setSemaphore(mTimeline->nativeSemaphore()).setValue(submissionId)
-            .setStageMask(vk::PipelineStageFlagBits2::eAllCommands));
+        }
+        eastl::vector<vk::SemaphoreSubmitInfo> signals = *request.signalSemaphores;
+        signals.push_back(vk::SemaphoreSubmitInfo{}.setSemaphore(mTimeline->nativeSemaphore()).setValue(submissionId).setStageMask(vk::PipelineStageFlagBits2::eAllCommands));
         vk::SubmitInfo2 submitInfo = {};
         submitInfo.commandBufferInfoCount = static_cast<uint32_t>(commands.size());
         submitInfo.pCommandBufferInfos = commands.data();
-        submitInfo.waitSemaphoreInfoCount = static_cast<uint32_t>(waitSemaphores.size());
-        submitInfo.pWaitSemaphoreInfos = waitSemaphores.data();
+        submitInfo.waitSemaphoreInfoCount = static_cast<uint32_t>(request.waitSemaphores->size());
+        submitInfo.pWaitSemaphoreInfos = request.waitSemaphores->data();
         submitInfo.signalSemaphoreInfoCount = static_cast<uint32_t>(signals.size());
         submitInfo.pSignalSemaphoreInfos = signals.data();
 
-        GVMCpuProbeScopeDetail(
-            mDevice,
-            SubmissionManagerLogCategory,
-            "VKSubmissionManager::executeTrackedSubmit",
-            "queue={} submission_id={} command_buffers={} encoders={} wait_semaphores={} signal_semaphores={} internal_present={} user_submit={} submit_kind={}",
-            mQueueName.c_str(),
-            submissionId,
-            commandBuffers.size(),
-            encoders.size(),
-            waitSemaphores.size(),
-            signalSemaphores.size(),
-            internalPresentSubmit,
-            countUserSubmit,
-            submitKind);
+        GVMCpuProbeScopeDetail(mDevice, SubmissionManagerLogCategory, "VKSubmissionManager::executeTrackedSubmit",
+            "queue={} submission_id={} command_buffers={} encoders={} wait_semaphores={} signal_semaphores={} user_submit={} submit_kind={}",
+            mQueueName.c_str(), submissionId, request.commandBuffers->size(), request.encoders->size(),
+            request.waitSemaphores->size(), request.signalSemaphores->size(), request.countUserSubmit, request.submitKind);
 
-        const auto submitStartTime = std::chrono::steady_clock::now();
-        mInFlightSubmissions.push_back({
-            .submissionId = submissionId, .encoders = encoders,
-            .statistics = statistics,
-            .internalPresentSubmit = internalPresentSubmit, .submittedAt = submitStartTime,
-        });
-        try
+        mInFlightSubmissions.push_back({submissionId, *request.encoders, std::chrono::steady_clock::now()});
+        vk::Result submitResult = vk::Result::eSuccess;
         {
-            GVMCpuProbeScopeDetail(
-                mDevice,
-                SubmissionManagerLogCategory,
-                "VKSubmissionManager::executeTrackedSubmit.vkQueueSubmit2",
-                "queue={} submission_id={} command_buffers={} wait_semaphores={} signal_semaphores={} internal_present={} submit_kind={}",
-                mQueueName.c_str(),
-                submissionId,
-                commandBuffers.size(),
-                waitSemaphores.size(),
-                signalSemaphores.size(),
-                internalPresentSubmit,
-                submitKind);
-            queue.submit2(submitInfo);
+            GVMCpuProbeScopeDetail(mDevice, SubmissionManagerLogCategory, "VKSubmissionManager::executeTrackedSubmit.vkQueueSubmit2",
+                "queue={} submission_id={} command_buffers={} wait_semaphores={} signal_semaphores={} submit_kind={}",
+                mQueueName.c_str(), submissionId, request.commandBuffers->size(), request.waitSemaphores->size(),
+                request.signalSemaphores->size(), request.submitKind);
+            submitResult = request.queue.submit2(submitInfo);
         }
-
-        catch (...)
+        if (submitResult != vk::Result::eSuccess)
         {
             mInFlightSubmissions.pop_back();
-            throw;
+            vkCheck(submitResult, "vkQueueSubmit2");
         }
-        if (completion != nullptr)
-        {
-            *completion = eastl::move(acceptedCompletion);
-        }
-        mMostRecentSubmissionSerial = submissionId;
-        if (countUserSubmit) ++mUserSubmitCount;
-        ++mBackendSubmitCount;
-        if (internalPresentSubmit)
-        {
-            ++mPresentInternalSubmitCount;
-        }
+        recordAcceptedSubmission(request, eastl::move(acceptedCompletion), completion);
         return submissionId;
     }
 
-    uint64_t VKSubmissionManager::nextValue() const
-    {
-        return mNextSubmissionId;
-    }
-
+    uint64_t VKSubmissionManager::nextValue() const { return mNextSubmissionId; }
     vk::SemaphoreSubmitInfo VKSubmissionManager::timelineWait(uint64_t value) const
     {
-        return vk::SemaphoreSubmitInfo{}.setSemaphore(mTimeline->nativeSemaphore()).setValue(value)
-            .setStageMask(vk::PipelineStageFlagBits2::eAllCommands);
+        return vk::SemaphoreSubmitInfo{}.setSemaphore(mTimeline->nativeSemaphore()).setValue(value).setStageMask(vk::PipelineStageFlagBits2::eAllCommands);
     }
+    const eastl::shared_ptr<VKSubmissionTimeline> &VKSubmissionManager::timeline() const { return mTimeline; }
+    size_t VKSubmissionManager::getInFlightCount() const { return mInFlightSubmissions.size(); }
+    uint64_t VKSubmissionManager::getUserSubmitCount() const { return mUserSubmitCount; }
+    uint64_t VKSubmissionManager::getBackendSubmitCount() const { return mBackendSubmitCount; }
+    VKSubmissionSerial VKSubmissionManager::getMostRecentSubmissionSerial() const { return mMostRecentSubmissionSerial; }
+    VKSubmissionSerial VKSubmissionManager::getOldestSubmissionSerial() const { return !mInFlightSubmissions.empty() ? mInFlightSubmissions.front().submissionId : 0u; }
+    uint64_t VKSubmissionManager::getLastRetiredSubmissionId() const { return mLastRetiredSubmissionId.load(eastl::memory_order_acquire); }
+    bool VKSubmissionManager::isRetired(VKSubmissionSerial serial) const { return serial <= mLastRetiredSubmissionId.load(eastl::memory_order_acquire); }
 
-    const eastl::shared_ptr<VKSubmissionTimeline> &VKSubmissionManager::timeline() const
+    bool VKSubmissionManager::isSubmissionSignaled(VKSubmissionSerial serial) const
     {
-        return mTimeline;
-    }
-
-    size_t VKSubmissionManager::getInFlightCount() const
-    {
-        return mInFlightSubmissions.size();
-    }
-
-    uint64_t VKSubmissionManager::getUserSubmitCount() const
-    {
-        return mUserSubmitCount;
-    }
-
-    uint64_t VKSubmissionManager::getBackendSubmitCount() const
-    {
-        return mBackendSubmitCount;
-    }
-
-    uint64_t VKSubmissionManager::getPresentInternalSubmitCount() const
-    {
-        return mPresentInternalSubmitCount;
-    }
-
-    VKSubmissionSerial VKSubmissionManager::getMostRecentSubmissionSerial() const
-    {
-        return mMostRecentSubmissionSerial;
-    }
-
-    VKSubmissionSerial VKSubmissionManager::getOldestSubmissionSerial() const
-    {
-        return !mInFlightSubmissions.empty() ? mInFlightSubmissions.front().submissionId : 0u;
-    }
-
-    uint64_t VKSubmissionManager::getLastRetiredSubmissionId() const
-    {
-        return mLastRetiredSubmissionId.load(eastl::memory_order_acquire);
-    }
-
-    bool VKSubmissionManager::isRetired(VKSubmissionSerial serial) const
-    {
-        return serial <= mLastRetiredSubmissionId.load(eastl::memory_order_acquire);
-    }
-
-    size_t VKSubmissionManager::pollCompletedSubmissions(const eastl::function<void(InFlightSubmission &submission)> &onRetired)
-    {
-        if (mInFlightSubmissions.empty()) return 0u;
-        uint64_t completedValue = 0u;
-        try
+        if (isRetired(serial))
         {
-            completedValue = mDevice->getNativeDevice().getSemaphoreCounterValue(mTimeline->nativeSemaphore());
+            return true;
         }
-        catch (const vk::DeviceLostError &error)
+        if (mDevice == nullptr || !mTimeline)
         {
-            mDevice->getLostState().markLost(DeviceLostReason::GpuFault, error.what());
-            throw DeviceLostError(error.what());
+            return false;
         }
-        size_t retiredSubmissionCount = 0u;
-        while (retiredSubmissionCount < mInFlightSubmissions.size())
+        const uint64_t completedValue = queryTimelineCounter(mDevice, mTimeline->nativeSemaphore());
+        return completedValue >= serial;
+    }
+
+    size_t VKSubmissionManager::pollCompletedSubmissions(
+        const eastl::function<void(InFlightSubmission &submission)> &onRetired)
+    {
+        if (mInFlightSubmissions.empty())
         {
-            InFlightSubmission &submission = mInFlightSubmissions[retiredSubmissionCount];
-            const size_t remainingInFlightSubmissionCount = mInFlightSubmissions.size() - retiredSubmissionCount;
+            return 0u;
+        }
+        const uint64_t completedValue = queryTimelineCounter(mDevice, mTimeline->nativeSemaphore());
+        size_t retiredCount = 0u;
+        while (!mInFlightSubmissions.empty())
+        {
+            InFlightSubmission &submission = mInFlightSubmissions.front();
             if (submission.submissionId > completedValue)
             {
-                const double ageMs = submissionAgeMilliseconds(submission);
-                const bool shouldLogStall =
-                    ageMs >= kFrontNotReadyLogThresholdMs &&
-                    (submission.submissionId != mLastFrontNotReadyLoggedSubmissionId ||
-                     ageMs >= mLastFrontNotReadyLoggedAgeMs + kFrontNotReadyLogIntervalMs);
-                if (shouldLogStall)
+                const double ageMs = Internal::elapsedMilliseconds(submission.submittedAt);
+                if (ageMs >= kFrontNotReadyLogThresholdMs &&
+                    (submission.submissionId != mLastFrontNotReadyLoggedSubmissionId || ageMs >= mLastFrontNotReadyLoggedAgeMs + kFrontNotReadyLogIntervalMs))
                 {
-                    GVMLogTrace(
-                        mDevice, SubmissionManagerLogCategory,
-                    "event=submission_front_not_ready queue={} front_submission_id={} in_flight={} age_ms={:.3f} internal_present={} encoders={} retained_buffers={} retained_textures={}",
-                    mQueueName.c_str(),
-                    submission.submissionId,
-                    remainingInFlightSubmissionCount,
-                    ageMs,
-                    submission.internalPresentSubmit,
-                    submission.encoders.size(),
-                    submission.statistics.retainedBufferCount,
-                    submission.statistics.retainedTextureCount);
+                    GVMLogTrace(mDevice, SubmissionManagerLogCategory,
+                        "event=submission_front_not_ready queue={} front_submission_id={} in_flight={} age_ms={:.3f} encoders={}",
+                        mQueueName.c_str(), submission.submissionId, mInFlightSubmissions.size(), ageMs, submission.encoders.size());
                     mLastFrontNotReadyLoggedSubmissionId = submission.submissionId;
                     mLastFrontNotReadyLoggedAgeMs = ageMs;
                 }
@@ -285,159 +225,139 @@ namespace GVM::RHI::Vulkan
                 mLastFrontNotReadyLoggedSubmissionId = 0u;
                 mLastFrontNotReadyLoggedAgeMs = 0.0;
             }
-            ++retiredSubmissionCount;
+            mInFlightSubmissions.pop_front();
+            ++retiredCount;
         }
-        if (retiredSubmissionCount > 0u)
-        {
-            mInFlightSubmissions.erase(mInFlightSubmissions.begin(), mInFlightSubmissions.begin() + retiredSubmissionCount);
-        }
-        return retiredSubmissionCount;
+        return retiredCount;
     }
 
-    void VKSubmissionManager::waitForSubmission(
-        VKSubmissionSerial serial,
-        const eastl::function<void(InFlightSubmission &submission)> &onRetired)
+    void VKQueueCommandContextPool::init(vk::Device device, uint32_t queueFamilyIndex)
     {
-        try
-        {
-            waitForSubmissionImpl(serial, onRetired);
-        }
-        catch (const vk::DeviceLostError &error)
-        {
-            mDevice->getLostState().markLost(DeviceLostReason::GpuFault, error.what());
-            throw DeviceLostError(error.what());
-        }
+        std::lock_guard lock(mMutex);
+        mDevice = device;
+        mQueueFamilyIndex = queueFamilyIndex;
+        mAvailableCommandContexts.clear();
     }
 
-    void VKSubmissionManager::waitForSubmissionImpl(
-        VKSubmissionSerial serial,
-        const eastl::function<void(InFlightSubmission &submission)> &onRetired)
+    void VKQueueCommandContextPool::destroy()
     {
-        const uint64_t targetSubmissionId = serial;
-        GVMCpuProbeScopeDetail(
-            mDevice,
-            SubmissionManagerLogCategory,
-            "VKSubmissionManager::waitForSubmission",
-            "queue={} target_submission_id={} in_flight_before={}",
-            mQueueName.c_str(),
-            targetSubmissionId,
-            mInFlightSubmissions.size());
-        if (isRetired(serial))
+        eastl::vector<eastl::shared_ptr<VKCommandBufferContext>> toDestroy;
+        {
+            std::lock_guard lock(mMutex);
+            toDestroy.swap(mAvailableCommandContexts);
+            mQueueFamilyIndex = 0u;
+            mDevice = nullptr;
+        }
+        toDestroy.clear();
+    }
+
+    eastl::shared_ptr<VKCommandBufferContext> VKQueueCommandContextPool::tryAcquire()
+    {
+        vk::Device device = nullptr;
+        eastl::shared_ptr<VKCommandBufferContext> context;
+        {
+            std::lock_guard lock(mMutex);
+            GVM_REQUIRE(static_cast<bool>(mDevice), "VKQueueCommandContextPool::tryAcquire was called before init.");
+            if (mAvailableCommandContexts.empty())
+            {
+                return nullptr;
+            }
+            device = mDevice;
+            context = eastl::move(mAvailableCommandContexts.back());
+            mAvailableCommandContexts.pop_back();
+        }
+        if (context && context->commandPool)
+        {
+            vkCheck(device.resetCommandPool(context->commandPool.get()), "vkResetCommandPool");
+        }
+        return context;
+    }
+
+    eastl::shared_ptr<VKCommandBufferContext> VKQueueCommandContextPool::acquire()
+    {
+        if (auto reused = tryAcquire())
+        {
+            return reused;
+        }
+        vk::Device device = nullptr;
+        uint32_t queueFamilyIndex = 0u;
+        {
+            std::lock_guard lock(mMutex);
+            GVM_REQUIRE(static_cast<bool>(mDevice), "VKQueueCommandContextPool::acquire was called before init.");
+            device = mDevice;
+            queueFamilyIndex = mQueueFamilyIndex;
+        }
+        auto context = eastl::make_shared<VKCommandBufferContext>();
+        context->commandPool = vkUnwrap(
+            device.createCommandPoolUnique(
+                vk::CommandPoolCreateInfo{vk::CommandPoolCreateFlagBits::eTransient | vk::CommandPoolCreateFlagBits::eResetCommandBuffer, queueFamilyIndex}),
+            "vkCreateCommandPool");
+        const vk::CommandBufferAllocateInfo allocInfo{context->commandPool.get(), vk::CommandBufferLevel::ePrimary, 1u};
+        vkCheck(device.allocateCommandBuffers(&allocInfo, &context->commandBuffer), "vkAllocateCommandBuffers");
+        return context;
+    }
+
+    void VKQueueCommandContextPool::recycle(eastl::shared_ptr<VKCommandBufferContext> context)
+    {
+        if (!context)
         {
             return;
         }
-        GVMLogDebug(
-            mDevice, SubmissionManagerLogCategory,
-            "event=submission_wait_begin queue={} target_submission_id={} in_flight_before={}",
-            mQueueName.c_str(),
-            targetSubmissionId,
-            mInFlightSubmissions.size());
-        (void)pollCompletedSubmissions(onRetired);
-        if (isRetired(serial))
+        std::lock_guard lock(mMutex);
+        if (mDevice)
         {
-            GVMLogDebug(
-                mDevice, SubmissionManagerLogCategory,
-                "event=submission_wait_short_circuit queue={} target_submission_id={} in_flight_after_poll={}",
-                mQueueName.c_str(),
-                targetSubmissionId,
-                mInFlightSubmissions.size());
-            return;
+            mAvailableCommandContexts.push_back(eastl::move(context));
         }
-        while (!isRetired(serial) && !mInFlightSubmissions.empty())
-        {
-            InFlightSubmission &submission = mInFlightSubmissions.front();
-            GVMCpuProbeScopeDetail(
-                mDevice,
-                SubmissionManagerLogCategory,
-                "VKSubmissionManager::waitForSubmission.waitSemaphores",
-                "queue={} target_submission_id={} waited_submission_id={} in_flight={} waited_submission_age_ms={:.3f}",
-                mQueueName.c_str(),
-                targetSubmissionId,
-                submission.submissionId,
-                mInFlightSubmissions.size(),
-                submissionAgeMilliseconds(submission));
-            const vk::Semaphore semaphore = mTimeline->nativeSemaphore();
-            const vk::SemaphoreWaitInfo waitInfo = vk::SemaphoreWaitInfo{}.setSemaphores(semaphore).setValues(targetSubmissionId);
-            const vk::Result waitResult = mDevice->getNativeDevice().waitSemaphores(waitInfo, kHostGpuWaitTimeoutNanoseconds);
-            if (waitResult == vk::Result::eTimeout)
-            {
-                const double ageMs = submissionAgeMilliseconds(submission);
-                GVMLogError(
-                    mDevice,
-                    SubmissionManagerLogCategory,
-                    "event=submission_wait_timeout queue={} target_submission_id={} waited_submission_id={} in_flight={} timeout_ms={} waited_submission_age_ms={:.3f} internal_present={} encoders={} retained_buffers={} retained_textures={}",
-                    mQueueName.c_str(),
-                    targetSubmissionId,
-                    submission.submissionId,
-                    mInFlightSubmissions.size(),
-                    kHostGpuWaitTimeoutMilliseconds,
-                    ageMs,
-                    submission.internalPresentSubmit,
-                    submission.encoders.size(),
-                    submission.statistics.retainedBufferCount,
-                    submission.statistics.retainedTextureCount);
-                flushLogger(mDevice != nullptr ? mDevice->getLogger() : Logger{});
-                throw std::runtime_error((
-                    eastl::string{"VKSubmissionManager::waitForSubmission timed out while waiting for queue='"} +
-                    mQueueName +
-                    "' targetSubmissionId=" +
-                    eastl::to_string(targetSubmissionId) +
-                    " waitedSubmissionId=" +
-                    eastl::to_string(submission.submissionId) +
-                    " timeoutMs=" +
-                    eastl::to_string(kHostGpuWaitTimeoutMilliseconds)).c_str());
-            }
-            if (waitResult != vk::Result::eSuccess)
-            {
-                throwQueueResultException(
-                    waitResult,
-                    "VKSubmissionManager::waitForSubmission.waitSemaphores",
-                    mQueueName,
-                    mInFlightSubmissions.size());
-            }
-            (void)pollCompletedSubmissions(onRetired);
-        }
-        GVMLogDebug(
-            mDevice, SubmissionManagerLogCategory,
-            "event=submission_wait_end queue={} target_submission_id={} in_flight_after={}",
-            mQueueName.c_str(),
-            targetSubmissionId,
-            mInFlightSubmissions.size());
     }
 
-    bool VKSubmissionManager::trySampleSubmissionStatus(
-        VKSubmissionSerial serial,
-        SubmissionStatusSnapshot &outStatus) const
+    void VKUploadAllocator::init(VKDevice *device)
     {
-        outStatus = {};
-        outStatus.submissionId = serial;
-        outStatus.completed = isRetired(serial);
-        if (outStatus.completed)
-        {
-            outStatus.signaled = true;
-            return true;
-        }
-        for (const InFlightSubmission &submission : mInFlightSubmissions)
-        {
-            if (submission.submissionId != serial)
-            {
-                continue;
-            }
-            outStatus.tracked = true;
-            outStatus.internalPresentSubmit = submission.internalPresentSubmit;
-            outStatus.ageMs = submissionAgeMilliseconds(submission);
-            try
-            {
-                outStatus.signaled = mDevice->getNativeDevice().getSemaphoreCounterValue(mTimeline->nativeSemaphore()) >= submission.submissionId;
-            }
-            catch (const vk::DeviceLostError &error)
-            {
-                mDevice->getLostState().markLost(DeviceLostReason::GpuFault, error.what());
-                throw DeviceLostError(error.what());
-            }
-            return true;
-        }
-        return false;
+        GVM_REQUIRE(device != nullptr, "VKUploadAllocator::init requires a valid Vulkan device.");
+        mDevice = device;
+        eastl::vector<VKUploadPage> pages = mPages.releaseAll();
+        destroyUploadPages(mDevice, pages);
     }
 
+    eastl::optional<VKUploadSlice> VKUploadAllocator::tryAllocateAndWrite(const void *data, uint64_t size, uint64_t alignment)
+    {
+        GVM_REQUIRE(mDevice != nullptr, "VKUploadAllocator::allocateAndWrite was called before init.");
+        GVM_REQUIRE(data != nullptr && size != 0u,
+            "VKUploadAllocator::allocateAndWrite requires non-null source data and non-zero size.");
+        const auto slice = mPages.tryAllocate(size, alignment);
+        if (!slice.has_value())
+        {
+            return eastl::nullopt;
+        }
+        std::memcpy(slice->mappedData, data, size);
+        GVM_REQUIRE(vmaFlushAllocation(mDevice->getAllocator(), slice->page.allocation, slice->offset, size) == VK_SUCCESS,
+            "VKUploadAllocator failed to flush upload memory.");
+        return VKUploadSlice{slice->page.buffer, slice->offset, slice->mappedData};
+    }
+
+    VKUploadSlice VKUploadAllocator::allocateAndWrite(const void *data, uint64_t size, uint64_t alignment)
+    {
+        if (auto existing = tryAllocateAndWrite(data, size, alignment))
+        {
+            return *existing;
+        }
+        mPages.addPage(createUploadPage(mDevice, Private::UploadPageAllocator<VKUploadPage>::pageSizeFor(size)));
+        auto created = tryAllocateAndWrite(data, size, alignment);
+        GVM_REQUIRE(created.has_value(), "VKUploadAllocator failed to sub-allocate from a new upload page.");
+        return *created;
+    }
+
+    void VKUploadAllocator::onSubmission(VKSubmissionSerial serial) { mPages.markSubmitted(serial); }
+
+    void VKUploadAllocator::onCompleted(uint64_t lastRetiredSubmissionId)
+    {
+        eastl::vector<VKUploadPage> evicted = mPages.reclaim(lastRetiredSubmissionId);
+        destroyUploadPages(mDevice, evicted);
+    }
+
+    void VKUploadAllocator::destroy()
+    {
+        eastl::vector<VKUploadPage> pages = mPages.releaseAll();
+        destroyUploadPages(mDevice, pages);
+        mDevice = nullptr;
+    }
 } // namespace GVM::RHI::Vulkan

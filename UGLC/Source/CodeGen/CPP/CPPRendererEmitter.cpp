@@ -1,5 +1,3 @@
-#include "CPPRendererEmitter.hpp"
-
 #include "CPPVisitor.hpp"
 
 #include <CodeGen/UGLC.Constants.hpp>
@@ -10,28 +8,34 @@
 
 namespace UGLC::CodeGen::CPP
 {
-    CPPRendererEmitter::CPPRendererEmitter(CPPVisitor &visitor)
-        : mVisitor(visitor)
+    namespace
     {
-    }
+        std::string makeExportArrayVariableName(const std::string &name)
+        {
+            return name + "__UGL__ARRAY";
+        }
+    } // namespace
 
-    std::string CPPRendererEmitter::replaceRendererClass(const clang::CXXRecordDecl *decl)
+    std::string CPPVisitor::replaceRendererClass(const clang::CXXRecordDecl *decl)
     {
         std::string result;
-        std::string keyword = decl->isClass() ? "class" : "struct";
-        std::string name = decl->getNameAsString();
-        std::string ImplName = decl->getNameAsString() + "Impl";
+        const std::string keyword = decl->isClass() ? "class" : "struct";
+        const std::string name = decl->getNameAsString();
+        const std::string ImplName = name + "Impl";
         std::vector<std::pair<std::string, clang::FieldDecl *>> rendererExportedVariables;
         std::vector<std::string> exportedRenderSets;
         std::vector<std::string> exportedRenderSetTypes;
         std::unordered_set<std::string> seenExportedRenderSetTypes;
         std::string rendererNamespaceName = decl->getQualifiedNameAsString();
-        (void)mVisitor.requireRendererRenderMethodOrThrow(decl);
+        if (requireRendererRenderMethod(decl) == nullptr || hasError())
+        {
+            return {};
+        }
 
         if (auto *templateDecl = decl->getDescribedClassTemplate())
         {
-            result += mVisitor.getLineDirective(templateDecl->getBeginLoc());
-            result += mVisitor.generateTemplateParameters(templateDecl->getTemplateParameters());
+            result += NewLine();
+            result += generateTemplateParameters(templateDecl->getTemplateParameters());
         }
 
         if (rendererNamespaceName == name)
@@ -43,294 +47,221 @@ namespace UGLC::CodeGen::CPP
             rendererNamespaceName = rendererNamespaceName.substr(0, rendererNamespaceName.size() - 2 - name.size());
         }
 
-        result += mVisitor.mSpaceManager.getSpace() + keyword + " " + ImplName + " : public GVM::Core::AbstractRendererImpl " + mVisitor.NewLine();
-        result += mVisitor.enterScope();
+        const auto sp = [&]() { return mSpaceManager.getSpace(); };
+        result += sp() + keyword + " " + ImplName + " : public GVM::Core::AbstractRendererImpl " + NewLine();
+        result += enterScope();
+        result += emitNestedRecords(decl);
 
-        for (auto *innerDecl : decl->decls())
+        for (auto *f : getAllFieldFromRecord(decl))
         {
-            if (auto *nestedRecord = llvm::dyn_cast<clang::CXXRecordDecl>(innerDecl))
+            if (!checkAttibuteByName(f, mUGLAttributeExportName))
             {
-                if (mVisitor.shouldEmitNestedRecordDefinition(decl, nestedRecord))
-                {
-                    result += mVisitor.getLineDirective(nestedRecord->getBeginLoc());
-                    result += mVisitor.generateRecordDefinition(nestedRecord);
-                }
+                continue;
             }
-        }
-        {
-            auto fields = mVisitor.getAllFieldFromRecord(decl);
-            for (auto &f : fields)
+            if (auto *recordDecl = getUnqualifiedType(f->getType())->getAsCXXRecordDecl();
+                recordDecl != nullptr && getClassCanonicalName(recordDecl) == mUGLRenderSetName)
             {
-                if (mVisitor.checkAttibuteByName(f, mUGLAttributeExportName))
+                exportedRenderSets.emplace_back(f->getNameAsString());
+                const auto templateArgs = getTemplateArgumentsFromType(f->getType());
+                if (!templateArgs.empty() && templateArgs.front().getKind() == clang::TemplateArgument::Type)
                 {
-                    if (auto recordDecl = mVisitor.getUnqualifiedType(f->getType())->getAsCXXRecordDecl(); recordDecl && mVisitor.getClassCanonicalName(recordDecl) == mUGLRenderSetName)
+                    if (auto *renderSetTypeDecl = templateArgs.front().getAsType()->getAsCXXRecordDecl())
                     {
-                        exportedRenderSets.emplace_back(f->getNameAsString());
-                        auto templateArgs = mVisitor.getTemplateArgumentsFromType(f->getType());
-                        if (!templateArgs.empty() && templateArgs.front().getKind() == clang::TemplateArgument::Type)
+                        const std::string renderSetTypeName = getClassCanonicalName(renderSetTypeDecl);
+                        if (seenExportedRenderSetTypes.emplace(renderSetTypeName).second)
                         {
-                            if (auto *renderSetTypeDecl = templateArgs.front().getAsType()->getAsCXXRecordDecl())
-                            {
-                                const std::string renderSetTypeName = mVisitor.getClassCanonicalName(renderSetTypeDecl);
-                                if (seenExportedRenderSetTypes.emplace(renderSetTypeName).second)
-                                {
-                                    exportedRenderSetTypes.emplace_back(renderSetTypeName);
-                                }
-                            }
+                            exportedRenderSetTypes.emplace_back(renderSetTypeName);
                         }
                     }
-                    else
-                    {
-                        rendererExportedVariables.emplace_back(f->getNameAsString(), f);
-                        result += mVisitor.mSpaceManager.getSpace() + "eastl::array<" + mVisitor.generateTypeCanonicalName(f->getType()) + ",3> " + generateExportArrayVariableName(f->getNameAsString()) + mVisitor.EOS();
-                    }
                 }
+            }
+            else
+            {
+                rendererExportedVariables.emplace_back(f->getNameAsString(), f);
+                result += sp() + "eastl::array<" + generateTypeCanonicalName(f->getType(), &mTypeConvertor) + ",3> " + makeExportArrayVariableName(f->getNameAsString()) + EOS();
             }
         }
 
         result += generateExportVariableEnum(rendererExportedVariables);
-        result += mVisitor.generateRecordDataMembers(decl, &mVisitor.mTypeConvertor);
+        result += generateRecordDataMembers(decl, &mTypeConvertor);
         result += makeRenderSetExecuteCommand(exportedRenderSets);
-        {
-            result += mVisitor.mSpaceManager.getSpace() + "private: eastl::vector<ExportVariables> mUpdatedVariables" + mVisitor.EOS();
-            result += mVisitor.mSpaceManager.getSpace() + "private: uint64_t " + mVisitor.mUGLFrameCounterVariableName + " = 0" + mVisitor.EOS();
-            result += mVisitor.mSpaceManager.getSpace() + "private: uint64_t " + mVisitor.mUGLFrameRingBufferVariableName + " = 1" + mVisitor.EOS();
-        }
+        result += sp() + "private: eastl::vector<ExportVariables> mUpdatedVariables" + EOS();
+        const std::string frameCounterVar(mUGLFrameCounterVariableName);
+        const std::string frameRingVar(mUGLFrameRingBufferVariableName);
+        result += sp() + "private: uint64_t " + frameCounterVar + " = 0" + EOS();
+        result += sp() + "private: uint64_t " + frameRingVar + " = 1" + EOS();
 
         for (auto *method : decl->methods())
         {
-            if (!method->isCopyAssignmentOperator() && !method->isMoveAssignmentOperator() && !llvm::isa<clang::CXXConstructorDecl>(method) && !llvm::isa<clang::CXXDestructorDecl>(method))
+            if (method->isCopyAssignmentOperator() || method->isMoveAssignmentOperator() ||
+                llvm::isa<clang::CXXConstructorDecl>(method) || llvm::isa<clang::CXXDestructorDecl>(method))
             {
-                if (method->getNameAsString() == "render")
+                continue;
+            }
+            if (method->getNameAsString() == "render")
+            {
+                if (functionRequiresDeletedDefinition(method))
                 {
-                    if (mVisitor.functionRequiresDeletedHostDefinition(method))
-                    {
-                        result += mVisitor.generateDeletedFunctionDeclaration(method, "renderImpl");
-                    }
-                    else
-                    {
-                        result += mVisitor.generateFunctionSignature(method, "renderImpl");
-                        result += mVisitor.generateFunctionBody(method);
-                    }
+                    result += generateDeletedFunctionDeclaration(method, "renderImpl");
                 }
                 else
                 {
-                    result += mVisitor.generateFunctionDefinition(method);
+                    result += generateFunctionSignature(method, "renderImpl");
+                    result += generateFunctionBody(method);
                 }
             }
-        }
-        {
-            result += mVisitor.mSpaceManager.getSpace() + "private: uint64_t getNextFrameCounter() const" + mVisitor.NewLine();
-            result += mVisitor.enterScope();
-            result += mVisitor.mSpaceManager.getSpace() + "return (" + mVisitor.mUGLFrameCounterVariableName + " + 2) % this->" + mVisitor.mUGLFrameRingBufferVariableName + mVisitor.EOS();
-            result += mVisitor.quitScope();
-
-            result += mVisitor.mSpaceManager.getSpace() + "private: uint64_t getCurrentFrameCounter() const" + mVisitor.NewLine();
-            result += mVisitor.enterScope();
-            result += mVisitor.mSpaceManager.getSpace() + "return " + mVisitor.mUGLFrameCounterVariableName + mVisitor.EOS();
-            result += mVisitor.quitScope();
-
-            result += mVisitor.mSpaceManager.getSpace() + "private: void assignExportVariables()" + mVisitor.NewLine();
-            result += mVisitor.enterScope();
-            result += mVisitor.mSpaceManager.getSpace() + "for(const auto& var : mUpdatedVariables)" + mVisitor.NewLine();
-            result += mVisitor.enterScope();
-            result += mVisitor.mSpaceManager.getSpace() + "switch (var)" + mVisitor.NewLine();
-            result += mVisitor.enterScope();
-            for (const auto &[name, evar] : rendererExportedVariables)
+            else
             {
-                (void)evar;
-                result += mVisitor.mSpaceManager.getSpace() + "case ExportVariables::" + name + ": " + name + " = " + generateExportArrayVariableName(name) + "[getCurrentFrameCounter()]; break" + mVisitor.EOS();
-            }
-            result += mVisitor.quitScope();
-            result += mVisitor.quitScope();
-            result += mVisitor.quitScope();
-
-            result += mVisitor.mSpaceManager.getSpace() + "public:" + mVisitor.NewLine();
-            result += mVisitor.mSpaceManager.getSpace() + "void render()" + mVisitor.NewLine();
-            result += mVisitor.enterScope();
-            result += mVisitor.mSpaceManager.getSpace() + "if(" + mVisitor.mUGLFrameRingBufferVariableName + " != 1)" + mVisitor.NewLine();
-            result += mVisitor.enterScope();
-            result += mVisitor.mSpaceManager.getSpace() + "assignExportVariables()" + mVisitor.EOS();
-            result += mVisitor.quitScope();
-            result += mVisitor.mSpaceManager.getSpace() + "renderImpl()" + mVisitor.EOS();
-            result += mVisitor.mSpaceManager.getSpace() + mVisitor.mUGLFrameCounterVariableName + " = (" + mVisitor.mUGLFrameCounterVariableName + " + 1) % this->" + mVisitor.mUGLFrameRingBufferVariableName + mVisitor.EOS();
-            result += mVisitor.mSpaceManager.getSpace() + "mUpdatedVariables.clear()" + mVisitor.EOS();
-            result += mVisitor.quitScope();
-
-            result += mVisitor.mSpaceManager.getSpace() + "void setFrameRingBufferCountOne()" + mVisitor.NewLine();
-            result += mVisitor.enterScope();
-            result += mVisitor.mSpaceManager.getSpace() + mVisitor.mUGLFrameRingBufferVariableName + " = 1" + mVisitor.EOS();
-            result += mVisitor.quitScope();
-
-            result += mVisitor.mSpaceManager.getSpace() + "void setFrameRingBufferCountThree()" + mVisitor.NewLine();
-            result += mVisitor.enterScope();
-            result += mVisitor.mSpaceManager.getSpace() + mVisitor.mUGLFrameRingBufferVariableName + " = 3" + mVisitor.EOS();
-            result += mVisitor.quitScope();
-        }
-        {
-            for (const auto &[name, varDecl] : rendererExportedVariables)
-            {
-                std::string varTypeName = mVisitor.generateTypeCanonicalName(varDecl->getType(), &mVisitor.mTypeConvertor);
-                std::string varFunctionName = name;
-                if (!varFunctionName.empty())
-                {
-                    varFunctionName[0] = static_cast<char>(std::toupper(varFunctionName[0]));
-                }
-
-                result += mVisitor.mSpaceManager.getSpace() + "const " + varTypeName + "& get" + varFunctionName + "()" + mVisitor.NewLine();
-                result += mVisitor.enterScope();
-                result += mVisitor.mSpaceManager.getSpace() + "return " + name + mVisitor.EOS();
-                result += mVisitor.quitScope();
-
-                result += mVisitor.mSpaceManager.getSpace() + "void set" + varFunctionName + "(const " + varTypeName + "& var)" + mVisitor.NewLine();
-                result += mVisitor.enterScope();
-                result += mVisitor.mSpaceManager.getSpace() + "if(" + mVisitor.mUGLFrameRingBufferVariableName + " == 1)" + mVisitor.NewLine();
-                result += mVisitor.enterScope();
-                result += mVisitor.mSpaceManager.getSpace() + "this->" + name + " = var" + mVisitor.EOS();
-                result += mVisitor.quitScope();
-                result += mVisitor.mSpaceManager.getSpace() + "else" + mVisitor.NewLine();
-                result += mVisitor.enterScope();
-                result += mVisitor.mSpaceManager.getSpace() + "mUpdatedVariables.emplace_back(ExportVariables::" + name + ")" + mVisitor.EOS();
-                result += mVisitor.mSpaceManager.getSpace() + "this->" + generateExportArrayVariableName(name) + "[getNextFrameCounter()] = var" + mVisitor.EOS();
-                result += mVisitor.quitScope();
-                result += mVisitor.quitScope();
+                result += generateFunctionDefinition(method);
             }
         }
-        result += mVisitor.endClass();
-        result += mVisitor.mSpaceManager.getSpace() + mVisitor.NewLine() + "using " + name + " = eastl::intrusive_ptr<" + ImplName + ">" + mVisitor.EOS();
-        result += mVisitor.mSpaceManager.getSpace() + name + " make" + name + "(){return new " + ImplName + ";}" + mVisitor.NewLine();
+
+        result += sp() + "private: uint64_t getNextFrameCounter() const" + NewLine() + enterScope();
+        result += sp() + "return " + frameCounterVar + EOS() + quitScope();
+        result += sp() + "private: uint64_t getCurrentFrameCounter() const" + NewLine() + enterScope();
+        result += sp() + "return " + frameCounterVar + EOS() + quitScope();
+
+        result += sp() + "private: void assignExportVariables()" + NewLine() + enterScope();
+        result += sp() + "for(const auto& var : mUpdatedVariables)" + NewLine() + enterScope();
+        result += sp() + "switch (var)" + NewLine() + enterScope();
+        for (const auto &[varName, evar] : rendererExportedVariables)
+        {
+            (void)evar;
+            result += sp() + "case ExportVariables::" + varName + ": " + varName + " = " + makeExportArrayVariableName(varName) + "[getCurrentFrameCounter()]; break" + EOS();
+        }
+        result += quitScope() + quitScope() + quitScope();
+
+        result += sp() + "public:" + NewLine();
+        result += sp() + "void render()" + NewLine() + enterScope();
+        result += sp() + "if(" + frameRingVar + " != 1)" + NewLine() + enterScope();
+        result += sp() + "assignExportVariables()" + EOS() + quitScope();
+        result += sp() + "renderImpl()" + EOS();
+        result += sp() + frameCounterVar + " = (" + frameCounterVar + " + 1) % this->" + frameRingVar + EOS();
+        result += sp() + "mUpdatedVariables.clear()" + EOS() + quitScope();
+
+        result += sp() + "void setFrameRingBufferCountOne()" + NewLine() + enterScope();
+        result += sp() + frameRingVar + " = 1" + EOS() + quitScope();
+        result += sp() + "void setFrameRingBufferCountThree()" + NewLine() + enterScope();
+        result += sp() + frameRingVar + " = 3" + EOS() + quitScope();
+
+        for (const auto &[varName, varDecl] : rendererExportedVariables)
+        {
+            const std::string varTypeName = generateTypeCanonicalName(varDecl->getType(), &mTypeConvertor);
+            std::string varFunctionName = varName;
+            if (!varFunctionName.empty())
+            {
+                varFunctionName[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(varFunctionName[0])));
+            }
+
+            result += sp() + "const " + varTypeName + "& get" + varFunctionName + "()" + NewLine() + enterScope();
+            result += sp() + "return " + varName + EOS() + quitScope();
+            result += sp() + "void set" + varFunctionName + "(const " + varTypeName + "& var)" + NewLine() + enterScope();
+            result += sp() + "if(" + frameRingVar + " == 1)" + NewLine() + enterScope();
+            result += sp() + "this->" + varName + " = var" + EOS() + quitScope();
+            result += sp() + "else" + NewLine() + enterScope();
+            result += sp() + "mUpdatedVariables.emplace_back(ExportVariables::" + varName + ")" + EOS();
+            result += sp() + "this->" + makeExportArrayVariableName(varName) + "[getNextFrameCounter()] = var" + EOS();
+            result += quitScope() + quitScope();
+        }
+        result += endClass();
+        result += sp() + NewLine() + "using " + name + " = eastl::intrusive_ptr<" + ImplName + ">" + EOS();
+        result += sp() + "inline " + name + " make" + name + "(){return new " + ImplName + ";}" + NewLine();
         result += makeExportHeader(rendererNamespaceName, exportedRenderSets, exportedRenderSetTypes);
-
         return result;
     }
 
-    std::string CPPRendererEmitter::generateExportArrayVariableName(const std::string &name) const
+    std::string CPPVisitor::generateExportVariableEnum(const std::vector<std::pair<std::string, clang::FieldDecl *>> &rendererExportedVariables)
     {
-        return name + "__UGL__ARRAY";
-    }
-
-    std::string CPPRendererEmitter::generateExportVariableEnum(const std::vector<std::pair<std::string, clang::FieldDecl *>> &rendererExportedVariables)
-    {
-        std::string result;
-        result += mVisitor.mSpaceManager.getSpace() + "private: enum class ExportVariables : uint64_t\n";
-        result += mVisitor.enterScope();
+        std::string result = mSpaceManager.getSpace() + "private: enum class ExportVariables : uint64_t\n" + enterScope();
         for (const auto &pair : rendererExportedVariables)
         {
-            result += mVisitor.mSpaceManager.getSpace() + pair.first + "," + mVisitor.NewLine();
+            result += mSpaceManager.getSpace() + pair.first + "," + NewLine();
         }
         if (!rendererExportedVariables.empty())
         {
             result.erase(result.size() - 2, 2);
-            result += mVisitor.NewLine();
+            result += NewLine();
         }
-        result += mVisitor.endClass();
+        result += endClass();
         return result;
     }
 
-    std::string CPPRendererEmitter::makeRenderSetExecuteCommand(const std::vector<std::string> &exportedRenderSets)
+    std::string CPPVisitor::makeRenderSetExecuteCommand(const std::vector<std::string> &exportedRenderSets)
     {
-        std::string result;
+        const auto emitDispatch = [&](const std::string &signature, const std::string &caseBodySuffix, const std::string &fallbackReturn) -> std::string {
+            const auto sp = [&]() { return mSpaceManager.getSpace(); };
+            std::string out = sp() + "public: virtual " + signature + " override" + NewLine() + enterScope();
+            out += sp() + "switch (renderSetHandle)" + NewLine() + enterScope();
+            for (const auto &renderSet : exportedRenderSets)
+            {
+                out += sp() + "case ExportedRenderSet::" + renderSet + ":" + NewLine();
+                out += sp() + (fallbackReturn.empty() ? "this->" : "return this->") + renderSet + caseBodySuffix + NewLine();
+                if (fallbackReturn.empty())
+                {
+                    out += sp() + "break" + EOS();
+                }
+            }
+            out += sp() + "default: GVM_FATAL(\"can not find RenderSet\")" + EOS();
+            out += quitScope();
+            if (!fallbackReturn.empty())
+            {
+                out += sp() + "return " + fallbackReturn + EOS();
+            }
+            out += quitScope();
+            return out;
+        };
 
-        result += mVisitor.mSpaceManager.getSpace() + "public: virtual void executeRenderSetCommand(GVM::Core::RenderSetHandle renderSetHandle, const GVM::Core::AbstractRenderSetCommandEncoder &command) override" + mVisitor.NewLine();
-        result += mVisitor.enterScope();
-
-        result += mVisitor.mSpaceManager.getSpace() + "switch (renderSetHandle)" + mVisitor.NewLine();
-        result += mVisitor.enterScope();
-
-        for (const auto &renderSet : exportedRenderSets)
-        {
-            result += mVisitor.mSpaceManager.getSpace() + "case ExportedRenderSet::" + renderSet + ":" + mVisitor.NewLine();
-            result += mVisitor.mSpaceManager.getSpace() + "this->" + renderSet + "->executeCommand(command);" + mVisitor.EOS();
-            result += mVisitor.mSpaceManager.getSpace() + "break;" + mVisitor.EOS();
-        }
-        result += mVisitor.mSpaceManager.getSpace() + "default: throw std::runtime_error(\" can not find RenderSet \");" + mVisitor.EOS();
-        result += mVisitor.quitScope();
-        result += mVisitor.quitScope();
-
-        result += mVisitor.mSpaceManager.getSpace() + "public: virtual GVM::Core::AbstractRenderSetCommandEncoder createRenderSetCommandEncoder(GVM::Core::RenderSetHandle renderSetHandle) override" + mVisitor.NewLine();
-        result += mVisitor.enterScope();
-
-        result += mVisitor.mSpaceManager.getSpace() + "switch (renderSetHandle)" + mVisitor.NewLine();
-        result += mVisitor.enterScope();
-
-        for (const auto &renderSet : exportedRenderSets)
-        {
-            result += mVisitor.mSpaceManager.getSpace() + "case ExportedRenderSet::" + renderSet + ":" + mVisitor.NewLine();
-            result += mVisitor.mSpaceManager.getSpace() + "return this->" + renderSet + "->createEncoder();" + mVisitor.EOS();
-            result += mVisitor.mSpaceManager.getSpace() + "break;" + mVisitor.EOS();
-        }
-        result += mVisitor.mSpaceManager.getSpace() + "default: throw std::runtime_error(\" can not find RenderSet \");" + mVisitor.EOS();
-        result += mVisitor.quitScope();
-        result += mVisitor.mSpaceManager.getSpace() + "return nullptr;" + mVisitor.EOS();
-        result += mVisitor.quitScope();
-
-        result += mVisitor.mSpaceManager.getSpace() + "public: virtual bool checkRenderSetComponentResourceName(GVM::Core::RenderSetHandle renderSetHandle, GVM::Core::RenderComponentHandle renderComponentHandle, const eastl::string &name) override" + mVisitor.NewLine();
-        result += mVisitor.enterScope();
-
-        result += mVisitor.mSpaceManager.getSpace() + "switch (renderSetHandle)" + mVisitor.NewLine();
-        result += mVisitor.enterScope();
-
-        for (const auto &renderSet : exportedRenderSets)
-        {
-            result += mVisitor.mSpaceManager.getSpace() + "case ExportedRenderSet::" + renderSet + ":" + mVisitor.NewLine();
-            result += mVisitor.mSpaceManager.getSpace() + "return this->" + renderSet + "->checkComponentResourceName(renderComponentHandle, name);" + mVisitor.NewLine();
-        }
-        result += mVisitor.mSpaceManager.getSpace() + "default: throw std::runtime_error(\" can not find RenderSet \");" + mVisitor.EOS();
-        result += mVisitor.quitScope();
-        result += mVisitor.mSpaceManager.getSpace() + "return false;" + mVisitor.EOS();
-        result += mVisitor.quitScope();
-
-        return result;
+        return emitDispatch(
+                   "void executeRenderSetCommand(GVM::Core::RenderSetHandle renderSetHandle, const GVM::Core::AbstractRenderSetCommandEncoder &command)",
+                   "->executeCommand(command);",
+                   "") +
+               emitDispatch(
+                   "GVM::Core::AbstractRenderSetCommandEncoder createRenderSetCommandEncoder(GVM::Core::RenderSetHandle renderSetHandle)",
+                   "->createEncoder();",
+                   "nullptr") +
+               emitDispatch(
+                   "bool checkRenderSetComponentResourceName(GVM::Core::RenderSetHandle renderSetHandle, GVM::Core::RenderComponentHandle renderComponentHandle, const eastl::string &name)",
+                   "->checkComponentResourceName(renderComponentHandle, name);",
+                   "false");
     }
 
-    std::string CPPRendererEmitter::makeExportHeader(const std::string &rendererNamespaceName, const std::vector<std::string> &exportedRenderSets, const std::vector<std::string> &exportedRenderSetTypes)
+    std::string CPPVisitor::makeExportHeader(const std::string &rendererNamespaceName, const std::vector<std::string> &exportedRenderSets, const std::vector<std::string> &exportedRenderSetTypes)
     {
         std::string result;
-        result += "#if defined(" + mUGLExportFileMacro + ")\n";
-        result += "#include <inttypes.h>\n";
-        result += "#include <GVMCore/GVMCore.Public.hpp>\n";
+        result += "#if defined(" + std::string(mUGLExportFileMacro) + ")\n#include <inttypes.h>\n#include <GVMCore/GVMCore.Public.hpp>\n";
         if (!rendererNamespaceName.empty())
         {
-            result += "namespace " + rendererNamespaceName + "\n";
-            result += mVisitor.enterScope();
+            result += "namespace " + rendererNamespaceName + "\n" + enterScope();
         }
 
-        result += mVisitor.mSpaceManager.getSpace() + "namespace ExportedRenderSet\n";
-        result += mVisitor.enterScope();
-        int renderSetIndex = 0;
-        for (const auto &name : exportedRenderSets)
+        result += mSpaceManager.getSpace() + "namespace ExportedRenderSet\n" + enterScope();
+        for (size_t i = 0; i < exportedRenderSets.size(); ++i)
         {
-            result += mVisitor.mSpaceManager.getSpace() + "static constexpr uint64_t " + name + " = " + std::to_string(renderSetIndex + 1) + mVisitor.EOS();
-            renderSetIndex++;
+            result += mSpaceManager.getSpace() + "static constexpr uint64_t " + exportedRenderSets[i] + " = " + std::to_string(i + 1) + EOS();
         }
-        result += mVisitor.endClass();
-        result += "\n";
+        result += endClass() + "\n";
 
         if (!rendererNamespaceName.empty())
         {
-            result += mVisitor.quitScope();
+            result += quitScope();
         }
 
         for (const auto &name : exportedRenderSetTypes)
         {
-            auto componentInfoIt = mVisitor.mRenderSetComponentInfos.find(name);
-            if (componentInfoIt == mVisitor.mRenderSetComponentInfos.end())
+            auto componentInfoIt = mRenderSetComponentInfos.find(name);
+            if (componentInfoIt == mRenderSetComponentInfos.end())
             {
                 continue;
             }
-            const auto &componentInfos = componentInfoIt->second;
-            result += mVisitor.mSpaceManager.getSpace() + "namespace " + name + "Components\n";
-            result += mVisitor.enterScope();
-            for (size_t i = 0; i < componentInfos.size(); ++i)
+            result += mSpaceManager.getSpace() + "namespace " + name + "Components\n" + enterScope();
+            for (size_t i = 0; i < componentInfoIt->second.size(); ++i)
             {
-                const auto &componentInfo = componentInfos[i];
-                result += mVisitor.mSpaceManager.getSpace() + "static constexpr GVM::Core::RenderComponentHandle " + componentInfo.varName + " = " + std::to_string(i + 1) + mVisitor.EOS();
+                result += mSpaceManager.getSpace() + "static constexpr GVM::Core::RenderComponentHandle " + componentInfoIt->second[i].varName + " = " + std::to_string(i + 1) + EOS();
             }
-            result += mVisitor.quitScope();
+            result += quitScope();
         }
 
-        result += "#endif //" + mUGLExportFileMacro + "\n";
-
+        result += "#endif //" + std::string(mUGLExportFileMacro) + "\n";
         return result;
     }
 } // namespace UGLC::CodeGen::CPP

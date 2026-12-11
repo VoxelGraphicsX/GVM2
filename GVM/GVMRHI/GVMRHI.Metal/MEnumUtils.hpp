@@ -16,6 +16,8 @@ namespace GVM::RHI::Metal
     MTL::TextureUsage translateTextureUsageToMTL(TextureUsageFlags usage);
     MTL::BlendFactor translateBlendFactorToMTL(BlendFactor factor);
     MTL::BlendOperation translateBlendOperationToMTL(BlendOperation operation);
+    /** Converts GVM color write mask bits (R=1,G=2,B=4,A=8) into Metal's reversed bit layout (R=8,G=4,B=2,A=1). */
+    MTL::ColorWriteMask translateColorWriteMaskToMTL(ColorWriteMaskFlags mask);
     MTL::VertexStepFunction translateVertexStepModeToMTL(VertexStepMode mode);
     MTL::VertexFormat translateVertexFormatToMTL(VertexFormat format);
     MTL::IndexType translateIndexFormatToMTL(IndexFormat format);

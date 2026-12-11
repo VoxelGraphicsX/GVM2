@@ -17,7 +17,7 @@ namespace GVM::Samples
     Test02TriangleWithBufferApp::Test02TriangleWithBufferApp(SampleWindowManager &window)
         : SampleApplication(window, SampleApplicationCreateInfo{
                                         .sampleName = "GVM Test02 Triangle With Buffer",
-                                        .preferredGraphicsBackend = GVM::RHI::GraphicsBackend::Vulkan,
+                                        .preferredGraphicsBackend = defaultSampleGraphicsBackend(),
                                     })
         , mImpl(eastl::make_unique<Impl>())
     {

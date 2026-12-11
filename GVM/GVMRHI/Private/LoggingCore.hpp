@@ -82,4 +82,6 @@ namespace GVM::RHI::Internal
     LoggerRegistry &getLoggerRegistry();
     void registerBuiltInLoggerProviders(LoggerRegistry &registry);
     bool isLogLevelEnabled(LogLevel requestedLevel, LogLevel threshold);
+    /** Wraps an internal LogContext in the public RHI Logger handle. */
+    Logger createPublicLogger(const eastl::shared_ptr<LogContext> &logContext);
 } // namespace GVM::RHI::Internal

@@ -1,8 +1,13 @@
 cmake_minimum_required(VERSION 3.22.0)
-project(GVM VERSION 0.1.0)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    project(GVM VERSION 1.0.0)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 include(GNUInstallDirs)
+if(COMMAND gvm_apply_directory_sanitizers)
+    gvm_apply_directory_sanitizers()
+endif()
 
 add_library(GVMUGLHeaders INTERFACE)
 add_library(GVM::UGLHeaders ALIAS GVMUGLHeaders)
@@ -20,35 +25,10 @@ target_include_directories(GVMUGLHeaders
 target_link_libraries(GVMUGLHeaders INTERFACE GVMDeps::glm EASTL_Helper)
 set_target_properties(GVMUGLHeaders PROPERTIES EXPORT_NAME UGLHeaders)
 
-add_library(GVM SHARED GVM.cpp)
-add_library(GVM::GVM ALIAS GVM)
-
 add_subdirectory(GVMRHI)
 add_subdirectory(GVMCore)
 
-set_target_properties(GVM PROPERTIES
-    EXPORT_NAME GVM
-)
-if(NOT ANDROID AND NOT OHOS)
-    set_target_properties(GVM PROPERTIES
-        VERSION ${PROJECT_VERSION}
-        SOVERSION ${PROJECT_VERSION_MAJOR}
-    )
-endif()
-
-if(APPLE)
-    set_target_properties(GVM PROPERTIES INSTALL_RPATH "@loader_path")
-elseif(WIN32)
-    set_target_properties(GVM PROPERTIES
-        WINDOWS_EXPORT_ALL_SYMBOLS ON
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-    )
-endif()
-
-set(GVM_INCLUDE_DIRS
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
-)
-
-target_link_libraries(GVM PUBLIC GVMRHI GVMCore GVMUGLHeaders EASTL_Helper)
-target_include_directories(GVM PRIVATE ${GVM_INCLUDE_DIRS})
+add_library(GVM INTERFACE)
+add_library(GVM::GVM ALIAS GVM)
+set_target_properties(GVM PROPERTIES EXPORT_NAME GVM)
+target_link_libraries(GVM INTERFACE GVMRHI GVMCore GVMUGLHeaders EASTL_Helper)

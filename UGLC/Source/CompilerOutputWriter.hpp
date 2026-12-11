@@ -3,7 +3,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -12,14 +11,10 @@ namespace UGLC::App
     struct SharedResults
     {
         std::unordered_map<std::string, std::string> Map;
-        std::mutex Mtx;
 
-        // Returns true when a later translation unit overwrites an existing key.
-        // We intentionally keep the most recent result because silently preserving
-        // stale content is worse than surfacing a duplicate-write warning.
+        /** Stores a generated file buffer and returns true if it overwrote an existing key. */
         bool store(const std::string &key, std::string &&value)
         {
-            std::lock_guard<std::mutex> lock(Mtx);
             const bool overwroteExisting = Map.contains(key);
             if (overwroteExisting)
             {
@@ -32,7 +27,6 @@ namespace UGLC::App
         /** Stores a result only when the key is new, leaving existing content untouched on duplicates. */
         bool storeUnique(const std::string &key, std::string &&value)
         {
-            std::lock_guard<std::mutex> lock(Mtx);
             if (Map.contains(key))
             {
                 return false;
@@ -101,6 +95,25 @@ namespace UGLC::App
         }
 
         const std::filesystem::path openPath = toExtendedFilesystemPath(path);
+        {
+            std::error_code sizeError;
+            const auto existingSize = std::filesystem::file_size(openPath, sizeError);
+            if (!sizeError && existingSize == content.size())
+            {
+                std::ifstream existingFile(openPath, std::ios::binary);
+                if (existingFile.is_open())
+                {
+                    std::string existingContent(content.size(), '\0');
+                    if (content.empty() ||
+                        (existingFile.read(existingContent.data(), static_cast<std::streamsize>(content.size())) &&
+                         existingContent == content))
+                    {
+                        std::cout << "Unchanged output kept at " << path << '\n';
+                        return true;
+                    }
+                }
+            }
+        }
         std::ofstream outFile(openPath, std::ios::binary | std::ios::trunc);
         if (!outFile.is_open())
         {

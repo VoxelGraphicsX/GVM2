@@ -24,12 +24,21 @@ namespace
 
         /** Controls what the fake wait hook reports to acquire. */
         bool waitResult = true;
+        /** Throws from createPage when true to verify recording-byte accounting rollback. */
+        bool failCreatePage = false;
         /** Pages released with submitted accounting the next time the wait hook runs. */
         eastl::vector<FakePage> pendingPages;
 
     protected:
-        /** Fakes a native page creation by returning a sized placeholder. */
-        FakePage createPage(uint64_t size) override { return {size}; }
+        /** Fakes a native page creation by returning a sized placeholder, or throws when fault injection is enabled. */
+        FakePage createPage(uint64_t size) override
+        {
+            if (failCreatePage)
+            {
+                throw std::runtime_error("Injected createPage allocation failure.");
+            }
+            return {size};
+        }
         /** Fakes native page destruction by clearing the placeholder. */
         void destroyPage(FakePage &page) override { page = {}; }
         /** Releases any pending pages as completed work, then reports the configured wait result. */
@@ -43,21 +52,6 @@ namespace
             return waitResult;
         }
     };
-
-    /** Rejects acquire when accounting still counts in-flight pages but no submitted work remains. */
-    TEST(ArgumentPagePool, ThrowsLogicErrorWhenInFlightPagesHaveNoPendingWork)
-    {
-        FakeArgumentPagePool pool;
-        pool.setLimit(FakeArgumentPagePool::StandardPageSize);
-        FakePage first = pool.acquire(1);
-        pool.markSubmitted(first.size);
-
-        pool.waitResult = false;
-        EXPECT_THROW(pool.acquire(1), std::logic_error);
-
-        eastl::vector<FakePage> pages{first};
-        pool.release(eastl::span<FakePage>(pages.data(), pages.size()), true);
-    }
 
     /** Lets acquire reuse a page after the wait hook reports that submitted work released it. */
     TEST(ArgumentPagePool, AcquireSucceedsWhenSubmittedWorkReleasesPages)

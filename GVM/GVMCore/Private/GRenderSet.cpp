@@ -1,19 +1,21 @@
 #include "GRenderSet.hpp"
-#include "GGPUVectorFactory.hpp"
 #include <GVMRHI/GVMCpuProbe.hpp>
 #include <GVMRHI/GVMLogging.hpp>
+#include <EASTL/algorithm.h>
 #include <EASTL/make_intrusive.h>
 #include <EASTL/numeric_limits.h>
 #include <cstdint>
-#include <stdexcept>
+#include <cstring>
+
 namespace GVM::Core
 {
     namespace
     {
         constexpr eastl::string_view RenderSetLogCategory = "gvmcore.render_set";
+        constexpr uint64_t kDefaultRenderSetGPUStorageIncrementCount = 10000u;
 
         template <typename T>
-        void atomic_update_max(std::atomic<T> &maxValue, T newValue)
+        void atomicUpdateMax(std::atomic<T> &maxValue, T newValue)
         {
             T previousValue = maxValue.load(std::memory_order_relaxed);
             while (previousValue < newValue && !maxValue.compare_exchange_weak(previousValue, newValue, std::memory_order_relaxed))
@@ -23,41 +25,23 @@ namespace GVM::Core
 
         bool isRenderEntityAlive(const RenderEntityInfo &info)
         {
-            return info.instanceCount != RenderComponentNullIndex
-                && info.entityVersion != RenderComponentNullIndex
-                && info.cmdParamsOffset != RenderComponentNullIndex;
-        }
-
-        /** Fills the newly allocated tail of a GPUVector backing buffer with a deterministic dead pattern. */
-        void fillNewGPUVectorBytes(GVM::RHI::Device device, GPUVectorBase<uint8_t> &buffer, uint64_t previousBytes, uint8_t pattern)
-        {
-            if (device == nullptr || buffer.gpuBuffer().isNull())
-            {
-                return;
-            }
-
-            const uint64_t currentBytes = buffer.gpuCapacityBytes();
-            if (currentBytes <= previousBytes)
-            {
-                return;
-            }
-
-            device->getMainQueue()->fillBuffer(
-                GVM::RHI::BufferRange(buffer.gpuBuffer(), previousBytes, currentBytes - previousBytes),
-                pattern);
+            return info.instanceCount != RenderComponentNullIndex &&
+                info.entityVersion != RenderComponentNullIndex &&
+                info.cmdParamsOffset != RenderComponentNullIndex;
         }
 
         RenderEntityInfo makeGpuDeadRenderEntityInfo()
         {
-            RenderEntityInfo info{};
-            info.indexCount = 0;
-            info.instanceCount = 0;
-            info.firstIndex = 0;
-            info.vertexOffset = 0;
-            info.globalInstanceBase = 0;
-            info.vertexCount = 0;
-            info.cmdParamsOffset = 0;
-            return info;
+            return RenderEntityInfo{
+                .indexCount = 0u,
+                .instanceCount = 0u,
+                .firstIndex = 0u,
+                .vertexOffset = 0u,
+                .globalInstanceBase = 0u,
+                .vertexCount = 0u,
+                .entityVersion = RenderComponentNullIndex,
+                .cmdParamsOffset = 0u,
+            };
         }
 
         uint32_t getPreviousEntityVersion(const ProgressiveData<RenderEntityInfo> &entityInfos, RenderEntityIndex entity)
@@ -70,539 +54,586 @@ namespace GVM::Core
             return info.entityVersion == RenderComponentNullIndex ? 0u : info.entityVersion;
         }
 
-        uint32_t inferElementCountFromStorageBytes(uint64_t storageBytes, uint64_t elementStorageBytes, const char *componentRole)
+        uint32_t inferElementCountFromStorageBytes(uint64_t storageBytes, uint64_t elementStorageBytes)
         {
-            if (elementStorageBytes == 0)
-            {
-                throw std::logic_error("RenderSet cannot infer element count from a component with zero element storage size.");
-            }
-            if ((storageBytes % elementStorageBytes) != 0)
-            {
-                if (componentRole != nullptr && std::strcmp(componentRole, "index") == 0)
-                {
-                    throw std::invalid_argument("RenderSet cannot infer index count from a byte size that is not a whole multiple of the component element size.");
-                }
-                throw std::invalid_argument("RenderSet cannot infer vertex count from a byte size that is not a whole multiple of the component element size.");
-            }
+            GVM_REQUIRE(elementStorageBytes != 0u,
+                "RenderSet cannot infer element count from a component with zero element storage size.");
+            GVM_REQUIRE((storageBytes % elementStorageBytes) == 0u,
+                "RenderSet cannot infer vertex/index count from a byte size that is not a multiple of the element size.");
             return static_cast<uint32_t>(storageBytes / elementStorageBytes);
         }
 
         uint32_t narrowCountToUint32(uint64_t value, const char *what)
         {
-            if (value > static_cast<uint64_t>(eastl::numeric_limits<uint32_t>::max()))
-            {
-                eastl::string message = "RenderSet access-bound data overflow while encoding ";
-                message += what;
-                message += ".";
-                throw std::overflow_error(message.c_str());
-            }
+            GVM_REQUIRE(value <= static_cast<uint64_t>(eastl::numeric_limits<uint32_t>::max()), what);
             return static_cast<uint32_t>(value);
         }
 
         size_t getComponentNameIndex(RenderComponentHandle handle, size_t componentCount)
         {
-            if (handle == 0)
+            GVM_REQUIRE(handle != 0u && static_cast<size_t>(handle - 1u) < componentCount,
+                "RenderSet component handle is out of range.");
+            return static_cast<size_t>(handle - 1u);
+        }
+
+        template <class T, RenderComponentType ExpectedType>
+        eastl::intrusive_ptr<T> castRenderComponent(const eastl::intrusive_ptr<IRenderComponent> &component, const char *msg)
+        {
+            GVM_REQUIRE(component != nullptr && component->getComponentType() == ExpectedType, msg);
+            return eastl::intrusive_ptr<T>(static_cast<T *>(component.get()));
+        }
+
+        const eastl::intrusive_ptr<IRenderComponent> &findComponentByName(
+            const eastl::unordered_map<eastl::string, eastl::intrusive_ptr<IRenderComponent>> &componentMap,
+            const eastl::string &name)
+        {
+            const auto it = componentMap.find(name);
+            GVM_REQUIRE(it != componentMap.end(), "RenderSet component name not found.");
+            return it->second;
+        }
+
+        RenderComponentIndexCopyInfo stageEntityInfoCopy(
+            RenderEntityIndex entity,
+            const RenderEntityInfo &entityInfo,
+            StagingLinearAllocator &allocator)
+        {
+            RenderComponentIndexCopyInfo info{};
+            info.GPUBufferDstOffset = entity * sizeof(RenderEntityInfo);
+            info.size = sizeof(RenderEntityInfo);
+            info.CPUDataSrcOffset = allocator.appendRaw(&entityInfo, info.size, alignof(RenderEntityInfo));
+            return info;
+        }
+
+        void destroyEncoders(eastl::vector<RenderSetCommandEncoder> &encoders)
+        {
+            for (auto &encoder : encoders)
             {
-                throw std::out_of_range("RenderSet component handle 0 is invalid.");
+                if (encoder != nullptr)
+                {
+                    encoder->destroy();
+                }
             }
-            const size_t index = static_cast<size_t>(handle - 1);
-            if (index >= componentCount)
+        }
+    } // namespace
+
+    RenderSet::RenderSet() = default;
+    RenderSet::~RenderSet()
+    {
+        if (!mDestroyed.load(std::memory_order_acquire))
+        {
+            destroy();
+        }
+        else
+        {
+            GVM_REQUIRE(mLiveEncoderCount.load(std::memory_order_acquire) == 0u,
+                "RenderSet destroyed while unsubmitted RenderSetCommandEncoder instances are still alive.");
+        }
+    }
+
+    eastl::shared_ptr<const Private::RenderSetViewData> RenderSet::buildViewDataUnlocked(uint32_t publishableCMDParamsCount) const
+    {
+        auto viewData = eastl::make_shared<Private::RenderSetViewData>();
+        viewData->device = mDevice;
+        viewData->ownerAlive = mAliveFlag;
+        const uint32_t currentPublished = mMaxCMDParamsCounterThreadSafe.load(std::memory_order_relaxed);
+        viewData->generation = mViewGeneration;
+        viewData->cmdParamsCount = eastl::max(currentPublished, publishableCMDParamsCount);
+        viewData->maxEntityCount = static_cast<int>(mMaxEntityCounter.load(std::memory_order_relaxed));
+        viewData->indexFormat = mIndexFormat;
+        viewData->accessBoundsBuffer = mAccessBoundDataBuffer;
+        viewData->entityInfoBuffer = mRenderEntityInfoBuffer != nullptr ? mRenderEntityInfoBuffer->gpuBuffer() : GVM::RHI::Buffer{};
+        viewData->cmdParamsBuffer = mRenderEntityCMDParamsBuffer != nullptr ? mRenderEntityCMDParamsBuffer->gpuBuffer() : GVM::RHI::Buffer{};
+
+        const size_t componentCount = mComponentsByIndex.size();
+        viewData->components.resize(componentCount);
+        for (size_t componentIndex = 0u; componentIndex < componentCount; ++componentIndex)
+        {
+            mComponentsByIndex[componentIndex]->populateViewComponentData(viewData->components[componentIndex]);
+            if (componentIndex == mVertexComponentIndex)
             {
-                throw std::out_of_range("RenderSet component handle is out of range.");
+                viewData->vertexBuffer = viewData->components[componentIndex].dataBuffer;
             }
-            return index;
+            if (componentIndex == mIndexComponentIndex)
+            {
+                viewData->indexBuffer = viewData->components[componentIndex].dataBuffer;
+            }
         }
+        viewData->rebuildCachedReadAccesses();
+        return viewData;
+    }
 
-        uint64_t getDefaultProgressiveDataIncrementCount()
+    void RenderSet::ensureBindGroupLayoutUnlocked() const
+    {
+        if (mBindGroupLayout != nullptr || mDestroyed || mDevice == nullptr)
         {
-            return ProgressiveDataCreateInfo{}.dataElementIncreamentCount;
+            return;
         }
-
-        uint64_t getDefaultRenderSetGPUStorageIncrementCount()
+        eastl::vector<GVM::RHI::BindGroupLayoutEntry> layoutEntries;
+        uint32_t bindingIndex = 0u;
+        RenderSetUpdateDetail::appendReadOnlyStorageLayoutEntry(layoutEntries, bindingIndex);
+        for (const auto &component : mComponentsByIndex)
         {
-            return 10000u;
+            component->appendBindGroupLayoutEntries(layoutEntries, bindingIndex);
         }
+        RenderSetUpdateDetail::appendReadOnlyStorageLayoutEntry(layoutEntries, bindingIndex);
+        RenderSetUpdateDetail::appendReadOnlyStorageLayoutEntry(layoutEntries, bindingIndex);
 
-        uint64_t getDefaultBufferComponentIncrementCount()
-        {
-            return BufferComponentCreateInfo{}.dataElementIncreamentCount;
-        }
-
-        uint64_t getDefaultTextureComponentIncrementCount()
-        {
-            return TextureComponentCreateInfo{}.dataElementIncreamentCount;
-        }
-
+        GVM::RHI::BindGroupLayoutDescriptor layoutDescriptor;
+        layoutDescriptor.label = "RenderSetBindGroupLayout";
+        layoutDescriptor.entries = eastl::move(layoutEntries);
+        mBindGroupLayout = mDevice->createBindGroupLayout(layoutDescriptor);
     }
 
     void RenderSet::updateBindGroup()
     {
-        const bool createsLayout = mBindGroupLayout == nullptr;
-        GVMCpuProbeScopeDetail(
-            mLogger,
-            RenderSetLogCategory,
-            "RenderSet::updateBindGroup",
-            "component_count={} creates_layout={}",
-            mComponentNameList.size(),
-            createsLayout);
-        eastl::vector<GVM::RHI::BindGroupLayoutEntry> bindgroupLayoutEntries;
-        uint32_t bindGroupLayoutBindingIndex = 0;
-        {
-            GVM::RHI::BindGroupLayoutEntry entry = {};
-            entry.binding = bindGroupLayoutBindingIndex;
-            entry.visibility = GVM::RHI::ShaderStage::Compute | GVM::RHI::ShaderStage::Vertex | GVM::RHI::ShaderStage::Fragment;
-            entry.buffer.type = GVM::RHI::BufferBindingType::Storage;
-            entry.buffer.access = GVM::RHI::StorageBufferAccess::ReadOnly;
-            bindgroupLayoutEntries.push_back(entry);
-            bindGroupLayoutBindingIndex++;
-        }
-        for (const auto &componentName : mComponentNameList)
-        {
-            const auto &component = mComponentMap.at(componentName);
-            component->appendBindGroupLayoutEntries(bindgroupLayoutEntries, bindGroupLayoutBindingIndex);
-        }
-        // RenderEntityInfo
-        {
-            GVM::RHI::BindGroupLayoutEntry entry = {};
-            entry.binding = bindGroupLayoutBindingIndex;
-            entry.visibility = GVM::RHI::ShaderStage::Compute | GVM::RHI::ShaderStage::Vertex | GVM::RHI::ShaderStage::Fragment;
-            entry.buffer.type = GVM::RHI::BufferBindingType::Storage;
-            entry.buffer.access = GVM::RHI::StorageBufferAccess::ReadOnly;
-            bindgroupLayoutEntries.push_back(entry);
-            bindGroupLayoutBindingIndex++;
-        }
-        // RenderEntityCMDParams
-        {
-            GVM::RHI::BindGroupLayoutEntry entry = {};
-            entry.binding = bindGroupLayoutBindingIndex;
-            entry.visibility = GVM::RHI::ShaderStage::Compute | GVM::RHI::ShaderStage::Vertex | GVM::RHI::ShaderStage::Fragment;
-            entry.buffer.type = GVM::RHI::BufferBindingType::Storage;
-            entry.buffer.access = GVM::RHI::StorageBufferAccess::ReadOnly;
-            bindgroupLayoutEntries.push_back(entry);
-            bindGroupLayoutBindingIndex++;
-        }
-        GVM::RHI::BindGroupLayoutDescriptor bindGroupLayoutDescriptor;
-        bindGroupLayoutDescriptor.label = "RenderSetBindGroupLayout";
-        bindGroupLayoutDescriptor.entries = bindgroupLayoutEntries;
-        // RenderSet schema is fixed after create(). Resource generations may force the bind group
-        // itself to be rebuilt, but the descriptor set layout must remain stable so pipelines that
-        // cached the original RenderSet layout stay compatible.
-        if (mBindGroupLayout == nullptr)
-        {
-            mBindGroupLayout = mDevice->createBindGroupLayout(bindGroupLayoutDescriptor);
-        }
-
+        ensureBindGroupLayoutUnlocked();
         eastl::vector<GVM::RHI::BindGroupEntry> bindGroupEntries;
-        uint32_t bindGroupBindingIndex = 0;
+        uint32_t bindingIndex = 0u;
+        RenderSetUpdateDetail::appendBufferBindGroupEntry(bindGroupEntries, bindingIndex, mAccessBoundDataBuffer);
+        for (const auto &component : mComponentsByIndex)
         {
-            GVM::RHI::BindGroupEntry entry = {};
-            entry.binding = bindGroupBindingIndex;
-            entry.buffer = GVM::RHI::BufferRange(mRenderSetAccessBoundDataBuffer);
-            bindGroupEntries.push_back(entry);
-            bindGroupBindingIndex++;
+            component->appendBindGroupEntries(bindGroupEntries, bindingIndex);
         }
-
-        for (const auto &componentName : mComponentNameList)
-        {
-            const auto &component = mComponentMap.at(componentName);
-            component->appendBindGroupEntries(bindGroupEntries, bindGroupBindingIndex);
-        }
-        {
-            GVM::RHI::BindGroupEntry entry = {};
-            entry.binding = bindGroupBindingIndex;
-            entry.buffer = mRenderEntityInfoBuffer != nullptr ? GVM::RHI::BufferRange(mRenderEntityInfoBuffer->gpuBuffer()) : GVM::RHI::BufferRange();
-            bindGroupEntries.push_back(entry);
-            bindGroupBindingIndex++;
-        }
-        {
-            GVM::RHI::BindGroupEntry entry = {};
-            entry.binding = bindGroupBindingIndex;
-            entry.buffer = mRenderEntityCMDParamsBuffer != nullptr ? GVM::RHI::BufferRange(mRenderEntityCMDParamsBuffer->gpuBuffer()) : GVM::RHI::BufferRange();
-            bindGroupEntries.push_back(entry);
-            bindGroupBindingIndex++;
-        }
+        RenderSetUpdateDetail::appendBufferBindGroupEntry(bindGroupEntries, bindingIndex, getRenderEntityInfoBufferUnlocked());
+        RenderSetUpdateDetail::appendBufferBindGroupEntry(bindGroupEntries, bindingIndex, getRenderEntityCMDParamsBufferUnlocked());
 
         GVM::RHI::BindGroupDescriptor bindGroupDescriptor;
         bindGroupDescriptor.label = "RenderSetBindGroup";
         bindGroupDescriptor.layout = mBindGroupLayout;
         bindGroupDescriptor.entries = bindGroupEntries;
         mBindGroup = mDevice->createBindGroup(bindGroupDescriptor);
+    }
 
-        GVMLogDebug(
-            mLogger,
-            RenderSetLogCategory,
-            "event=render_set_bind_group_updated name=\"{}\" binding_count={} layout_created={}",
-            mRenderSetName.c_str(),
-            bindGroupEntries.size(),
-            createsLayout);
+    eastl::vector<RenderSetAccessBoundData> RenderSet::buildAccessBoundDataUnlocked() const
+    {
+        const size_t componentCount = mComponentsByIndex.size();
+        eastl::vector<RenderSetAccessBoundData> accessBounds(componentCount + 1u);
+        const uint64_t entityInfoBytes = mRenderEntityInfoBuffer != nullptr ? mRenderEntityInfoBuffer->gpuCapacityBytes() : 0u;
+        const uint64_t cmdParamsBytes = mRenderEntityCMDParamsBuffer != nullptr ? mRenderEntityCMDParamsBuffer->gpuCapacityBytes() : 0u;
+        accessBounds[0].componentIndexCount = narrowCountToUint32(entityInfoBytes / sizeof(RenderEntityInfo), "RenderSet entity info count overflow.");
+        accessBounds[0].resourceCount = narrowCountToUint32(cmdParamsBytes / sizeof(RenderEntityCMDParam), "RenderSet cmd params count overflow.");
+
+        for (size_t componentIndex = 0u; componentIndex < componentCount; ++componentIndex)
+        {
+            const auto &component = mComponentsByIndex[componentIndex];
+            accessBounds[componentIndex + 1u].componentIndexCount = narrowCountToUint32(
+                component->getComponentIndexElementCountForRenderSetAccessBounds(), "RenderSet component index count overflow.");
+            accessBounds[componentIndex + 1u].resourceCount = narrowCountToUint32(
+                component->getResourceElementCountForRenderSetAccessBounds(), "RenderSet component resource count overflow.");
+        }
+        return accessBounds;
     }
 
     void RenderSet::updateRenderSetAccessBoundData()
     {
-        if (mRenderSetAccessBoundDataBuffer.isNull())
+        if (mDevice == nullptr)
         {
             return;
         }
-
-        eastl::vector<RenderSetAccessBoundData> accessBounds(mComponentNameList.size() + 1u);
-        accessBounds[0].componentIndexCount = narrowCountToUint32((mRenderEntityInfoBuffer != nullptr ? mRenderEntityInfoBuffer->gpuCapacityBytes() : 0u) / sizeof(RenderEntityInfo), "render entity info count");
-        accessBounds[0].resourceCount = narrowCountToUint32((mRenderEntityCMDParamsBuffer != nullptr ? mRenderEntityCMDParamsBuffer->gpuCapacityBytes() : 0u) / sizeof(RenderEntityCMDParam), "render entity cmd params count");
-
-        for (size_t componentIndex = 0; componentIndex < mComponentNameList.size(); ++componentIndex)
+        const eastl::vector<RenderSetAccessBoundData> accessBounds = buildAccessBoundDataUnlocked();
+        if (!mAccessBoundDataBuffer.isNull() && accessBounds == mLastPublishedAccessBounds)
         {
-            const auto &componentName = mComponentNameList[componentIndex];
-            const auto &component = mComponentMap.at(componentName);
-            accessBounds[componentIndex + 1u].componentIndexCount = narrowCountToUint32(component->getComponentIndexElementCountForRenderSetAccessBounds(), "component index count");
-            accessBounds[componentIndex + 1u].resourceCount = narrowCountToUint32(component->getResourceElementCountForRenderSetAccessBounds(), "component resource count");
+            return;
         }
+        mAccessBoundDataBuffer = RenderSetUpdateDetail::createAndUploadStorageBufferHost(
+            mDevice,
+            mRenderSetName + "_AccessBoundData_GEN_" + eastl::to_string(mAccessBoundGeneration + 1u),
+            accessBounds.data(),
+            accessBounds.size() * sizeof(RenderSetAccessBoundData),
+            sizeof(RenderSetAccessBoundData));
+        mLastPublishedAccessBounds = accessBounds;
+        ++mAccessBoundGeneration;
+    }
 
-        mDevice->getMainQueue()->writeBuffer(GVM::RHI::BufferRange(mRenderSetAccessBoundDataBuffer), accessBounds.data(), accessBounds.size() * sizeof(RenderSetAccessBoundData));
+    bool RenderSet::hasGenerationChangesUnlocked() const
+    {
+        for (size_t componentIndex = 0u; componentIndex < mComponentsByIndex.size(); ++componentIndex)
+        {
+            const auto &prev = mComponentGenerations[componentIndex];
+            const auto gen = mComponentsByIndex[componentIndex]->getBindGroupGeneration();
+            if (gen.componentIndex != prev.componentIndex || gen.resource != prev.resource)
+            {
+                return true;
+            }
+        }
+        const uint64_t entityGen = mRenderEntityInfoBuffer != nullptr ? mRenderEntityInfoBuffer->generation() : 0u;
+        const uint64_t cmdGen = mRenderEntityCMDParamsBuffer != nullptr ? mRenderEntityCMDParamsBuffer->generation() : 0u;
+        return entityGen != mRenderEntityInfoBufferGenerationCount ||
+            cmdGen != mRenderEntityCMDParamsBufferGenerationCount ||
+            mAccessBoundGeneration != mRecordedAccessBoundGeneration;
+    }
+
+    void RenderSet::recordGenerationSnapshotUnlocked()
+    {
+        mComponentGenerations.resize(mComponentsByIndex.size());
+        for (size_t componentIndex = 0u; componentIndex < mComponentsByIndex.size(); ++componentIndex)
+        {
+            const auto gen = mComponentsByIndex[componentIndex]->getBindGroupGeneration();
+            mComponentGenerations[componentIndex] = {.resource = gen.resource, .componentIndex = gen.componentIndex};
+        }
+        mRenderEntityInfoBufferGenerationCount = mRenderEntityInfoBuffer != nullptr ? mRenderEntityInfoBuffer->generation() : 0u;
+        mRenderEntityCMDParamsBufferGenerationCount = mRenderEntityCMDParamsBuffer != nullptr ? mRenderEntityCMDParamsBuffer->generation() : 0u;
+        mRecordedAccessBoundGeneration = mAccessBoundGeneration;
     }
 
     RenderComponentIndexCopyInfo RenderSet::getRenderEntityInfoAllocInfo(RenderEntityIndex entity, StagingLinearAllocator &allocator)
     {
-        RenderComponentIndexCopyInfo info{};
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
         if (!mRenderEntityInfos.contains(entity))
         {
-            return info;
+            return {};
         }
-        const RenderEntityInfo entityInfo = mRenderEntityInfos.read(entity);
-        info.GPUBufferDstOffset = entity * sizeof(RenderEntityInfo);
-        info.size = sizeof(RenderEntityInfo);
-        info.CPUDataSrcOffset = allocator.appendRaw(&entityInfo, info.size, alignof(RenderEntityInfo));
-
-        return info;
+        return stageEntityInfoCopy(entity, mRenderEntityInfos.read(entity), allocator);
     }
 
-    RenderComponentIndexCopyInfo RenderSet::getRenderEntityInfoRemoveInfo(RenderEntityIndex entity, StagingLinearAllocator &allocator)
+    RenderComponentIndexCopyInfo RenderSet::stageEntityCmdParamsCopyUnlocked(
+        RenderEntityIndex entity,
+        StagingLinearAllocator &allocator,
+        bool zeroFill) const
     {
+        if (!mRenderEntityInfos.contains(entity))
+        {
+            return {};
+        }
+        const auto entityInfo = mRenderEntityInfos.read(entity);
+        if (!isRenderEntityAlive(entityInfo))
+        {
+            return {};
+        }
         RenderComponentIndexCopyInfo info{};
-
-        const RenderEntityInfo emptyRenderEntityInfo = makeGpuDeadRenderEntityInfo();
-        info.GPUBufferDstOffset = entity * sizeof(RenderEntityInfo);
-        info.size = sizeof(RenderEntityInfo);
-        info.CPUDataSrcOffset = allocator.appendRaw(&emptyRenderEntityInfo, info.size, alignof(RenderEntityInfo));
+        info.GPUBufferDstOffset = entityInfo.cmdParamsOffset * sizeof(RenderEntityCMDParam);
+        info.size = entityInfo.instanceCount * sizeof(RenderEntityCMDParam);
+        info.CPUDataSrcOffset = allocator.appendUninitialized(info.size, alignof(RenderEntityCMDParam));
+        auto *dst = reinterpret_cast<RenderEntityCMDParam *>(allocator.mutableData() + info.CPUDataSrcOffset);
+        if (zeroFill)
+        {
+            std::fill_n(dst, entityInfo.instanceCount, RenderEntityCMDParam{});
+        }
+        else
+        {
+            mRenderEntityCMDParamsInfos.copyRangeTo(entityInfo.cmdParamsOffset, dst, entityInfo.instanceCount);
+        }
         return info;
     }
 
     RenderComponentIndexCopyInfo RenderSet::getRenderEntityCMDParamsAllocInfo(RenderEntityIndex entity, StagingLinearAllocator &allocator)
     {
-        RenderComponentIndexCopyInfo info{};
-        if (!mRenderEntityInfos.contains(entity))
-        {
-            return info;
-        }
-        const auto entityInfo = mRenderEntityInfos.read(entity);
-        if (!isRenderEntityAlive(entityInfo))
-        {
-            return info;
-        }
-
-        info.GPUBufferDstOffset = entityInfo.cmdParamsOffset * sizeof(RenderEntityCMDParam);
-        info.size = entityInfo.instanceCount * sizeof(RenderEntityCMDParam);
-        info.CPUDataSrcOffset = allocator.appendUninitialized(info.size, alignof(RenderEntityCMDParam));
-        auto *dst = reinterpret_cast<RenderEntityCMDParam *>(allocator.mutableData() + info.CPUDataSrcOffset);
-        mRenderEntityCMDParamsInfos.copyRangeTo(entityInfo.cmdParamsOffset, dst, entityInfo.instanceCount);
-        return info;
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        return stageEntityCmdParamsCopyUnlocked(entity, allocator, false);
     }
 
-    RenderComponentIndexCopyInfo RenderSet::getRenderEntityCMDParamsRemoveInfo(RenderEntityIndex entity, StagingLinearAllocator &allocator)
+    void RenderSet::initializeMetadataBuffers(GVM::RHI::Device device)
     {
-        RenderComponentIndexCopyInfo info{};
-        if (!mRenderEntityInfos.contains(entity))
-        {
-            return info;
-        }
-        const auto entityInfo = mRenderEntityInfos.read(entity);
-        if (!isRenderEntityAlive(entityInfo))
-        {
-            return info;
-        }
-        mRenderEntityCMDParamsInfos.fillRange({}, entityInfo.cmdParamsOffset, entityInfo.instanceCount);
+        const uint64_t progressiveIncrement = ProgressiveDataCreateInfo{}.dataElementIncreamentCount;
+        mRenderEntityInfos.create(
+            {.dataName = "mRenderEntityInfos", .dataElementStorageSize = sizeof(RenderEntityInfo), .dataElementIncreamentCount = progressiveIncrement},
+            {});
+        mRenderEntityInfoBuffer = RenderSetUpdateDetail::createInitialGPUVector(
+            device, "mRenderEntityInfoBuffer", GVM::RHI::BufferUsage::Indirect,
+            sizeof(RenderEntityInfo) * kDefaultRenderSetGPUStorageIncrementCount, true, 0u);
 
-
-        info.GPUBufferDstOffset = entityInfo.cmdParamsOffset * sizeof(RenderEntityCMDParam);
-        info.size = entityInfo.instanceCount * sizeof(RenderEntityCMDParam);
-        info.CPUDataSrcOffset = allocator.appendUninitialized(info.size, alignof(RenderEntityCMDParam));
-        auto *dst = reinterpret_cast<RenderEntityCMDParam *>(allocator.mutableData() + info.CPUDataSrcOffset);
-        mRenderEntityCMDParamsInfos.copyRangeTo(entityInfo.cmdParamsOffset, dst, entityInfo.instanceCount);
-        return info;
+        mRenderEntityCMDParamsInfos.create(
+            {.dataName = "mRenderEntityCMDParamsInfos", .dataElementStorageSize = sizeof(RenderEntityCMDParam), .dataElementIncreamentCount = progressiveIncrement},
+            {});
+        mRenderEntityCMDParamsBuffer = RenderSetUpdateDetail::createInitialGPUVector(
+            device, "mRenderEntityCMDParamsBuffer", GVM::RHI::BufferUsage::Storage,
+            sizeof(RenderEntityCMDParam) * kDefaultRenderSetGPUStorageIncrementCount, true, 0xFFu);
     }
 
-    void RenderSet::resizeBuffer()
+    void RenderSet::createBufferComponent(
+        GVM::RHI::Device device,
+        const RenderComponentCreateInfo &info,
+        uint64_t incrementCount)
     {
-        GVMCpuProbeScopeDetail(
-            mLogger,
-            RenderSetLogCategory,
-            "RenderSet::resizeBuffer",
-            "component_count={}",
-            mComponentNameList.size());
-        for (int componentIndex = 0; componentIndex < mComponentNameList.size(); componentIndex++)
+        auto bufferComponent = eastl::make_intrusive<BufferComponent>();
+        BufferComponentCreateInfo createInfo = {};
+        createInfo.bufferComponentName = info.componentName;
+        createInfo.dataElementStorageSize = info.dataElementStorageSize;
+        createInfo.dataElementIncreamentCount = incrementCount;
+        if (info.componentName == mVertexComponentName)
         {
-            const RenderComponentHandle componentHandler = createRenderComponentHandle(componentIndex);
-            auto component = getComponentByHandle(componentHandler);
-            component->resizeBuffer();
+            createInfo.dataElementCountInBlock = RenderComponentVertexBufferSizeAlign;
+            createInfo.bufferUsage |= GVM::RHI::BufferUsage::Vertex;
         }
-        const uint64_t previousCMDParamsBytes = mRenderEntityCMDParamsBuffer->gpuCapacityBytes();
-        const uint64_t previousEntityInfoBytes = mRenderEntityInfoBuffer->gpuCapacityBytes();
-        this->mRenderEntityCMDParamsBuffer->commitStorage();
-        this->mRenderEntityInfoBuffer->commitStorage();
-        fillNewGPUVectorBytes(mDevice, *mRenderEntityCMDParamsBuffer, previousCMDParamsBytes, /* Every byte is set to 0xFF so the resulting 32-bit value equals RenderComponentNullIndex. */ 0xFFu);
-        fillNewGPUVectorBytes(mDevice, *mRenderEntityInfoBuffer, previousEntityInfoBytes, 0u);
+        if (info.componentName == mIndexComponentName)
+        {
+            GVM_REQUIRE(info.dataElementStorageSize == sizeof(uint16_t) || info.dataElementStorageSize == sizeof(uint32_t),
+                "RenderSet index component must use 16-bit or 32-bit integer elements.");
+            mIndexFormat = info.dataElementStorageSize == sizeof(uint16_t)
+                ? GVM::RHI::IndexFormat::Uint16
+                : GVM::RHI::IndexFormat::Uint32;
+            createInfo.dataElementCountInBlock = RenderComponentIndexBufferSizeAlign;
+            createInfo.bufferUsage |= GVM::RHI::BufferUsage::Index;
+        }
+        bufferComponent->create(device, createInfo);
+        mComponentMap.emplace(info.componentName, bufferComponent);
     }
 
-    RenderSet::RenderSet()
+    void RenderSet::createTextureComponent(
+        GVM::RHI::Device device,
+        const RenderComponentCreateInfo &info,
+        uint64_t incrementCount)
     {
+        GVM_REQUIRE(info.componentName != mIndexComponentName, "RenderSet index component must be a BufferComponent.");
+        auto textureComponent = eastl::make_intrusive<TextureComponent>();
+        textureComponent->create(device, TextureComponentCreateInfo{
+            .textureComponentName = info.componentName,
+            .dataElementIncreamentCount = incrementCount,
+            .maxTextureCount = info.maxResourceCount,
+        });
+        mComponentMap.emplace(info.componentName, textureComponent);
+    }
+
+    void RenderSet::registerComponents(GVM::RHI::Device device, const RenderSetCreateInfo &createInfo)
+    {
+        const uint64_t bufferIncrement = BufferComponentCreateInfo{}.dataElementIncreamentCount;
+        const uint64_t textureIncrement = TextureComponentCreateInfo{}.dataElementIncreamentCount;
+        for (const auto &[index, info] : createInfo.componentInfos)
+        {
+            (void)index;
+            if (info.type == RenderComponentType::BufferComponent)
+            {
+                createBufferComponent(device, info, bufferIncrement);
+            }
+            else
+            {
+                GVM_REQUIRE(info.type == RenderComponentType::TextureComponent, "RenderSet received an unknown RenderComponentType.");
+                createTextureComponent(device, info, textureIncrement);
+            }
+        }
+        GVM_REQUIRE(mIndexComponentName.empty() || mComponentMap.find(mIndexComponentName) != mComponentMap.end(),
+            "RenderSet indexComponentName does not match any registered component.");
+        mComponentsByIndex.clear();
+        mComponentsByIndex.reserve(mComponentNameList.size());
+        mVertexComponentIndex = SIZE_MAX;
+        mIndexComponentIndex = SIZE_MAX;
+        for (size_t componentIndex = 0u; componentIndex < mComponentNameList.size(); ++componentIndex)
+        {
+            const eastl::string &name = mComponentNameList[componentIndex];
+            mComponentsByIndex.push_back(findComponentByName(mComponentMap, name));
+            if (name == mVertexComponentName)
+            {
+                mVertexComponentIndex = componentIndex;
+            }
+            if (name == mIndexComponentName)
+            {
+                mIndexComponentIndex = componentIndex;
+            }
+        }
     }
 
     void RenderSet::create(GVM::RHI::Device device, const RenderSetCreateInfo &createInfo)
     {
         GVMCpuProbeScopeDetail(
-            device,
-            RenderSetLogCategory,
-            "RenderSet::create",
-            "name={} component_count={}",
-            createInfo.renderSetName.c_str(),
-            createInfo.componentInfos.size());
-        this->mDevice = device;
-        this->mLogger = device != nullptr ? device->getLogger() : GVM::RHI::Logger{};
-        this->mRenderSetName = createInfo.renderSetName;
-        this->mComponentNameList = createInfo.componentNameList;
-
+            device, RenderSetLogCategory, "RenderSet::create",
+            "name={} component_count={}", createInfo.renderSetName.c_str(), createInfo.componentInfos.size());
+        mDevice = device;
+        mLogger = device != nullptr ? device->getLogger() : GVM::RHI::Logger{};
+        mRenderSetName = createInfo.renderSetName;
+        mComponentNameList = createInfo.componentNameList;
+        mDestroyed.store(false, std::memory_order_release);
+        mAliveFlag = eastl::make_shared<std::atomic<bool>>(true);
+        mViewGeneration = 1u;
+        mLastPublishedAccessBounds.clear();
+        mAccessBoundGeneration = 0u;
+        mRecordedAccessBoundGeneration = 0u;
+        mPatternBuffer = RenderSetUpdateDetail::createFillPatternBuffer(mDevice, mRenderSetName + "_FillPattern");
         mVertexComponentName = createInfo.vertexComponentName;
         mIndexComponentName = createInfo.indexComponentName;
+        mAccessBoundDataBuffer.reset();
+        mIndexFormat = GVM::RHI::IndexFormat::Uint32;
 
-        GVMLogInfo(
-            mLogger,
-            RenderSetLogCategory,
-            "event=render_set_create_begin name=\"{}\" component_count={}",
-            mRenderSetName.c_str(),
-            createInfo.componentInfos.size());
-
-        const uint64_t renderEntityIncrementCount = getDefaultProgressiveDataIncrementCount();
-        const uint64_t renderEntityBufferIncrementCount = getDefaultRenderSetGPUStorageIncrementCount();
-        const uint64_t bufferComponentIncrementCount = getDefaultBufferComponentIncrementCount();
-        const uint64_t textureComponentIncrementCount = getDefaultTextureComponentIncrementCount();
-
-        mRenderEntityInfos.create({.dataName = "mRenderEntityInfos", .dataElementStorageSize = sizeof(RenderEntityInfo), .dataElementIncreamentCount = renderEntityIncrementCount}, {});
-
-
-        mRenderEntityInfoBuffer = createGPUVectorStorage<uint8_t>(
-            device,
-            "mRenderEntityInfoBuffer",
-            GVM::RHI::BufferUsage::Indirect,
-            sizeof(RenderEntityInfo) * renderEntityBufferIncrementCount,
-            sizeof(RenderEntityInfo) * renderEntityBufferIncrementCount);
-        mRenderEntityInfoBuffer->reserveGPUBytes(sizeof(RenderEntityInfo) * renderEntityBufferIncrementCount);
-        mRenderEntityInfoBuffer->commitStorage();
-        fillNewGPUVectorBytes(mDevice, *mRenderEntityInfoBuffer, 0u, 0u);
-
-
-        mRenderEntityCMDParamsInfos.create({.dataName = "mRenderEntityCMDParamsInfos", .dataElementStorageSize = sizeof(RenderEntityCMDParam), .dataElementIncreamentCount = renderEntityIncrementCount}, {});
-
-        mRenderEntityCMDParamsBuffer = createGPUVectorStorage<uint8_t>(
-            device,
-            "mRenderEntityCMDParamsBuffer",
-            GVM::RHI::BufferUsage::Storage,
-            sizeof(RenderEntityCMDParam) * renderEntityBufferIncrementCount,
-            sizeof(RenderEntityCMDParam) * renderEntityBufferIncrementCount);
-        mRenderEntityCMDParamsBuffer->reserveGPUBytes(sizeof(RenderEntityCMDParam) * renderEntityBufferIncrementCount);
-        mRenderEntityCMDParamsBuffer->commitStorage();
-        fillNewGPUVectorBytes(mDevice, *mRenderEntityCMDParamsBuffer, 0u, /* Every byte is set to 0xFF so the resulting 32-bit value equals RenderComponentNullIndex. */ 0xFFu);
-        mRenderSetAccessBoundDataBuffer = mDevice->createBuffer({
-            .label = mRenderSetName + "_AccessBoundData",
-            .usage = GVM::RHI::BufferUsage::Storage | GVM::RHI::BufferUsage::CopyDst,
-            .size = (mComponentNameList.size() + 1u) * sizeof(RenderSetAccessBoundData),
-        });
-
-        for (const auto &[index, info] : createInfo.componentInfos)
-        {
-            if (info.type == RenderComponentType::BufferComponent)
-            {
-                eastl::intrusive_ptr<BufferComponent> bufferComponent = eastl::make_intrusive<BufferComponent>();
-                BufferComponentCreateInfo bufferComponentCreateInfo = {};
-                bufferComponentCreateInfo.bufferComponentName = info.componentName;
-                bufferComponentCreateInfo.dataElementStorageSize = info.dataElementStorageSize;
-                bufferComponentCreateInfo.dataElementIncreamentCount = bufferComponentIncrementCount;
-                if (info.componentName == mVertexComponentName)
-                {
-                    bufferComponentCreateInfo.dataElementCountInBlock = RenderComponentVertexBufferSizeAlign;
-                    bufferComponentCreateInfo.bufferUsage |= GVM::RHI::BufferUsage::Vertex;
-                }
-                if (info.componentName == mIndexComponentName)
-                {
-                    bufferComponentCreateInfo.dataElementCountInBlock = RenderComponentIndexBufferSizeAlign;
-                    bufferComponentCreateInfo.bufferUsage |= GVM::RHI::BufferUsage::Index;
-                }
-                bufferComponent->create(device, bufferComponentCreateInfo);
-                mComponentMap.emplace(info.componentName, bufferComponent);
-
-
-                const auto generation = bufferComponent->getBindGroupGeneration();
-                mComponentResourceGenerationInfo.emplace(info.componentName, RenderComponentResourceGenerationInfo{.resource = generation.resource, .componentIndex = generation.componentIndex});
-            }
-            else if (info.type == RenderComponentType::TextureComponent)
-            {
-                eastl::intrusive_ptr<TextureComponent> textureComponent = eastl::make_intrusive<TextureComponent>();
-                TextureComponentCreateInfo textureComponentCreateInfo = {};
-                textureComponentCreateInfo.textureComponentName = info.componentName;
-                textureComponentCreateInfo.dataElementIncreamentCount = textureComponentIncrementCount;
-                textureComponentCreateInfo.maxTextureCount = info.maxResourceCount;
-
-                textureComponent->create(device, textureComponentCreateInfo);
-                mComponentMap.emplace(info.componentName, textureComponent);
-
-
-                const auto generation = textureComponent->getBindGroupGeneration();
-                mComponentResourceGenerationInfo.emplace(info.componentName, RenderComponentResourceGenerationInfo{.resource = generation.resource, .componentIndex = generation.componentIndex});
-            }
-            else
-            {
-                GVMLogError(mLogger, RenderSetLogCategory, "event=render_set_create_invalid_component_type");
-                throw std::runtime_error("error render component type");
-            }
-        }
-
+        initializeMetadataBuffers(device);
+        registerComponents(device, createInfo);
         updateRenderSetAccessBoundData();
-        updateBindGroup();
+        recordGenerationSnapshotUnlocked();
 
-        GVMLogInfo(mLogger, RenderSetLogCategory, "event=render_set_create_end name=\"{}\"", mRenderSetName.c_str());
+        const GVM::RHI::Submission initSubmission = mDevice->getMainQueue()->submit({}, {});
+        if (initSubmission.isValid())
+        {
+            initSubmission.wait();
+        }
+        mPublishedView = buildViewDataUnlocked(0u);
     }
 
-    RenderEntityIndex RenderSet::alloc(const RenderSetAllocInfo &info)
+    void RenderSet::allocEntityBufferComponentsUnlocked(
+        RenderEntityIndex entity,
+        const RenderSetAllocInfo &info,
+        RenderEntityInfo &entityInfo,
+        uint32_t &vertexCount,
+        uint32_t &indexCount)
     {
-        GVMCpuProbeScopeDetail(
-            mLogger,
-            RenderSetLogCategory,
-            "RenderSet::alloc",
-            "name={} instance_count={} buffer_infos={} texture_infos={}",
-            mRenderSetName.c_str(),
-            info.instanceCount,
-            info.bufferInfos.size(),
-            info.textureInfos.size());
-        if (info.instanceCount == 0)
+        auto inferCount = [](const eastl::intrusive_ptr<BufferComponent> &component, const RenderSetBufferComponentAllocInfo &bufferInfo)
         {
-            GVMLogError(mLogger, RenderSetLogCategory, "event=render_set_alloc_invalid_instance_count value=0");
-            throw std::invalid_argument("RenderSet does not allow allocation with zero instanceCount.");
+            const uint64_t storageBytes = bufferInfo.bufferName.empty()
+                ? bufferInfo.dataStorageSize
+                : component->getComponentStorageByteByName(bufferInfo.bufferName);
+            return inferElementCountFromStorageBytes(storageBytes, component->getComponentElementStorageBytes());
+        };
+        for (const auto &bufferInfo : info.bufferInfos)
+        {
+            auto component = getBufferComponentByHandleUnlocked(bufferInfo.bufferComponentHandle);
+            const RenderComponentIndex componentIndex = component->alloc(
+                entity, bufferInfo.bufferName, bufferInfo.dataStorageSize, bufferInfo.instanceCount);
+            if (component->getComponentName() == mVertexComponentName)
+            {
+                entityInfo.vertexOffset = componentIndex;
+                if (vertexCount == 0u)
+                {
+                    vertexCount = inferCount(component, bufferInfo);
+                }
+            }
+            else if (component->getComponentName() == mIndexComponentName)
+            {
+                entityInfo.firstIndex = componentIndex;
+                if (indexCount == 0u)
+                {
+                    indexCount = inferCount(component, bufferInfo);
+                }
+            }
         }
+    }
 
-        std::lock_guard dataLock(mCommandMTX);
+    void RenderSet::allocEntityCmdParamsUnlocked(
+        RenderEntityIndex entity,
+        uint32_t instanceCount,
+        RenderEntityInfo &entityInfo)
+    {
+        const RenderComponentIndex cmdParamsOffset = mRenderEntityCMDParamsFreeList.allocIndex(instanceCount);
+        mRenderEntityCMDParamsInfos.resize(cmdParamsOffset + instanceCount - 1u);
+
+        entityInfo.cmdParamsOffset = cmdParamsOffset;
+        entityInfo.globalInstanceBase = cmdParamsOffset;
+        eastl::vector<RenderEntityCMDParam> cmdParams(instanceCount);
+        for (uint32_t instanceIdx = 0u; instanceIdx < instanceCount; ++instanceIdx)
+        {
+            cmdParams[instanceIdx].entity = entity;
+            cmdParams[instanceIdx].instanceIndex = instanceIdx;
+        }
+        mRenderEntityCMDParamsInfos.writeRange(cmdParamsOffset, cmdParams.data(), cmdParams.size());
+        mRenderEntityCMDParamsBuffer->reserveGPUBytes((cmdParamsOffset + instanceCount) * sizeof(RenderEntityCMDParam));
+        atomicUpdateMax(mMaxCMDParamsCounter, uint32_t(cmdParamsOffset + instanceCount));
+    }
+
+    RenderEntityIndex RenderSet::allocInternalUnlocked(const RenderSetAllocInfo &info)
+    {
+        GVM_REQUIRE(info.instanceCount != 0u, "RenderSet does not allow allocation with zero instanceCount.");
+        GVM_REQUIRE(!mDestroyed.load(std::memory_order_acquire), "RenderSet has been destroyed.");
+
         const RenderEntityIndex entity = mEntityFreeList.allocIndex(1);
-        atomic_update_max(mMaxEntityCounter, entity + 1);
+        atomicUpdateMax(mMaxEntityCounter, entity + 1u);
 
         RenderEntityInfo entityInfo = {};
         uint32_t vertexCount = info.verticesCount;
         uint32_t indexCount = info.indicesCount;
-        RenderComponentIndex cmdParamsOffset = RenderComponentNullIndex;
-        bool cmdParamsAllocated = false;
 
-        try
+        allocEntityBufferComponentsUnlocked(entity, info, entityInfo, vertexCount, indexCount);
+        for (const auto &textureInfo : info.textureInfos)
         {
-            for (const auto &bufferInfo : info.bufferInfos)
-            {
-                auto thisBufferComponent = getBufferComponentByHandle(bufferInfo.bufferComponentHandle);
-                const RenderComponentIndex componentIndex = thisBufferComponent->alloc(entity, bufferInfo.bufferName, bufferInfo.dataStorageSize, bufferInfo.instanceCount);
-
-                if (thisBufferComponent->mBufferComponentName == mVertexComponentName)
-                {
-                    entityInfo.vertexOffset = componentIndex;
-                    if (vertexCount == 0)
-                    {
-                        const uint64_t storageBytes = bufferInfo.bufferName.empty()
-                            ? bufferInfo.dataStorageSize
-                            : thisBufferComponent->getComponentStorageByteByName(bufferInfo.bufferName);
-                        vertexCount = inferElementCountFromStorageBytes(storageBytes, thisBufferComponent->getComponentElementStorageBytes(), "vertex");
-                    }
-                }
-                else if (thisBufferComponent->mBufferComponentName == mIndexComponentName)
-                {
-                    entityInfo.firstIndex = componentIndex;
-                    if (indexCount == 0)
-                    {
-                        const uint64_t storageBytes = bufferInfo.bufferName.empty()
-                            ? bufferInfo.dataStorageSize
-                            : thisBufferComponent->getComponentStorageByteByName(bufferInfo.bufferName);
-                        indexCount = inferElementCountFromStorageBytes(storageBytes, thisBufferComponent->getComponentElementStorageBytes(), "index");
-                    }
-                }
-            }
-
-            for (const auto &textureInfo : info.textureInfos)
-            {
-                auto thisTextureComponent = getTextureComponentByHandle(textureInfo.textureComponentHandle);
-                thisTextureComponent->alloc(entity, textureInfo);
-            }
-
-            entityInfo.indexCount = indexCount;
-            entityInfo.vertexCount = vertexCount;
-            entityInfo.instanceCount = info.instanceCount;
-            entityInfo.entityVersion = getPreviousEntityVersion(mRenderEntityInfos, entity) + 1;
-
-            mRenderEntityInfoBuffer->reserveGPUBytes((entity + 1) * sizeof(RenderEntityInfo));
-
-            cmdParamsOffset = mRenderEntityCMDParamsFreeList.allocIndex(info.instanceCount);
-            cmdParamsAllocated = true;
-            mRenderEntityCMDParamsInfos.resize(cmdParamsOffset + info.instanceCount - 1);
-
-            entityInfo.cmdParamsOffset = cmdParamsOffset;
-            entityInfo.globalInstanceBase = cmdParamsOffset;
-            eastl::vector<RenderEntityCMDParam> cmdParams(info.instanceCount);
-            for (uint32_t i = 0; i < info.instanceCount; ++i)
-            {
-                cmdParams[i].entity = entity;
-                cmdParams[i].instanceIndex = i;
-            }
-            mRenderEntityCMDParamsInfos.writeRange(cmdParamsOffset, cmdParams.data(), cmdParams.size());
-            mRenderEntityCMDParamsBuffer->reserveGPUBytes((cmdParamsOffset + info.instanceCount) * sizeof(RenderEntityCMDParam));
-            atomic_update_max(mMaxCMDParamsCounter, uint32_t(cmdParamsOffset + info.instanceCount));
-
-            mRenderEntityInfos.write(entity, entityInfo);
-            GVMLogTrace(
-                mLogger,
-                RenderSetLogCategory,
-                "event=render_set_alloc entity={} instance_count={} vertex_count={} index_count={}",
-                entity,
-                info.instanceCount,
-                vertexCount,
-                indexCount);
-            return entity;
+            getTextureComponentByHandleUnlocked(textureInfo.textureComponentHandle)->alloc(entity, textureInfo);
         }
-        catch (...)
-        {
-            cleanComponentsUnlocked(entity);
-            if (cmdParamsAllocated)
-            {
-                mRenderEntityCMDParamsInfos.fillRange({}, cmdParamsOffset, info.instanceCount);
-                mRenderEntityCMDParamsFreeList.collectIndex(cmdParamsOffset, info.instanceCount);
-            }
-            mRenderEntityInfos.write(entity, {});
-            mEntityFreeList.collectIndex(entity, 1);
-            throw;
-        }
+        entityInfo.indexCount = indexCount;
+        entityInfo.vertexCount = vertexCount;
+        entityInfo.instanceCount = info.instanceCount;
+        const uint32_t nextVersion = getPreviousEntityVersion(mRenderEntityInfos, entity) + 1u;
+        entityInfo.entityVersion = (nextVersion == RenderComponentNullIndex) ? 1u : nextVersion;
+        mRenderEntityInfoBuffer->reserveGPUBytes((entity + 1u) * sizeof(RenderEntityInfo));
+        allocEntityCmdParamsUnlocked(entity, info.instanceCount, entityInfo);
+        mRenderEntityInfos.write(entity, entityInfo);
+        return entity;
     }
 
-    bool RenderSet::check(RenderEntityIndex entity)
+    RenderSetEncoderAllocResult RenderSet::allocForEncoder(const RenderSetAllocInfo &info, StagingLinearAllocator &staging)
+    {
+        std::lock_guard dataLock(mCommandMTX);
+        RenderSetEncoderAllocResult result;
+        result.entity = allocInternalUnlocked(info);
+        result.bufferCopyOffsets.resize(info.bufferInfos.size(), 0u);
+        result.componentIndexCopies.reserve(info.bufferInfos.size() + info.textureInfos.size());
+
+        for (size_t i = 0u; i < info.bufferInfos.size(); ++i)
+        {
+            const auto &bufferInfo = info.bufferInfos[i];
+            auto component = getBufferComponentByHandleUnlocked(bufferInfo.bufferComponentHandle);
+            if (bufferInfo.value != nullptr && bufferInfo.dataStorageSize > 0u)
+            {
+                result.bufferCopyOffsets[i] = component->getDataBufferCopyOffset(result.entity, 0u);
+            }
+            result.componentIndexCopies.emplace_back(
+                bufferInfo.bufferComponentHandle,
+                component->getComponentIndexAllocInfo(result.entity, staging));
+        }
+        for (const auto &texInfo : info.textureInfos)
+        {
+            auto component = getTextureComponentByHandleUnlocked(texInfo.textureComponentHandle);
+            for (const auto &srcTexture : texInfo.textures)
+            {
+                if (srcTexture.data != nullptr)
+                {
+                    result.resolvedUploadTextures.push_back(component->getTextureByName(srcTexture.textureName));
+                }
+            }
+            result.componentIndexCopies.emplace_back(
+                texInfo.textureComponentHandle,
+                component->getComponentIndexAllocInfo(result.entity, staging));
+        }
+        if (mRenderEntityInfos.contains(result.entity))
+        {
+            result.entityInfoCopy = stageEntityInfoCopy(result.entity, mRenderEntityInfos.read(result.entity), staging);
+        }
+        result.cmdParamsCopy = stageEntityCmdParamsCopyUnlocked(result.entity, staging, false);
+        return result;
+    }
+
+    uint64_t RenderSet::resolveBufferUpdateOffset(
+        RenderEntityIndex entity,
+        RenderComponentHandle componentHandle,
+        uint64_t dataStorageSize,
+        uint32_t instanceStartIndex,
+        uint32_t instanceCount) const
+    {
+        std::lock_guard dataLock(mCommandMTX);
+        GVM_REQUIRE(!mDestroyed.load(std::memory_order_acquire), "RenderSet has been destroyed.");
+        GVM_REQUIRE(checkUnlocked(entity), "RenderSet BufferComponent update requires a live entity.");
+        auto component = getBufferComponentByHandleUnlocked(componentHandle);
+        return component->validateAndResolveUpdateOffset(entity, dataStorageSize, instanceStartIndex, instanceCount);
+    }
+
+    bool RenderSet::checkUnlocked(RenderEntityIndex entity) const
+    {
+        return mRenderEntityInfos.contains(entity) && isRenderEntityAlive(mRenderEntityInfos.read(entity));
+    }
+
+    bool RenderSet::isEntityLiveAtVersionUnlocked(RenderEntityIndex entity, uint32_t expectedVersion) const
+    {
+        if (!mRenderEntityInfos.contains(entity))
+        {
+            return false;
+        }
+        const RenderEntityInfo info = mRenderEntityInfos.read(entity);
+        return isRenderEntityAlive(info) && info.entityVersion == expectedVersion;
+    }
+
+    bool RenderSet::tryGetLiveEntityVersion(RenderEntityIndex entity, uint32_t &outVersion) const
     {
         std::lock_guard dataLock(mCommandMTX);
         if (!mRenderEntityInfos.contains(entity))
         {
             return false;
         }
-        return isRenderEntityAlive(mRenderEntityInfos.read(entity));
-    }
-
-    void RenderSet::cleanComponentsUnlocked(RenderEntityIndex entity)
-    {
-        for (auto &[name, component] : mComponentMap)
+        const RenderEntityInfo info = mRenderEntityInfos.read(entity);
+        if (!isRenderEntityAlive(info))
         {
-            component->remove(entity);
+            return false;
         }
+        outVersion = info.entityVersion;
+        return true;
     }
 
-    void RenderSet::cleanComponents(RenderEntityIndex entity)
+    bool RenderSet::check(RenderEntityIndex entity)
     {
         std::lock_guard dataLock(mCommandMTX);
-        cleanComponentsUnlocked(entity);
+        return checkUnlocked(entity);
     }
 
     void RenderSet::removeUnlocked(RenderEntityIndex entity, bool removeComponentAllocations)
@@ -618,288 +649,469 @@ namespace GVM::Core
         }
         if (removeComponentAllocations)
         {
-            cleanComponentsUnlocked(entity);
+            for (auto &component : mComponentsByIndex)
+            {
+                component->remove(entity);
+            }
         }
         mRenderEntityCMDParamsInfos.fillRange({}, entityInfo.cmdParamsOffset, entityInfo.instanceCount);
+        RenderEntityInfo deadInfo{};
+        deadInfo.entityVersion = entityInfo.entityVersion;
+        mRenderEntityInfos.write(entity, deadInfo);
         mRenderEntityCMDParamsFreeList.collectIndex(entityInfo.cmdParamsOffset, entityInfo.instanceCount);
-        mRenderEntityInfos.write(entity, {});
         mEntityFreeList.collectIndex(entity, 1);
     }
 
-    void RenderSet::remove(RenderEntityIndex entity)
+    void RenderSet::removeLiveEntityUnlocked(RenderEntityIndex entity)
     {
-        std::lock_guard dataLock(mCommandMTX);
-        removeUnlocked(entity, true);
+        if (checkUnlocked(entity))
+        {
+            removeUnlocked(entity, true);
+        }
     }
 
     void RenderSet::executeCommand(const AbstractRenderSetCommandEncoder &command)
     {
+        GVM_REQUIRE(command != nullptr, "RenderSet::executeCommand requires a non-null encoder.");
+        GVM_REQUIRE(!mDestroyed.load(std::memory_order_acquire), "RenderSet has been destroyed.");
         auto realCommand = eastl::static_pointer_cast<RenderSetCommandEncoderImpl>(command);
+        GVM_REQUIRE(realCommand->getRenderSet() == this,
+            "RenderSet::executeCommand received an encoder belonging to a different RenderSet.");
+        realCommand->markSubmitted();
         realCommand->processInUserThread();
-        eastl::vector<RenderSetCommandEncoder> gcEncoders;
-        {
-            std::lock_guard<std::mutex> lock(mQueueMTX);
-
-            mCMDQueue.push(realCommand);
-
-            while (!mCMDGCQueue.empty())
-            {
-                gcEncoders.emplace_back(mCMDGCQueue.front());
-                mCMDGCQueue.pop();
-            }
-        }
-        for (const auto &gcEncoder : gcEncoders)
-        {
-            gcEncoder->destroy();
-        }
+        std::lock_guard<std::mutex> lock(mQueueMTX);
+        GVM_REQUIRE(!mDestroyed.load(std::memory_order_acquire), "RenderSet has been destroyed.");
+        mCMDQueue.push_back(realCommand);
     }
 
     AbstractRenderSetCommandEncoder RenderSet::createEncoder()
     {
+        GVM_REQUIRE(!mDestroyed.load(std::memory_order_acquire), "RenderSet has been destroyed.");
         auto cmd = eastl::make_shared<RenderSetCommandEncoderImpl>();
-        cmd->create(this->mDevice, this);
+        cmd->create(mDevice, this);
         return cmd;
+    }
+
+    void RenderSet::retainLiveEncoder() noexcept
+    {
+        mLiveEncoderCount.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    void RenderSet::releaseLiveEncoder() noexcept
+    {
+        const uint32_t previous = mLiveEncoderCount.fetch_sub(1u, std::memory_order_acq_rel);
+        GVM_REQUIRE(previous > 0u, "RenderSet live encoder counter underflow.");
     }
 
     bool RenderSet::checkComponentResourceName(RenderComponentHandle handle, const eastl::string &name)
     {
-        return getComponentByHandle(handle)->check(name);
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        return getComponentByHandleUnlocked(handle)->check(name);
     }
-
 
     eastl::intrusive_ptr<BufferComponent> RenderSet::getBufferComponentByName(const eastl::string &name) const
     {
-        return eastl::static_pointer_cast<BufferComponent>(mComponentMap.at(name));
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        return castRenderComponent<BufferComponent, RenderComponentType::BufferComponent>(
+            findComponentByName(mComponentMap, name), "RenderSet component is not a BufferComponent.");
     }
 
     eastl::intrusive_ptr<BufferComponent> RenderSet::getBufferComponentByHandle(RenderComponentHandle handle) const
     {
-        return getBufferComponentByName(mComponentNameList.at(getComponentNameIndex(handle, mComponentNameList.size())));
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        return getBufferComponentByHandleUnlocked(handle);
     }
 
     eastl::intrusive_ptr<TextureComponent> RenderSet::getTextureComponentByName(const eastl::string &name) const
     {
-        return eastl::static_pointer_cast<TextureComponent>(mComponentMap.at(name));
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        return castRenderComponent<TextureComponent, RenderComponentType::TextureComponent>(
+            findComponentByName(mComponentMap, name), "RenderSet component is not a TextureComponent.");
     }
 
     eastl::intrusive_ptr<TextureComponent> RenderSet::getTextureComponentByHandle(RenderComponentHandle handle) const
     {
-        return getTextureComponentByName(mComponentNameList.at(getComponentNameIndex(handle, mComponentNameList.size())));
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        return getTextureComponentByHandleUnlocked(handle);
     }
 
-    eastl::intrusive_ptr<IRenderComponent> RenderSet::getComponentByName(const eastl::string &name) const
+    eastl::intrusive_ptr<IRenderComponent> RenderSet::getComponentByHandleUnlocked(RenderComponentHandle handle) const
     {
-        return mComponentMap.at(name);
+        return mComponentsByIndex[getComponentNameIndex(handle, mComponentsByIndex.size())];
+    }
+
+    eastl::intrusive_ptr<BufferComponent> RenderSet::getBufferComponentByHandleUnlocked(RenderComponentHandle handle) const
+    {
+        return castRenderComponent<BufferComponent, RenderComponentType::BufferComponent>(
+            getComponentByHandleUnlocked(handle), "RenderSet component is not a BufferComponent.");
+    }
+
+    eastl::intrusive_ptr<TextureComponent> RenderSet::getTextureComponentByHandleUnlocked(RenderComponentHandle handle) const
+    {
+        return castRenderComponent<TextureComponent, RenderComponentType::TextureComponent>(
+            getComponentByHandleUnlocked(handle), "RenderSet component is not a TextureComponent.");
     }
 
     eastl::intrusive_ptr<IRenderComponent> RenderSet::getComponentByHandle(RenderComponentHandle handle) const
     {
-        return getComponentByName(mComponentNameList.at(getComponentNameIndex(handle, mComponentNameList.size())));
-    }
-
-    eastl::string RenderSet::getVertexComponentName() const
-    {
-        return this->mVertexComponentName;
-    }
-
-    eastl::string RenderSet::getIndexComponentName() const
-    {
-        return this->mIndexComponentName;
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        return getComponentByHandleUnlocked(handle);
     }
 
     GVM::RHI::BindGroup RenderSet::getBindGroup()
     {
         std::lock_guard dataLock(mCommandMTX);
+        if (!mDestroyed && mDevice != nullptr && (mBindGroup == nullptr || hasGenerationChangesUnlocked()))
+        {
+            updateBindGroup();
+            recordGenerationSnapshotUnlocked();
+        }
         return mBindGroup;
     }
 
     GVM::RHI::BindGroupLayout RenderSet::getBindGroupLayout() const
     {
         std::lock_guard dataLock(mCommandMTX);
+        ensureBindGroupLayoutUnlocked();
         return mBindGroupLayout;
     }
 
-    GVM::RHI::Buffer RenderSet::getVertexBuffer()
+    GVM::RHI::Buffer RenderSet::getVertexBuffer() const
     {
-        std::lock_guard lock(mCommandMTX);
-        return eastl::static_pointer_cast<BufferComponent>(mComponentMap.at(mVertexComponentName))->getDataBuffer();
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        if (mDestroyed || mVertexComponentIndex >= mComponentsByIndex.size())
+        {
+            return {};
+        }
+        return mComponentsByIndex[mVertexComponentIndex]->getDataBuffer();
     }
 
-    GVM::RHI::Buffer RenderSet::getIndexBuffer()
+    GVM::RHI::Buffer RenderSet::getIndexBuffer() const
     {
-        std::lock_guard lock(mCommandMTX);
-        return eastl::static_pointer_cast<BufferComponent>(mComponentMap.at(mIndexComponentName))->getDataBuffer();
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        if (mDestroyed || mIndexComponentIndex >= mComponentsByIndex.size())
+        {
+            return {};
+        }
+        return mComponentsByIndex[mIndexComponentIndex]->getDataBuffer();
     }
 
-    GVM::RHI::Buffer RenderSet::getRenderEntityInfoBuffer()
+    GVM::RHI::Buffer RenderSet::getAccessBoundsBuffer() const
     {
-        return mRenderEntityInfoBuffer != nullptr ? mRenderEntityInfoBuffer->gpuBuffer() : GVM::RHI::Buffer{};
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        return !mDestroyed ? mAccessBoundDataBuffer : GVM::RHI::Buffer{};
     }
 
-    GVM::RHI::Buffer RenderSet::getRenderEntityCMDParamsBuffer()
+    GVM::RHI::Buffer RenderSet::getRenderEntityInfoBufferUnlocked() const
     {
-        return mRenderEntityCMDParamsBuffer != nullptr ? mRenderEntityCMDParamsBuffer->gpuBuffer() : GVM::RHI::Buffer{};
+        return (!mDestroyed && mRenderEntityInfoBuffer != nullptr) ? mRenderEntityInfoBuffer->gpuBuffer() : GVM::RHI::Buffer{};
     }
 
+    GVM::RHI::Buffer RenderSet::getRenderEntityCMDParamsBufferUnlocked() const
+    {
+        return (!mDestroyed && mRenderEntityCMDParamsBuffer != nullptr) ? mRenderEntityCMDParamsBuffer->gpuBuffer() : GVM::RHI::Buffer{};
+    }
 
-    uint64_t RenderSet::getCMDParamsCount()
+    GVM::RHI::Buffer RenderSet::getRenderEntityInfoBuffer() const
+    {
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        return getRenderEntityInfoBufferUnlocked();
+    }
+
+    GVM::RHI::Buffer RenderSet::getRenderEntityCMDParamsBuffer() const
+    {
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        return getRenderEntityCMDParamsBufferUnlocked();
+    }
+
+    GVM::RHI::TextureView RenderSet::getComponentTextureViewByIndex(size_t componentIndex, size_t slotIndex) const
+    {
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        if (mDestroyed || componentIndex >= mComponentsByIndex.size())
+        {
+            return {};
+        }
+        return mComponentsByIndex[componentIndex]->getTextureViewAtSlot(slotIndex);
+    }
+
+    eastl::shared_ptr<const Private::RenderSetViewData> RenderSet::createViewData() const
+    {
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        if (mDestroyed)
+        {
+            auto invalidView = eastl::make_shared<Private::RenderSetViewData>();
+            invalidView->device = mDevice;
+            invalidView->ownerAlive = mAliveFlag;
+            return invalidView;
+        }
+        return mPublishedView != nullptr ? mPublishedView : buildViewDataUnlocked(0u);
+    }
+
+    RenderEntityInfo RenderSet::readEntityInfo(RenderEntityIndex entity) const
+    {
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        return mRenderEntityInfos.read(entity);
+    }
+
+    RenderEntityCMDParam RenderSet::readCMDParam(uint32_t cmdParamIndex) const
+    {
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        return mRenderEntityCMDParamsInfos.read(cmdParamIndex);
+    }
+
+    uint64_t RenderSet::getRenderEntityInfoBufferGeneration() const
+    {
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        return mRenderEntityInfoBuffer != nullptr ? mRenderEntityInfoBuffer->generation() : 0u;
+    }
+
+    uint64_t RenderSet::getRenderEntityCMDParamsBufferGeneration() const
+    {
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        return mRenderEntityCMDParamsBuffer != nullptr ? mRenderEntityCMDParamsBuffer->generation() : 0u;
+    }
+
+    uint64_t RenderSet::getCMDParamsCount() const
     {
         return mMaxCMDParamsCounterThreadSafe.load(std::memory_order_relaxed);
     }
 
-
     GVM::RHI::IndexFormat RenderSet::getIndexFormat() const
     {
-        return GVM::RHI::IndexFormat::Uint32;
+        return mIndexFormat;
     }
 
-    int RenderSet::getMaxEntityCount()
+    int RenderSet::getMaxEntityCount() const
     {
         return static_cast<int>(mMaxEntityCounter.load(std::memory_order_relaxed));
     }
 
-    void RenderSet::update()
+    void RenderSet::appendValidatedRemoveTasksUnlocked(
+        const eastl::unordered_set<RenderEntityIndex> &validatedRemoves,
+        eastl::vector<ComputePassTaskDescriptor> &computeTasks)
     {
-        eastl::queue<RenderSetCommandEncoder> localCMDQueue;
-
+        if (validatedRemoves.empty())
         {
-            std::lock_guard<std::mutex> queueLock(mQueueMTX);
-            localCMDQueue.swap(mCMDQueue);
+            return;
         }
-        GVMCpuProbeScopeDetail(
-            mLogger,
-            RenderSetLogCategory,
-            "RenderSet::update",
-            "queued_commands={} component_count={}",
-            localCMDQueue.size(),
-            mComponentMap.size());
+        StagingLinearAllocator removeStaging;
+        RenderComponentBatchedCopyCommand entityInfoRemoves;
+        RenderComponentBatchedCopyCommand cmdParamsRemoves;
+        const size_t componentCount = mComponentsByIndex.size();
+        eastl::vector<RenderComponentBatchedCopyCommand> componentIndexRemoves(componentCount);
 
-        for (auto &[name, component] : mComponentMap)
+        auto recordCopy = [](const RenderComponentIndexCopyInfo &copyInfo, RenderComponentBatchedCopyCommand &batch)
         {
-            component->update();
-        }
-        const uint32_t requiredCMDParamsCount = mMaxCMDParamsCounter.load(std::memory_order_relaxed);
-        mRenderEntityCMDParamsBuffer->reserveGPUBytes(uint64_t(requiredCMDParamsCount) * sizeof(RenderEntityCMDParam));
-        const uint64_t previousEntityInfoBytes = mRenderEntityInfoBuffer->gpuCapacityBytes();
-        const uint64_t previousCMDParamsBytes = mRenderEntityCMDParamsBuffer->gpuCapacityBytes();
-        mRenderEntityInfoBuffer->commitStorage();
-        mRenderEntityCMDParamsBuffer->commitStorage();
-        fillNewGPUVectorBytes(mDevice, *mRenderEntityInfoBuffer, previousEntityInfoBytes, 0u);
-        fillNewGPUVectorBytes(mDevice, *mRenderEntityCMDParamsBuffer, previousCMDParamsBytes, /* Every byte is set to 0xFF so the resulting 32-bit value equals RenderComponentNullIndex. */ 0xFFu);
-        updateRenderSetAccessBoundData();
-
-        eastl::vector<RenderSetCommandEncoder> processedCMDs;
-        uint32_t publishableCMDParamsCount = mMaxCMDParamsCounterThreadSafe.load(std::memory_order_relaxed);
-        while (!localCMDQueue.empty())
-        {
-            RenderSetCommandEncoder cmd = localCMDQueue.front();
-            cmd->processInternal();
-            const uint32_t commandPublishableCMDParamsCount = cmd->getPublishableCMDParamsCount();
-            if (publishableCMDParamsCount < commandPublishableCMDParamsCount)
+            if (copyInfo.size != 0u)
             {
-                publishableCMDParamsCount = commandPublishableCMDParamsCount;
+                batch.add(copyInfo.CPUDataSrcOffset, copyInfo.GPUBufferDstOffset, copyInfo.size);
             }
-            processedCMDs.push_back(cmd);
-            localCMDQueue.pop();
-        }
-        mMaxCMDParamsCounterThreadSafe.store(publishableCMDParamsCount, std::memory_order_relaxed);
+        };
 
-        if (!processedCMDs.empty())
+        const RenderEntityInfo deadEntityInfo = makeGpuDeadRenderEntityInfo();
+        for (RenderEntityIndex entity : validatedRemoves)
         {
-            std::lock_guard<std::mutex> queueLock(mQueueMTX);
-            for (auto &cmd : processedCMDs)
+            recordCopy(stageEntityInfoCopy(entity, deadEntityInfo, removeStaging), entityInfoRemoves);
+            recordCopy(stageEntityCmdParamsCopyUnlocked(entity, removeStaging, true), cmdParamsRemoves);
+            for (size_t componentIndex = 0u; componentIndex < componentCount; ++componentIndex)
             {
-                mCMDGCQueue.emplace(cmd);
+                recordCopy(
+                    mComponentsByIndex[componentIndex]->getComponentIndexRemoveInfo(entity, removeStaging),
+                    componentIndexRemoves[componentIndex]);
             }
         }
-
-        bool needUpdate = false;
+        if (removeStaging.empty())
         {
-            std::lock_guard<std::mutex> dataLock(mCommandMTX);
-            for (const auto &[name, component] : mComponentMap)
-            {
-                const auto &previousGenerationInfo = mComponentResourceGenerationInfo.at(name);
-                const auto generation = component->getBindGroupGeneration();
-                const uint64_t componentIndexGeneration = generation.componentIndex;
-                const uint64_t resourceGeneration = generation.resource;
-                if ((componentIndexGeneration != previousGenerationInfo.componentIndex) || (resourceGeneration != previousGenerationInfo.resource))
-                {
-                    needUpdate = true;
-                    break;
-                }
-            }
-            if ((mRenderEntityInfoBuffer != nullptr ? mRenderEntityInfoBuffer->generation() : 0u) != mRenderEntityInfoBufferGenerationCount)
-            {
-                needUpdate = true;
-            }
-            if ((mRenderEntityCMDParamsBuffer != nullptr ? mRenderEntityCMDParamsBuffer->generation() : 0u) != mRenderEntityCMDParamsBufferGenerationCount)
-            {
-                needUpdate = true;
-            }
-            if (needUpdate)
-            {
-                updateBindGroup();
-                for (const auto &[name, component] : mComponentMap)
-                {
-                    const auto generation = component->getBindGroupGeneration();
-                    mComponentResourceGenerationInfo.at(name) = RenderComponentResourceGenerationInfo{.resource = generation.resource, .componentIndex = generation.componentIndex};
-                }
-                mRenderEntityInfoBufferGenerationCount = mRenderEntityInfoBuffer != nullptr ? mRenderEntityInfoBuffer->generation() : 0u;
-                mRenderEntityCMDParamsBufferGenerationCount = mRenderEntityCMDParamsBuffer != nullptr ? mRenderEntityCMDParamsBuffer->generation() : 0u;
-                GVMLogDebug(mLogger, RenderSetLogCategory, "event=render_set_update_refreshed_bind_group name=\"{}\"", mRenderSetName.c_str());
-            }
+            return;
         }
+        const GVM::RHI::Buffer stagingBuffer = RenderSetUpdateDetail::createMappedStorageBuffer(
+            mDevice, mRenderSetName + "_RemoveStaging", removeStaging.data(), removeStaging.size());
+
+        auto appendBatch = [&](RenderComponentBatchedCopyCommand &batch, const GVM::RHI::Buffer &dstBuffer)
+        {
+            if (batch.isEmpty() || dstBuffer.isNull())
+            {
+                return;
+            }
+            batch.create(mDevice);
+            computeTasks.push_back(RenderSetUpdateDetail::makeMultiRegionCopyComputeTask(
+                stagingBuffer, dstBuffer, batch.gpuBuffer(), batch.regionCount(), batch.totalBytes));
+        };
+
+        for (size_t componentIndex = 0u; componentIndex < componentCount; ++componentIndex)
+        {
+            appendBatch(componentIndexRemoves[componentIndex], mComponentsByIndex[componentIndex]->getComponentIndexBuffer());
+        }
+        appendBatch(entityInfoRemoves, getRenderEntityInfoBufferUnlocked());
+        appendBatch(cmdParamsRemoves, getRenderEntityCMDParamsBufferUnlocked());
     }
 
-    void RenderSet::destroy()
+    RenderSetUpdateData RenderSet::prepareUpdateData()
     {
-        GVMCpuProbeScopeDetail(
-            mLogger,
-            RenderSetLogCategory,
-            "RenderSet::destroy",
-            "name={} component_count={}",
-            mRenderSetName.c_str(),
-            mComponentMap.size());
-        GVMLogInfo(mLogger, RenderSetLogCategory, "event=render_set_destroy_begin name=\"{}\"", mRenderSetName.c_str());
+        GVM_REQUIRE(!mDestroyed.load(std::memory_order_acquire) && mDevice != nullptr, "RenderSet has been destroyed.");
 
-        eastl::vector<RenderSetCommandEncoder> pendingEncoders;
+        RenderSetUpdateData out;
+        eastl::vector<RenderSetCommandEncoder> stagedEncoders;
         {
-            std::lock_guard<std::mutex> queueLock(mQueueMTX);
-            while (!mCMDQueue.empty())
+            std::lock_guard<std::mutex> dataLock(mCommandMTX);
+            GVM_REQUIRE(!mDestroyed.load(std::memory_order_acquire), "RenderSet has been destroyed.");
             {
-                pendingEncoders.push_back(mCMDQueue.front());
-                mCMDQueue.pop();
+                std::lock_guard<std::mutex> queueLock(mQueueMTX);
+                stagedEncoders.swap(mCMDQueue);
             }
-            while (!mCMDGCQueue.empty())
+            GVMCpuProbeScopeDetail(
+                mLogger, RenderSetLogCategory, "RenderSet::prepareUpdateData",
+                "queued_commands={} component_count={}", stagedEncoders.size(), mComponentMap.size());
+
+            if (stagedEncoders.empty() && !mAccessBoundDataBuffer.isNull())
             {
-                pendingEncoders.push_back(mCMDGCQueue.front());
-                mCMDGCQueue.pop();
+                if (mPublishedView == nullptr)
+                {
+                    mPublishedView = buildViewDataUnlocked(0u);
+                }
+                out.viewData = mPublishedView;
+                return out;
             }
+
+            eastl::unordered_set<RenderEntityIndex> validatedRemoves;
+            for (const RenderSetCommandEncoder &encoder : stagedEncoders)
+            {
+                if (encoder == nullptr)
+                {
+                    continue;
+                }
+                for (const auto &[entity, expectedVersion] : encoder->getPendingRemoves())
+                {
+                    if (isEntityLiveAtVersionUnlocked(entity, expectedVersion))
+                    {
+                        validatedRemoves.insert(entity);
+                    }
+                }
+            }
+
+            // Expand backing GPU buffers in place before staging encoder and remove copy tasks.
+            const uint32_t requiredCMDParamsCount = mMaxCMDParamsCounter.load(std::memory_order_relaxed);
+            mRenderEntityCMDParamsBuffer->reserveGPUBytes(uint64_t(requiredCMDParamsCount) * sizeof(RenderEntityCMDParam));
+            for (auto &component : mComponentsByIndex)
+            {
+                component->expandStorage(mDevice, mPatternBuffer, out.computeTasks);
+            }
+            RenderSetUpdateDetail::expandGPUVectorForCompute(mDevice, mPatternBuffer, mRenderEntityInfoBuffer.get(), true, 0u, out.computeTasks);
+            RenderSetUpdateDetail::expandGPUVectorForCompute(mDevice, mPatternBuffer, mRenderEntityCMDParamsBuffer.get(), true, 0xFFu, out.computeTasks);
+
+            // Append staged encoder buffer/texture tasks and zero-fill tasks for validated removals.
+            uint32_t publishableCMDParamsCount = mMaxCMDParamsCounterThreadSafe.load(std::memory_order_relaxed);
+            for (const RenderSetCommandEncoder &encoder : stagedEncoders)
+            {
+                if (encoder != nullptr)
+                {
+                    encoder->appendUpdateTasksUnlocked(out.computeTasks, out.blitTasks);
+                    publishableCMDParamsCount = eastl::max(publishableCMDParamsCount, encoder->getPublishableCMDParamsCount());
+                }
+            }
+            appendValidatedRemoveTasksUnlocked(validatedRemoves, out.computeTasks);
+
+            // Apply CPU removals, then sync bindless handle tables and access bounds to match final state.
+            for (RenderEntityIndex entity : validatedRemoves)
+            {
+                removeLiveEntityUnlocked(entity);
+            }
+            for (auto &component : mComponentsByIndex)
+            {
+                component->syncBindlessTable(mDevice, out.computeTasks);
+            }
+            const eastl::vector<RenderSetAccessBoundData> accessBounds = buildAccessBoundDataUnlocked();
+            if (mAccessBoundDataBuffer.isNull() || accessBounds != mLastPublishedAccessBounds)
+            {
+                mAccessBoundDataBuffer = RenderSetUpdateDetail::createStorageTableBuffer(
+                    mDevice,
+                    mRenderSetName + "_AccessBoundData_GEN_" + eastl::to_string(mAccessBoundGeneration + 1u),
+                    accessBounds.size() * sizeof(RenderSetAccessBoundData),
+                    sizeof(RenderSetAccessBoundData));
+                mLastPublishedAccessBounds = accessBounds;
+                ++mAccessBoundGeneration;
+                RenderSetUpdateDetail::appendComputeUploadBytesTask(
+                    mDevice,
+                    mRenderSetName + "_AccessBoundDataStaging",
+                    mLastPublishedAccessBounds.data(),
+                    mLastPublishedAccessBounds.size() * sizeof(RenderSetAccessBoundData),
+                    mAccessBoundDataBuffer,
+                    out.computeTasks);
+            }
+            if (mMaxCMDParamsCounterThreadSafe.load(std::memory_order_relaxed) < publishableCMDParamsCount)
+            {
+                mMaxCMDParamsCounterThreadSafe.store(publishableCMDParamsCount, std::memory_order_relaxed);
+            }
+            ++mViewGeneration;
+            mPublishedView = buildViewDataUnlocked(publishableCMDParamsCount);
+            out.viewData = mPublishedView;
         }
 
-        for (auto &encoder : pendingEncoders)
-        {
-            if (encoder)
-            {
-                encoder->destroy();
-            }
-        }
+        destroyEncoders(stagedEncoders);
+        return out;
+    }
 
-        std::lock_guard dataLock(mCommandMTX);
+    GVM::RHI::Submission RenderSet::update()
+    {
+        if (mDestroyed || mDevice == nullptr)
+        {
+            return {};
+        }
+        RenderSetUpdateData data = prepareUpdateData();
+        if (data.computeTasks.empty() && data.blitTasks.empty())
+        {
+            return {};
+        }
+        GVM::RHI::Queue queue = mDevice->getMainQueue();
+        GVM::RHI::CommandEncoder encoder = queue->createCommandEncoder();
+        if (!data.computeTasks.empty())
+        {
+            GVM::RHI::ComputePassEncoder compute = encoder->beginComputePass({.label = "RenderSetUpdate"});
+            for (const auto &task : data.computeTasks)
+            {
+                task.dispatchFn(compute);
+            }
+            compute->end();
+        }
+        if (!data.blitTasks.empty())
+        {
+            GVM::RHI::BlitPassEncoder blit = encoder->beginBlitPass({.label = "RenderSetTextureUpload"});
+            for (const auto &task : data.blitTasks)
+            {
+                task.blitFn(blit);
+            }
+            blit->end();
+        }
+        encoder->end();
+        return queue->submit({encoder}, {});
+    }
+
+    void RenderSet::resetStateUnlocked()
+    {
+        mDestroyed.store(true, std::memory_order_release);
+        if (mAliveFlag != nullptr)
+        {
+            mAliveFlag->store(false, std::memory_order_release);
+        }
+        mPublishedView.reset();
         for (auto &[name, component] : mComponentMap)
         {
+            (void)name;
             component->destroy();
         }
         mComponentMap.clear();
-        mComponentResourceGenerationInfo.clear();
+        mComponentsByIndex.clear();
+        mComponentGenerations.clear();
         mComponentNameList.clear();
+        mVertexComponentIndex = SIZE_MAX;
+        mIndexComponentIndex = SIZE_MAX;
         mBindGroup = nullptr;
         mBindGroupLayout = nullptr;
-        if (!mRenderSetAccessBoundDataBuffer.isNull())
-        {
-            mDevice->freeBuffer(mRenderSetAccessBoundDataBuffer);
-            mRenderSetAccessBoundDataBuffer.reset();
-        }
+        mAccessBoundDataBuffer.reset();
+        mPatternBuffer.reset();
+        mLastPublishedAccessBounds.clear();
+        mAccessBoundGeneration = 0u;
+        mRecordedAccessBoundGeneration = 0u;
         if (mRenderEntityCMDParamsBuffer != nullptr)
         {
             mRenderEntityCMDParamsBuffer->destroy();
@@ -912,13 +1124,56 @@ namespace GVM::Core
         }
         mRenderEntityInfos.clear();
         mRenderEntityCMDParamsInfos.clear();
+        mRenderEntityCMDParamsFreeList.reset();
+        mEntityFreeList.reset();
         mMaxEntityCounter.store(0, std::memory_order_relaxed);
         mMaxCMDParamsCounter.store(0, std::memory_order_relaxed);
         mMaxCMDParamsCounterThreadSafe.store(0, std::memory_order_relaxed);
         mRenderEntityInfoBufferGenerationCount = 0;
         mRenderEntityCMDParamsBufferGenerationCount = 0;
-        GVMLogInfo(mLogger, RenderSetLogCategory, "event=render_set_destroy_end");
-        mLogger = nullptr;
     }
 
+    void RenderSet::destroy()
+    {
+        eastl::vector<RenderSetCommandEncoder> pendingEncoders;
+        {
+            std::lock_guard<std::mutex> dataLock(mCommandMTX);
+            mDestroyed.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> queueLock(mQueueMTX);
+                pendingEncoders.swap(mCMDQueue);
+            }
+            resetStateUnlocked();
+            mLogger = nullptr;
+        }
+        destroyEncoders(pendingEncoders);
+        GVM_REQUIRE(mLiveEncoderCount.load(std::memory_order_acquire) == 0u,
+            "RenderSet::destroy called while unsubmitted RenderSetCommandEncoder instances are still alive.");
+    }
+
+    size_t RenderSet::getComponentCount() const
+    {
+        std::lock_guard<std::mutex> dataLock(mCommandMTX);
+        return mComponentNameList.size();
+    }
+
+    bool RenderSet::isDestroyed() const noexcept
+    {
+        return mDestroyed.load(std::memory_order_acquire);
+    }
+
+    GVM::RHI::Device RenderSet::getDevice() const noexcept
+    {
+        return mDevice;
+    }
+
+    RenderSetView<RenderSet> RenderSet::createView() const
+    {
+        return RenderSetView<RenderSet>(createViewData());
+    }
+
+    RenderSetUpdate<RenderSet> RenderSet::prepareUpdate()
+    {
+        return prepareUpdateTyped<RenderSet>();
+    }
 } // namespace GVM::Core

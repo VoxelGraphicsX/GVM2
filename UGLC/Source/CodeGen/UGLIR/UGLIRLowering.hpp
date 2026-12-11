@@ -1,13 +1,10 @@
 #pragma once
 
-#include <CodeGen/DiagnosticError.hpp>
+#include <CodeGen/Diagnostics.hpp>
 #include <CodeGen/UGLIR/UGLIRCore.hpp>
-#include <CodeGen/DiagnosticError.hpp>
 #include "UGLIRShaderRoots.hpp"
 
-#include <CodeGen/DiagnosticError.hpp>
 #include <string>
-#include <CodeGen/DiagnosticError.hpp>
 #include <vector>
 
 namespace clang

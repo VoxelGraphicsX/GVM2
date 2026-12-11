@@ -2,8 +2,6 @@
 #include "GSync.hpp"
 #include <GVMRHI/GVMRHI.hpp>
 #include "GReadback.hpp"
-#include <stdexcept>
-#include <string>
 #include <type_traits>
 namespace GVM::Core
 {
@@ -11,86 +9,62 @@ namespace GVM::Core
      * Records render, compute and blit passes onto one RHI queue and executes them together with the
      * buffer/texture transfer methods. Queued writes are hoisted ahead of every pass of the next
      * submit and execute in call order among themselves; queued reads resolve after that submission
-     * completes. If any pass-recording call throws, every pass recorded on this proxy since the last
-     * submit is discarded without being submitted, the proxy stays usable for further recording, and
-     * the original exception is rethrown.
+     * completes.
      */
-    class QueueProxyImpl final : public GVM::RHI::RefCountedObject
+    class GVM_CORE_API QueueProxyImpl final : public GVM::RHI::RefCountedObject
     {
     private:
         GVM::RHI::Queue mQueue;
         GVM::RHI::CommandEncoder mCommandEncoder;
         GVM::RHI::Logger mLogger;
 
+        /** Ensures mCommandEncoder is initialized on mQueue and returns it. */
+        GVM::RHI::CommandEncoder &ensureCommandEncoder();
+
         /** Ends and submits the pending command encoder, if one is currently recording. */
         void submitRecordedPasses();
 
-        /**
-         * Discards the pending command encoder without submitting it after a pass-recording call
-         * failed. Ends the still-open pass encoder first so no backend encoder stays open; errors
-         * raised while ending the failed pass are swallowed because the original exception is
-         * rethrown by the caller. The proxy remains usable for further recording.
-         */
-        template <class TPassEncoder>
-        void discardRecordedPasses(TPassEncoder &openPass) noexcept
+        /** Records a Swapchain fullscreen blit plus optional ordinary overlay tasks on mQueue. */
+        QueueProxyImpl *renderToSwapchainImpl(
+            const GVM::RHI::SwapchainQueryResult &swapchainResult,
+            GVM::RHI::Texture sourceTexture,
+            const GVM::RHI::RenderToSwapchainDescriptor &descriptor,
+            eastl::vector<RenderPassTaskDescriptor> renderPassTasks);
+
+        /** Applies label and optional timestamp/counter profiler writes to a pass descriptor and ensures mCommandEncoder. */
+        template <class TDesc>
+        GVM::RHI::CommandEncoder &preparePassDescriptor(
+            TDesc &descriptor,
+            const eastl::string &label,
+            const GVM::RHI::GpuTimestampFrameProfiler::Scope *timestampScope)
         {
-            if (openPass != nullptr)
+            descriptor.label = label;
+            if (timestampScope != nullptr)
             {
-                try
-                {
-                    openPass->end();
-                }
-                catch (...)
-                {
-                }
+                descriptor.timestampWrites = timestampScope->timestampWrites;
+                descriptor.counterWrites = timestampScope->counterWrites;
             }
-            mCommandEncoder = nullptr;
+            return ensureCommandEncoder();
         }
 
-        /**
-         * Records one render pass from task phases; a null timestampScope leaves timestamp and
-         * counter writes disabled. Any exception discards the pending encoder and is rethrown.
-         */
+        /** Records one render pass from variadic task phases with optional timestamp/counter scope. */
         template <typename T, class... Args>
             requires((... && Private::RenderPassPhase<Args>))
         QueueProxyImpl *renderPassImpl(const eastl::string &label, const T &framebuffer,
             const GVM::RHI::GpuTimestampFrameProfiler::Scope *timestampScope, Args &&...args)
         {
-            GVM::RHI::RenderPassEncoder renderpassEncoder;
-            try
-            {
-                if (mCommandEncoder == nullptr)
-                {
-                    mCommandEncoder = mQueue->createCommandEncoder();
-                }
-                auto renderpassDesp = framebuffer.getRenderPassDescriptor();
-                renderpassDesp.label = label;
-                if (timestampScope != nullptr)
-                {
-                    renderpassDesp.timestampWrites = timestampScope->timestampWrites;
-                    renderpassDesp.counterWrites = timestampScope->counterWrites;
-                }
-                const Private::RenderPassPhaseCounter phaseCounter = Private::resolveRenderPassPhaseCounter("QueueProxyImpl::renderPass", args...);
-                renderpassDesp.pixelLocal.enabled = phaseCounter.hasPixelLocalPhase;
-                renderpassDesp.pixelLocal.passCount = phaseCounter.phaseCount;
-                renderpassEncoder = mCommandEncoder->beginRenderPass(renderpassDesp);
-                Private::RenderPassPhaseState phaseState = {};
-                (Private::encodeRenderPassPhase(renderpassEncoder, phaseState, args), ...);
-                renderpassEncoder->end();
-                renderpassEncoder = nullptr;
-            }
-            catch (...)
-            {
-                discardRecordedPasses(renderpassEncoder);
-                throw;
-            }
+            const Private::RenderPassPhaseCounter phaseCounter = Private::resolveRenderPassPhaseCounter("QueueProxyImpl::renderPass", args...);
+            auto descriptor = framebuffer.getRenderPassDescriptor();
+            descriptor.pixelLocal.enabled = phaseCounter.hasPixelLocalPhase;
+            descriptor.pixelLocal.passCount = phaseCounter.phaseCount;
+            auto pass = preparePassDescriptor(descriptor, label, timestampScope)->beginRenderPass(descriptor);
+            Private::RenderPassPhaseState phaseState = {};
+            (Private::encodeRenderPassPhase(pass, phaseState, args), ...);
+            pass->end();
             return this;
         }
 
-        /**
-         * Records one render pass from a task range; a null timestampScope leaves timestamp and
-         * counter writes disabled. Any exception discards the pending encoder and is rethrown.
-         */
+        /** Records one render pass from an ordinary task range with optional timestamp/counter scope. */
         template <typename T>
         QueueProxyImpl *renderPassImpl(const eastl::string &label, const T &framebuffer,
             const GVM::RHI::GpuTimestampFrameProfiler::Scope *timestampScope,
@@ -100,112 +74,44 @@ namespace GVM::Core
             {
                 return this;
             }
-            GVM::RHI::RenderPassEncoder renderpassEncoder;
-            try
+            Private::validateOrdinaryRenderPassTaskRange(tasks, "QueueProxyImpl::renderPass");
+            auto descriptor = framebuffer.getRenderPassDescriptor();
+            auto pass = preparePassDescriptor(descriptor, label, timestampScope)->beginRenderPass(descriptor);
+            for (const auto &task : tasks)
             {
-                Private::validateOrdinaryRenderPassTaskRange(tasks, "QueueProxyImpl::renderPass");
-                if (mCommandEncoder == nullptr)
-                {
-                    mCommandEncoder = mQueue->createCommandEncoder();
-                }
-                auto renderpassDesp = framebuffer.getRenderPassDescriptor();
-                renderpassDesp.label = label;
-                if (timestampScope != nullptr)
-                {
-                    renderpassDesp.timestampWrites = timestampScope->timestampWrites;
-                    renderpassDesp.counterWrites = timestampScope->counterWrites;
-                }
-                renderpassEncoder = mCommandEncoder->beginRenderPass(renderpassDesp);
-                for (const auto &task : tasks)
-                {
-                    task.drawFn(renderpassEncoder);
-                }
-                renderpassEncoder->end();
-                renderpassEncoder = nullptr;
+                task.drawFn(pass);
             }
-            catch (...)
-            {
-                discardRecordedPasses(renderpassEncoder);
-                throw;
-            }
+            pass->end();
             return this;
         }
 
-        /**
-         * Records one compute pass from a task range; a null timestampScope leaves timestamp and
-         * counter writes disabled. Any exception discards the pending encoder and is rethrown.
-         */
+        /** Records one compute pass from a task range with optional timestamp/counter scope. */
         QueueProxyImpl *computePassImpl(const eastl::string &label,
             const GVM::RHI::GpuTimestampFrameProfiler::Scope *timestampScope,
             const Private::TaskArrayRange<ComputePassTaskDescriptor> auto &tasks)
         {
-            GVM::RHI::ComputePassEncoder computePassEncoder;
-            try
+            GVM::RHI::ComputePassDescriptor descriptor = {};
+            auto pass = preparePassDescriptor(descriptor, label, timestampScope)->beginComputePass(descriptor);
+            for (const auto &task : tasks)
             {
-                if (mCommandEncoder == nullptr)
-                {
-                    mCommandEncoder = mQueue->createCommandEncoder();
-                }
-
-                GVM::RHI::ComputePassDescriptor descriptor = {};
-                descriptor.label = label;
-                if (timestampScope != nullptr)
-                {
-                    descriptor.timestampWrites = timestampScope->timestampWrites;
-                    descriptor.counterWrites = timestampScope->counterWrites;
-                }
-                computePassEncoder = mCommandEncoder->beginComputePass(descriptor);
-                for (const auto &task : tasks)
-                {
-                    task.dispatchFn(computePassEncoder);
-                }
-                computePassEncoder->end();
-                computePassEncoder = nullptr;
+                task.dispatchFn(pass);
             }
-            catch (...)
-            {
-                discardRecordedPasses(computePassEncoder);
-                throw;
-            }
+            pass->end();
             return this;
         }
 
-        /**
-         * Records one blit pass from a task range; a null timestampScope leaves timestamp and
-         * counter writes disabled. Any exception discards the pending encoder and is rethrown.
-         */
+        /** Records one blit pass from a task range with optional timestamp/counter scope. */
         QueueProxyImpl *blitPassImpl(const eastl::string &label,
             const GVM::RHI::GpuTimestampFrameProfiler::Scope *timestampScope,
             const Private::TaskArrayRange<BlitPassTaskDescriptor> auto &tasks)
         {
-            GVM::RHI::BlitPassEncoder blitPassEncoder;
-            try
+            GVM::RHI::BlitPassDescriptor descriptor = {};
+            auto pass = preparePassDescriptor(descriptor, label, timestampScope)->beginBlitPass(descriptor);
+            for (const auto &task : tasks)
             {
-                if (mCommandEncoder == nullptr)
-                {
-                    mCommandEncoder = mQueue->createCommandEncoder();
-                }
-
-                GVM::RHI::BlitPassDescriptor descriptor = {};
-                descriptor.label = label;
-                if (timestampScope != nullptr)
-                {
-                    descriptor.timestampWrites = timestampScope->timestampWrites;
-                    descriptor.counterWrites = timestampScope->counterWrites;
-                }
-                blitPassEncoder = mCommandEncoder->beginBlitPass(descriptor);
-                for (const auto &task : tasks)
-                {
-                    task.blitFn(blitPassEncoder);
-                }
-                blitPassEncoder->end();
-                blitPassEncoder = nullptr;
+                task.blitFn(pass);
             }
-            catch (...)
-            {
-                discardRecordedPasses(blitPassEncoder);
-                throw;
-            }
+            pass->end();
             return this;
         }
 
@@ -237,13 +143,13 @@ namespace GVM::Core
         }
 
         template <class... Args>
-            requires((... && std::is_same_v<Args, ComputePassTaskDescriptor>))
+            requires((... && std::is_same_v<std::remove_cvref_t<Args>, ComputePassTaskDescriptor>))
         QueueProxyImpl *computePass(const eastl::string &label, Args &&...args)
         {
             return computePassImpl(label, nullptr, eastl::vector<ComputePassTaskDescriptor>{args...});
         }
         template <class... Args>
-            requires((... && std::is_same_v<Args, ComputePassTaskDescriptor>))
+            requires((... && std::is_same_v<std::remove_cvref_t<Args>, ComputePassTaskDescriptor>))
         QueueProxyImpl *computePass(const eastl::string &label, const GVM::RHI::GpuTimestampFrameProfiler::Scope &timestampScope, Args &&...args)
         {
             return computePassImpl(label, &timestampScope, eastl::vector<ComputePassTaskDescriptor>{args...});
@@ -251,28 +157,20 @@ namespace GVM::Core
 
         QueueProxyImpl *computePass(const eastl::string &label, const Private::TaskArrayRange<ComputePassTaskDescriptor> auto &tasks)
         {
-            if (tasks.empty())
-            {
-                return this;
-            }
-            return computePassImpl(label, nullptr, tasks);
+            return tasks.empty() ? this : computePassImpl(label, nullptr, tasks);
         }
         QueueProxyImpl *computePass(const eastl::string &label, const GVM::RHI::GpuTimestampFrameProfiler::Scope &timestampScope, const Private::TaskArrayRange<ComputePassTaskDescriptor> auto &tasks)
         {
-            if (tasks.empty())
-            {
-                return this;
-            }
-            return computePassImpl(label, &timestampScope, tasks);
+            return tasks.empty() ? this : computePassImpl(label, &timestampScope, tasks);
         }
         template <class... Args>
-            requires((... && std::is_same_v<Args, BlitPassTaskDescriptor>))
+            requires((... && std::is_same_v<std::remove_cvref_t<Args>, BlitPassTaskDescriptor>))
         QueueProxyImpl *blitPass(const eastl::string &label, Args &&...args)
         {
             return blitPassImpl(label, nullptr, eastl::vector<BlitPassTaskDescriptor>{args...});
         }
         template <class... Args>
-            requires((... && std::is_same_v<Args, BlitPassTaskDescriptor>))
+            requires((... && std::is_same_v<std::remove_cvref_t<Args>, BlitPassTaskDescriptor>))
         QueueProxyImpl *blitPass(const eastl::string &label, const GVM::RHI::GpuTimestampFrameProfiler::Scope &timestampScope, Args &&...args)
         {
             return blitPassImpl(label, &timestampScope, eastl::vector<BlitPassTaskDescriptor>{args...});
@@ -280,77 +178,28 @@ namespace GVM::Core
 
         QueueProxyImpl *blitPass(const eastl::string &label, const Private::TaskArrayRange<BlitPassTaskDescriptor> auto &tasks)
         {
-            if (tasks.empty())
-            {
-                return this;
-            }
-            return blitPassImpl(label, nullptr, tasks);
+            return tasks.empty() ? this : blitPassImpl(label, nullptr, tasks);
         }
         QueueProxyImpl *blitPass(const eastl::string &label, const GVM::RHI::GpuTimestampFrameProfiler::Scope &timestampScope, const Private::TaskArrayRange<BlitPassTaskDescriptor> auto &tasks)
         {
-            if (tasks.empty())
-            {
-                return this;
-            }
-            return blitPassImpl(label, &timestampScope, tasks);
+            return tasks.empty() ? this : blitPassImpl(label, &timestampScope, tasks);
         }
         template <class... Args>
-            requires((... && std::is_same_v<Args, RenderPassTaskDescriptor>))
+            requires((... && std::is_same_v<std::remove_cvref_t<Args>, RenderPassTaskDescriptor>))
         QueueProxyImpl *renderToSwapchain(const GVM::RHI::SwapchainQueryResult &swapchainResult,
                                           GVM::RHI::Texture sourceTexture,
                                           const GVM::RHI::RenderToSwapchainDescriptor &descriptor,
                                           Args &&...args)
         {
-            GVM::RHI::RenderPassEncoder renderPassEncoder;
-            try
-            {
-                if (swapchainResult.status != GVM::RHI::SwapchainNextTextureQueryStatus::Success || swapchainResult.texture.isNull())
-                {
-                    throw std::invalid_argument("QueueProxyImpl::renderToSwapchain requires a successful SwapchainQueryResult with a valid swapchain texture.");
-                }
-                if (sourceTexture.isNull())
-                {
-                    throw std::invalid_argument("QueueProxyImpl::renderToSwapchain requires a valid source texture.");
-                }
-
-                if (mCommandEncoder == nullptr)
-                {
-                    mCommandEncoder = mQueue->createCommandEncoder();
-                }
-
-                GVM::RHI::RenderPassDescriptor renderPassDescriptor = {};
-                renderPassDescriptor.label = "RenderToSwapchain";
-                renderPassDescriptor.colorAttachments.push_back({
-                    .view = swapchainResult.texture->createView(),
-                    .loadOp = GVM::RHI::LoadOp::Clear,
-                    .storeOp = GVM::RHI::StoreOp::Store,
-                    .clearValue = {0.0, 0.0, 0.0, 1.0},
-                });
-
-                eastl::vector<RenderPassTaskDescriptor> renderPassTasks = {args...};
-                Private::validateOrdinaryRenderPassTaskRange(renderPassTasks, "QueueProxyImpl::renderToSwapchain");
-
-                renderPassEncoder = mCommandEncoder->beginRenderPass(renderPassDescriptor);
-                renderPassEncoder->drawFullscreenTexture(sourceTexture, descriptor);
-                for (const auto &task : renderPassTasks)
-                {
-                    task.drawFn(renderPassEncoder);
-                }
-                renderPassEncoder->end();
-                renderPassEncoder = nullptr;
-            }
-            catch (...)
-            {
-                discardRecordedPasses(renderPassEncoder);
-                throw;
-            }
-            return this;
+            return renderToSwapchainImpl(
+                swapchainResult, eastl::move(sourceTexture), descriptor, eastl::vector<RenderPassTaskDescriptor>{args...});
         }
         template <class... Args>
-            requires((... && std::is_same_v<Args, RenderPassTaskDescriptor>))
+            requires((... && std::is_same_v<std::remove_cvref_t<Args>, RenderPassTaskDescriptor>))
         QueueProxyImpl *renderToSwapchain(const GVM::RHI::SwapchainQueryResult &swapchainResult, GVM::RHI::Texture sourceTexture, Args &&...args)
         {
-            return renderToSwapchain(swapchainResult, sourceTexture, GVM::RHI::RenderToSwapchainDescriptor{}, args...);
+            return renderToSwapchainImpl(
+                swapchainResult, eastl::move(sourceTexture), GVM::RHI::RenderToSwapchainDescriptor{}, eastl::vector<RenderPassTaskDescriptor>{args...});
         }
         /**
          * Queues an upload of `size` bytes into `buffer`. The write is hoisted ahead of every pass
@@ -417,9 +266,8 @@ namespace GVM::Core
         void submit();
     };
 
-    BlitPassTaskDescriptor fillBuffer(GVM::RHI::BufferRange source, uint8_t value);
-    // BlitPassTaskDescriptor writeBuffer(GVM::RHI::BufferRange buffer, void const *data, uint64_t size);
-    BlitPassTaskDescriptor copyBufferToBuffer(GVM::RHI::Buffer src, uint64_t srcOffsetBytes, GVM::RHI::Buffer dst, uint64_t dstOffsetBytes, uint64_t copyBytes);
+    GVM_CORE_API BlitPassTaskDescriptor fillBuffer(GVM::RHI::BufferRange source, uint8_t value);
+    GVM_CORE_API BlitPassTaskDescriptor copyBufferToBuffer(GVM::RHI::Buffer src, uint64_t srcOffsetBytes, GVM::RHI::Buffer dst, uint64_t dstOffsetBytes, uint64_t copyBytes);
 
     using QueueProxy = eastl::intrusive_ptr<QueueProxyImpl>;
 

@@ -1,71 +1,46 @@
 #include "PixelLocalPassAccess.hpp"
 
-#include <stdexcept>
-#include <string>
-
 namespace GVM::RHI::Private
 {
     namespace
     {
-        void validateNoPixelLocalReadWriteOverlap(
-            const PixelLocalPassAttachmentAccess &access,
-            const char *context)
+        void validateNoPixelLocalReadWriteOverlap(const PixelLocalPassAttachmentAccess &access) noexcept
         {
-            if ((access.colorReadMask & access.colorWriteMask) != 0u)
-            {
-                throw std::invalid_argument(
-                    std::string(context) +
-                    " cannot read and write the same pixel-local color attachment in one phase. Insert nextPixelLocalPass() before reading a value written by an earlier task.");
-            }
+            GVM_REQUIRE((access.colorReadMask & access.colorWriteMask) == 0u,
+                "Pixel-local pass cannot read and write the same color attachment in one phase; call nextPixelLocalPass() first.");
         }
     } // namespace
 
     uint64_t makePixelLocalColorAttachmentBit(uint32_t colorAttachmentIndex)
     {
-        if (colorAttachmentIndex >= 64u)
-        {
-            throw std::invalid_argument("Pixel-local attachment access masks support up to 64 color attachments.");
-        }
+        GVM_REQUIRE(colorAttachmentIndex < 64u, "Pixel-local attachment access masks support up to 64 color attachments.");
         return uint64_t{1u} << colorAttachmentIndex;
     }
 
     uint64_t makeAllPixelLocalColorAttachmentMask(uint32_t colorAttachmentCount)
     {
-        if (colorAttachmentCount > 64u)
-        {
-            throw std::invalid_argument("Pixel-local attachment access masks support up to 64 color attachments.");
-        }
+        GVM_REQUIRE(colorAttachmentCount <= 64u, "Pixel-local attachment access masks support up to 64 color attachments.");
         return colorAttachmentCount == 64u ? ~uint64_t{0u} : ((uint64_t{1u} << colorAttachmentCount) - 1u);
     }
 
-    bool isPixelLocalColorAttachmentRead(
-        const PixelLocalPassAttachmentAccess &access,
-        uint32_t colorAttachmentIndex)
+    bool isPixelLocalColorAttachmentRead(const PixelLocalPassAttachmentAccess &access, uint32_t colorAttachmentIndex)
     {
-        return colorAttachmentIndex < 64u &&
-            ((access.colorReadMask & makePixelLocalColorAttachmentBit(colorAttachmentIndex)) != 0u);
+        return colorAttachmentIndex < 64u && (access.colorReadMask & makePixelLocalColorAttachmentBit(colorAttachmentIndex)) != 0u;
     }
 
-    bool isPixelLocalColorAttachmentWritten(
-        const PixelLocalPassAttachmentAccess &access,
-        uint32_t colorAttachmentIndex)
+    bool isPixelLocalColorAttachmentWritten(const PixelLocalPassAttachmentAccess &access, uint32_t colorAttachmentIndex)
     {
-        return colorAttachmentIndex < 64u &&
-            ((access.colorWriteMask & makePixelLocalColorAttachmentBit(colorAttachmentIndex)) != 0u);
+        return colorAttachmentIndex < 64u && (access.colorWriteMask & makePixelLocalColorAttachmentBit(colorAttachmentIndex)) != 0u;
     }
 
     bool hasExplicitPixelLocalAttachmentAccess(const PixelLocalPassAttachmentAccess &access)
     {
-        return access.colorReadMask != 0u || access.colorWriteMask != 0u || access.depthWrite;
+        return access.colorReadMask != 0u || access.colorWriteMask != 0u || access.depthWrite || access.depthRead;
     }
 
     bool isPixelLocalRenderPipelineDescriptor(const RenderPipelineDescriptor &descriptor)
     {
-        if (hasExplicitPixelLocalAttachmentAccess(descriptor.pixelLocalAttachmentAccess))
-        {
-            return true;
-        }
-        if (descriptor.depthStencil.pixelLocal)
+        if (hasExplicitPixelLocalAttachmentAccess(descriptor.pixelLocalAttachmentAccess) || descriptor.depthStencil.pixelLocal)
         {
             return true;
         }
@@ -82,33 +57,34 @@ namespace GVM::RHI::Private
     PixelLocalPassAttachmentAccess derivePixelLocalAttachmentWriteAccessFromRenderPipelineDescriptor(const RenderPipelineDescriptor &descriptor)
     {
         PixelLocalPassAttachmentAccess access = {};
-        for (uint32_t colorIndex = 0u; colorIndex < descriptor.fragment.targets.size(); ++colorIndex)
+        for (uint32_t i = 0u; i < descriptor.fragment.targets.size(); ++i)
         {
-            const ColorTargetState &target = descriptor.fragment.targets[colorIndex];
-            if (target.writeMask != ColorWriteMask::None)
+            if (descriptor.fragment.targets[i].writeMask != ColorWriteMask::None)
             {
-                access.colorWriteMask |= makePixelLocalColorAttachmentBit(colorIndex);
+                access.colorWriteMask |= makePixelLocalColorAttachmentBit(i);
             }
         }
         access.depthWrite = descriptor.depthStencil.format != TextureFormat::Undefined && descriptor.depthStencil.depthWriteEnabled;
+        access.depthRead = descriptor.depthStencil.format != TextureFormat::Undefined && descriptor.depthStencil.depthTestEnabled;
         return access;
     }
 
-    void mergePixelLocalPassAttachmentAccess(
-        PixelLocalPassAttachmentAccess &destination,
-        const PixelLocalPassAttachmentAccess &source)
+    void mergePixelLocalPassAttachmentAccess(PixelLocalPassAttachmentAccess &destination, const PixelLocalPassAttachmentAccess &source)
     {
         destination.colorReadMask |= source.colorReadMask;
         destination.colorWriteMask |= source.colorWriteMask;
         destination.depthWrite = destination.depthWrite || source.depthWrite;
+        destination.depthRead = destination.depthRead || source.depthRead;
     }
 
     void PixelLocalPassAccessBuilder::appendTask(const PixelLocalPassAttachmentAccess &access)
     {
-        validateNoPixelLocalReadWriteOverlap(access, "Pixel-local task");
+        validateNoPixelLocalReadWriteOverlap(access);
         ensurePass();
-        mergePixelLocalPassAttachmentAccess(mPasses.back(), access);
-        validateNoPixelLocalReadWriteOverlap(mPasses.back(), "Pixel-local pass");
+        PixelLocalPassAttachmentAccess merged = mPasses.back();
+        mergePixelLocalPassAttachmentAccess(merged, access);
+        validateNoPixelLocalReadWriteOverlap(merged);
+        mPasses.back() = merged;
     }
 
     void PixelLocalPassAccessBuilder::nextPass()
@@ -119,10 +95,7 @@ namespace GVM::RHI::Private
 
     eastl::vector<PixelLocalPassAttachmentAccess> PixelLocalPassAccessBuilder::finish()
     {
-        if (mPasses.empty())
-        {
-            mPasses.emplace_back();
-        }
+        ensurePass();
         return mPasses;
     }
 
@@ -134,19 +107,6 @@ namespace GVM::RHI::Private
         }
     }
 
-    namespace
-    {
-        PixelLocalPassAttachmentAccess makeRenderPassCompatibilityAccess(
-            uint32_t colorAttachmentCount,
-            bool hasDepthAttachment)
-        {
-            PixelLocalPassAttachmentAccess access = {};
-            access.colorWriteMask = makeAllPixelLocalColorAttachmentMask(colorAttachmentCount);
-            access.depthWrite = hasDepthAttachment;
-            return access;
-        }
-    } // namespace
-
     eastl::vector<PixelLocalPassAttachmentAccess> normalizePixelLocalPassAttachmentAccesses(
         uint32_t colorAttachmentCount,
         bool hasDepthAttachment,
@@ -155,38 +115,24 @@ namespace GVM::RHI::Private
         const eastl::vector<PixelLocalPassAttachmentAccess> &attachmentAccesses)
     {
         const uint32_t resolvedPassCount = passCount == 0u ? 1u : passCount;
-        eastl::vector<PixelLocalPassAttachmentAccess> normalized;
-        normalized.reserve(resolvedPassCount);
-
         if (pixelLocalEnabled)
         {
-            if (attachmentAccesses.size() != resolvedPassCount)
-            {
-                throw std::invalid_argument("Pixel-local render passes require one exact attachmentAccesses entry for each declared pass.");
-            }
-            for (uint32_t passIndex = 0u; passIndex < resolvedPassCount; ++passIndex)
-            {
-                normalized.push_back(attachmentAccesses[passIndex]);
-            }
-            return normalized;
+            GVM_REQUIRE(attachmentAccesses.size() == resolvedPassCount,
+                "Pixel-local render passes require one exact attachmentAccesses entry for each declared pass.");
+            return attachmentAccesses;
         }
 
+        eastl::vector<PixelLocalPassAttachmentAccess> normalized;
+        normalized.reserve(resolvedPassCount);
         if (attachmentAccesses.empty())
         {
-            for (uint32_t passIndex = 0u; passIndex < resolvedPassCount; ++passIndex)
-            {
-                normalized.push_back(makeRenderPassCompatibilityAccess(
-                    colorAttachmentCount,
-                    hasDepthAttachment));
-            }
+            const PixelLocalPassAttachmentAccess compat = {0u, makeAllPixelLocalColorAttachmentMask(colorAttachmentCount), hasDepthAttachment, hasDepthAttachment};
+            normalized.assign(resolvedPassCount, compat);
             return normalized;
         }
-
-        for (uint32_t passIndex = 0u; passIndex < resolvedPassCount; ++passIndex)
+        for (uint32_t i = 0u; i < resolvedPassCount; ++i)
         {
-            normalized.push_back(passIndex < attachmentAccesses.size()
-                                     ? attachmentAccesses[passIndex]
-                                     : PixelLocalPassAttachmentAccess{});
+            normalized.push_back(i < attachmentAccesses.size() ? attachmentAccesses[i] : PixelLocalPassAttachmentAccess{});
         }
         return normalized;
     }
@@ -196,19 +142,17 @@ namespace GVM::RHI::Private
         uint32_t startPassIndex,
         uint32_t colorAttachmentIndex)
     {
-        for (uint32_t passIndex = startPassIndex; passIndex < attachmentAccesses.size(); ++passIndex)
+        for (uint32_t i = startPassIndex; i < attachmentAccesses.size(); ++i)
         {
-            const PixelLocalPassAttachmentAccess &access = attachmentAccesses[passIndex];
-            if (isPixelLocalColorAttachmentRead(access, colorAttachmentIndex))
+            if (isPixelLocalColorAttachmentRead(attachmentAccesses[i], colorAttachmentIndex))
             {
                 return true;
             }
-            if (isPixelLocalColorAttachmentWritten(access, colorAttachmentIndex))
+            if (isPixelLocalColorAttachmentWritten(attachmentAccesses[i], colorAttachmentIndex))
             {
                 return false;
             }
         }
         return false;
     }
-
 } // namespace GVM::RHI::Private

@@ -1,17 +1,138 @@
-#include "BaseStatementTranslator.hpp"
-
 #include "BaseASTVisitor.hpp"
 
 #include <llvm/Support/Casting.h>
 
 namespace UGLC::CodeGen
 {
-    BaseStatementTranslator::BaseStatementTranslator(BaseASTVisitor &visitor)
-        : mVisitor(visitor)
+    namespace
     {
-    }
+        std::string translateCompoundStmt(BaseASTVisitor &visitor, const clang::CompoundStmt *stmt)
+        {
+            std::string body = visitor.enterScope();
+            for (auto *subStmt : stmt->body())
+            {
+                body += visitor.NewLine() + visitor.mSpaceManager.getSpace() + visitor.TranslateStmt(subStmt) + visitor.EOS();
+            }
+            body += visitor.quitScope();
+            return body;
+        }
 
-    std::string BaseStatementTranslator::translateStatement(const clang::Stmt *stmt)
+        std::string translateDeclStmt(BaseASTVisitor &visitor, const clang::DeclStmt *stmt)
+        {
+            std::string result;
+            for (auto *decl : stmt->decls())
+            {
+                if (auto *varDecl = llvm::dyn_cast<clang::VarDecl>(decl))
+                {
+                    result += visitor.translateVarDecl(varDecl);
+                    if (!stmt->isSingleDecl())
+                    {
+                        result += ";";
+                    }
+                }
+                else
+                {
+                    result += visitor.makeUnsupportedPlaceholder(decl->getLocation(), "decl", decl->getDeclKindName());
+                }
+            }
+            return result;
+        }
+
+        std::string translateForStmt(BaseASTVisitor &visitor, const clang::ForStmt *stmt)
+        {
+            std::string result = "for (";
+            if (stmt->getInit())
+            {
+                result += visitor.TranslateStmt(stmt->getInit());
+            }
+            result += "; ";
+            if (stmt->getCond())
+            {
+                result += visitor.TranslateExpr(stmt->getCond());
+            }
+            result += "; ";
+            if (stmt->getInc())
+            {
+                result += visitor.TranslateExpr(stmt->getInc());
+            }
+            result += ") " + visitor.NewLine();
+            if (stmt->getBody())
+            {
+                result += visitor.TranslateStmt(stmt->getBody());
+            }
+            return result;
+        }
+
+        std::string translateCXXForRangeStmt(BaseASTVisitor &visitor, const clang::CXXForRangeStmt *stmt)
+        {
+            std::string result = "for (";
+            if (stmt->getInit() != nullptr)
+            {
+                result += visitor.TranslateStmt(stmt->getInit()) + "; ";
+            }
+            const clang::VarDecl *loopVar = stmt->getLoopVariable();
+            const clang::QualType loopType = loopVar->getType();
+            const clang::QualType nonRefType = loopType.getNonReferenceType();
+            std::string typeName = visitor.generateTypeCanonicalName(nonRefType);
+            if (nonRefType.isLocalConstQualified() && !typeName.starts_with("const "))
+            {
+                typeName = "const " + typeName;
+            }
+            const std::string refSuffix = loopType->isRValueReferenceType() ? " &&" : (loopType->isLValueReferenceType() ? " &" : " ");
+            result += typeName + refSuffix + loopVar->getNameAsString() +
+                      visitor.generateDeclArraySpecifier(nonRefType) + " : " +
+                      visitor.TranslateExpr(stmt->getRangeInit()) + ")" + visitor.NewLine();
+            if (stmt->getBody() == nullptr)
+            {
+                return result + visitor.enterScope() + visitor.quitScope();
+            }
+            if (llvm::isa<clang::CompoundStmt>(stmt->getBody()))
+            {
+                return result + visitor.TranslateStmt(stmt->getBody());
+            }
+            return result + visitor.enterScope() + visitor.mSpaceManager.getSpace() + visitor.TranslateStmt(stmt->getBody()) + visitor.EOS() + visitor.quitScope();
+        }
+
+        std::string translateWhileStmt(BaseASTVisitor &visitor, const clang::WhileStmt *stmt)
+        {
+            std::string result = "while (" + (stmt->getCond() ? visitor.TranslateExpr(stmt->getCond()) : std::string()) + ") " + visitor.NewLine();
+            if (stmt->getBody())
+            {
+                result += visitor.TranslateStmt(stmt->getBody());
+            }
+            return result;
+        }
+
+        std::string translateDoStmt(BaseASTVisitor &visitor, const clang::DoStmt *stmt)
+        {
+            std::string result = "do" + visitor.NewLine();
+            result += stmt->getBody() ? visitor.TranslateStmt(stmt->getBody()) : (visitor.enterScope() + visitor.quitScope());
+            return result + visitor.mSpaceManager.getSpace() + "while (" + (stmt->getCond() ? visitor.TranslateExpr(stmt->getCond()) : std::string()) + ")";
+        }
+
+        std::string translateSwitchStmt(BaseASTVisitor &visitor, const clang::SwitchStmt *stmt)
+        {
+            std::string result = stmt->getInit() ? (visitor.TranslateStmt(stmt->getInit()) + ";\n") : std::string();
+            return result + "switch (" + (stmt->getCond() ? visitor.TranslateExpr(stmt->getCond()) : std::string()) + ")\n" + visitor.TranslateStmt(stmt->getBody());
+        }
+
+        std::string translateCaseStmt(BaseASTVisitor &visitor, const clang::CaseStmt *stmt)
+        {
+            std::string result = "case " + visitor.TranslateExpr(stmt->getLHS());
+            if (stmt->getRHS())
+            {
+                result += " ... " + visitor.TranslateExpr(stmt->getRHS());
+            }
+            result += ":\n";
+            if (stmt->getSubStmt())
+            {
+                result += visitor.TranslateStmt(stmt->getSubStmt());
+            }
+            return result;
+        }
+    } // namespace
+
+    std::string BaseASTVisitor::translateStatementImpl(const clang::Stmt *stmt)
     {
         if (stmt == nullptr)
         {
@@ -19,323 +140,102 @@ namespace UGLC::CodeGen
         }
         if (auto *compoundStmt = llvm::dyn_cast<clang::CompoundStmt>(stmt))
         {
-            return mVisitor.translateCompoundStmt(compoundStmt);
+            return translateCompoundStmt(*this, compoundStmt);
         }
         if (auto *declStmt = llvm::dyn_cast<clang::DeclStmt>(stmt))
         {
-            return mVisitor.translateDeclStmt(declStmt);
+            return translateDeclStmt(*this, declStmt);
         }
         if (auto *returnStmt = llvm::dyn_cast<clang::ReturnStmt>(stmt))
         {
-            return mVisitor.translateReturnStmt(returnStmt);
+            return "return " + (returnStmt->getRetValue() ? TranslateExpr(returnStmt->getRetValue()) : "");
         }
         if (auto *ifStmt = llvm::dyn_cast<clang::IfStmt>(stmt))
         {
-            return mVisitor.translateIfStmt(ifStmt);
+            return translateIfStmt(ifStmt);
         }
         if (auto *forStmt = llvm::dyn_cast<clang::ForStmt>(stmt))
         {
-            return mVisitor.translateForStmt(forStmt);
+            return translateForStmt(*this, forStmt);
         }
         if (auto *forRangeStmt = llvm::dyn_cast<clang::CXXForRangeStmt>(stmt))
         {
-            return mVisitor.translateCXXForRangeStmt(forRangeStmt);
+            return translateCXXForRangeStmt(*this, forRangeStmt);
         }
-        if (auto *breakStmt = llvm::dyn_cast<clang::BreakStmt>(stmt))
+        if (llvm::isa<clang::BreakStmt>(stmt))
         {
-            return mVisitor.translateBreakStmt(breakStmt);
+            return "break";
         }
-        if (auto *continueStmt = llvm::dyn_cast<clang::ContinueStmt>(stmt))
+        if (llvm::isa<clang::ContinueStmt>(stmt))
         {
-            return mVisitor.translateContinueStmt(continueStmt);
+            return "continue";
         }
         if (auto *whileStmt = llvm::dyn_cast<clang::WhileStmt>(stmt))
         {
-            return mVisitor.translateWhileStmt(whileStmt);
+            return translateWhileStmt(*this, whileStmt);
         }
         if (auto *doStmt = llvm::dyn_cast<clang::DoStmt>(stmt))
         {
-            return mVisitor.translateDoStmt(doStmt);
+            return translateDoStmt(*this, doStmt);
         }
         if (auto *expr = llvm::dyn_cast<clang::Expr>(stmt))
         {
-            return mVisitor.TranslateExpr(expr);
+            return TranslateExpr(expr);
         }
         if (auto *switchStmt = llvm::dyn_cast<clang::SwitchStmt>(stmt))
         {
-            return mVisitor.translateSwitchStmt(switchStmt);
+            return translateSwitchStmt(*this, switchStmt);
         }
         if (auto *caseStmt = llvm::dyn_cast<clang::CaseStmt>(stmt))
         {
-            return mVisitor.translateCaseStmt(caseStmt);
+            return translateCaseStmt(*this, caseStmt);
         }
         if (auto *defaultStmt = llvm::dyn_cast<clang::DefaultStmt>(stmt))
         {
-            return mVisitor.translateDefaultStmt(defaultStmt);
+            return "default:\n" + (defaultStmt->getSubStmt() ? TranslateStmt(defaultStmt->getSubStmt()) : std::string());
         }
-
-        return mVisitor.makeUnsupportedPlaceholder("statement", stmt->getStmtClassName());
+        return makeUnsupportedPlaceholder(stmt->getBeginLoc(), "statement", stmt->getStmtClassName());
     }
 
-    std::string BaseStatementTranslator::translateCompoundStmt(const clang::CompoundStmt *stmt)
-    {
-        std::string body = mVisitor.enterScope();
-        for (auto *subStmt : stmt->body())
-        {
-            body += mVisitor.getLineDirective(subStmt->getBeginLoc());
-            body += mVisitor.mSpaceManager.getSpace() + mVisitor.TranslateStmt(subStmt);
-            body += mVisitor.EOS();
-        }
-        body += mVisitor.quitScope();
-        return body;
-    }
-
-    std::string BaseStatementTranslator::translateDeclStmt(const clang::DeclStmt *stmt)
-    {
-        std::string result;
-        for (auto *decl : stmt->decls())
-        {
-            if (auto *varDecl = llvm::dyn_cast<clang::VarDecl>(decl))
-            {
-                result += mVisitor.translateVarDecl(varDecl);
-                if (!stmt->isSingleDecl())
-                {
-                    result += ";";
-                }
-            }
-            else
-            {
-                result += mVisitor.makeUnsupportedPlaceholder("decl", decl->getDeclKindName());
-            }
-        }
-        return result;
-    }
-
-    std::string BaseStatementTranslator::translateReturnStmt(const clang::ReturnStmt *stmt)
-    {
-        return "return " + (stmt->getRetValue() ? mVisitor.TranslateExpr(stmt->getRetValue()) : "");
-    }
-
-    std::string BaseStatementTranslator::translateIfStmt(const clang::IfStmt *stmt)
+    std::string BaseASTVisitor::translateIfStmt(const clang::IfStmt *stmt)
     {
         if (stmt->isConstexpr())
         {
             if (stmt->getInit() != nullptr)
             {
-                mVisitor.throwCodegenError(stmt, "UGLC if constexpr does not support C++17 if initializers in shader code.");
+                reportError(stmt, "UGLC if constexpr does not support C++17 if initializers in shader code.");
+                return {};
             }
-
             bool conditionValue = false;
-            if (!stmt->getCond()->EvaluateAsBooleanCondition(conditionValue, *mVisitor.Context))
+            if (!stmt->getCond()->EvaluateAsBooleanCondition(conditionValue, *Context))
             {
-                if (const auto substitutedCondition = mVisitor.tryEvaluateTemplateSubstitutionBooleanCondition(stmt->getCond()); substitutedCondition.has_value())
+                if (const auto substitutedCondition = tryEvaluateTemplateSubstitutionBooleanCondition(stmt->getCond()); substitutedCondition.has_value())
                 {
                     conditionValue = *substitutedCondition;
                 }
                 else
                 {
-                    mVisitor.throwCodegenError(stmt->getCond(), "UGLC if constexpr condition must be a compile-time boolean expression.");
+                    reportError(stmt->getCond(), "UGLC if constexpr condition must be a compile-time boolean expression.");
+                    return {};
                 }
             }
-
             const clang::Stmt *selectedBranch = conditionValue ? stmt->getThen() : stmt->getElse();
-            return selectedBranch == nullptr ? "" : mVisitor.TranslateStmt(selectedBranch);
+            return selectedBranch == nullptr ? "" : TranslateStmt(selectedBranch);
         }
 
-        std::string result = "if (" + mVisitor.TranslateExpr(stmt->getCond()) + ")" + mVisitor.NewLine();
-        if (!llvm::isa<clang::CompoundStmt>(stmt->getThen()))
-            result += "{" + mVisitor.NewLine();
-        result += mVisitor.TranslateStmt(stmt->getThen());
-        if (!llvm::isa<clang::CompoundStmt>(stmt->getThen()))
-            result += mVisitor.EOS() + "}" + mVisitor.NewLine();
+        auto wrapBranch = [&](const clang::Stmt *branch) -> std::string
+        {
+            if (llvm::isa<clang::CompoundStmt>(branch))
+            {
+                return TranslateStmt(branch);
+            }
+            return "{" + NewLine() + TranslateStmt(branch) + EOS() + "}" + NewLine();
+        };
+
+        std::string result = "if (" + TranslateExpr(stmt->getCond()) + ")" + NewLine() + wrapBranch(stmt->getThen());
         if (stmt->getElse())
         {
-            result += mVisitor.mSpaceManager.getSpace() + "else ";
-            if (!llvm::isa<clang::CompoundStmt>(stmt->getElse()))
-                result += "{" + mVisitor.NewLine();
-            result += mVisitor.TranslateStmt(stmt->getElse());
-            if (!llvm::isa<clang::CompoundStmt>(stmt->getElse()))
-                result += mVisitor.EOS() + "}" + mVisitor.NewLine();
-        }
-        return result;
-    }
-
-    std::string BaseStatementTranslator::translateForStmt(const clang::ForStmt *stmt)
-    {
-        std::string result = "for (";
-
-        if (stmt->getInit())
-        {
-            result += mVisitor.TranslateStmt(stmt->getInit());
-        }
-        result += "; ";
-
-        if (stmt->getCond())
-        {
-            result += mVisitor.TranslateExpr(stmt->getCond());
-        }
-        result += "; ";
-
-        if (stmt->getInc())
-        {
-            result += mVisitor.TranslateExpr(stmt->getInc());
-        }
-        result += ") " + mVisitor.NewLine();
-
-        if (stmt->getBody())
-        {
-            result += mVisitor.TranslateStmt(stmt->getBody());
-        }
-
-        return result;
-    }
-
-    std::string BaseStatementTranslator::translateCXXForRangeStmt(const clang::CXXForRangeStmt *stmt)
-    {
-        std::string result = "for (";
-        if (stmt->getInit() != nullptr)
-        {
-            result += mVisitor.TranslateStmt(stmt->getInit()) + "; ";
-        }
-        const clang::VarDecl *loopVar = stmt->getLoopVariable();
-        const clang::QualType loopType = loopVar->getType();
-        const clang::QualType nonRefType = loopType.getNonReferenceType();
-        std::string typeName = mVisitor.generateTypeCanonicalName(nonRefType);
-        if (nonRefType.isLocalConstQualified() && !typeName.starts_with("const "))
-        {
-            typeName = "const " + typeName;
-        }
-        std::string refSuffix = " ";
-        if (loopType->isRValueReferenceType())
-        {
-            refSuffix = " &&";
-        }
-        else if (loopType->isLValueReferenceType())
-        {
-            refSuffix = " &";
-        }
-        result += typeName + refSuffix + loopVar->getNameAsString() +
-            mVisitor.generateDeclArraySpecifier(nonRefType) + " : " +
-            mVisitor.TranslateExpr(stmt->getRangeInit()) + ")" + mVisitor.NewLine();
-        if (stmt->getBody() != nullptr)
-        {
-            if (llvm::isa<clang::CompoundStmt>(stmt->getBody()))
-            {
-                result += mVisitor.TranslateStmt(stmt->getBody());
-            }
-            else
-            {
-                result += mVisitor.enterScope();
-                result += mVisitor.mSpaceManager.getSpace() + mVisitor.TranslateStmt(stmt->getBody()) + mVisitor.EOS();
-                result += mVisitor.quitScope();
-            }
-        }
-        else
-        {
-            result += mVisitor.enterScope() + mVisitor.quitScope();
-        }
-        return result;
-    }
-
-    std::string BaseStatementTranslator::translateBreakStmt(const clang::BreakStmt *stmt)
-    {
-        (void)stmt;
-        return "break";
-    }
-
-    std::string BaseStatementTranslator::translateContinueStmt(const clang::ContinueStmt *stmt)
-    {
-        (void)stmt;
-        return "continue";
-    }
-
-    std::string BaseStatementTranslator::translateWhileStmt(const clang::WhileStmt *stmt)
-    {
-        std::string result = "while (";
-
-        if (stmt->getCond())
-        {
-            result += mVisitor.TranslateExpr(stmt->getCond());
-        }
-        result += ") " + mVisitor.NewLine();
-
-        if (stmt->getBody())
-        {
-            result += mVisitor.TranslateStmt(stmt->getBody());
-        }
-
-        return result;
-    }
-
-    std::string BaseStatementTranslator::translateDoStmt(const clang::DoStmt *stmt)
-    {
-        std::string result = "do" + mVisitor.NewLine();
-
-        if (stmt->getBody())
-        {
-            result += mVisitor.TranslateStmt(stmt->getBody());
-        }
-        else
-        {
-            result += mVisitor.enterScope();
-            result += mVisitor.quitScope();
-        }
-
-        result += mVisitor.mSpaceManager.getSpace() + "while (";
-        if (stmt->getCond())
-        {
-            result += mVisitor.TranslateExpr(stmt->getCond());
-        }
-        result += ")";
-
-        return result;
-    }
-
-    std::string BaseStatementTranslator::translateSwitchStmt(const clang::SwitchStmt *stmt)
-    {
-        std::string result;
-
-        if (const clang::Stmt *initStmt = stmt->getInit())
-        {
-            result += mVisitor.TranslateStmt(initStmt) + ";\n";
-        }
-
-        result += "switch (";
-        if (const clang::Expr *condition = stmt->getCond())
-        {
-            result += mVisitor.TranslateExpr(condition);
-        }
-        result += ")\n";
-        result += mVisitor.TranslateStmt(stmt->getBody());
-
-        return result;
-    }
-
-    std::string BaseStatementTranslator::translateCaseStmt(const clang::CaseStmt *stmt)
-    {
-        std::string result = "case ";
-        result += mVisitor.TranslateExpr(stmt->getLHS());
-
-        if (stmt->getRHS())
-        {
-            result += " ... " + mVisitor.TranslateExpr(stmt->getRHS());
-        }
-
-        result += ":\n";
-        if (stmt->getSubStmt())
-        {
-            result += mVisitor.TranslateStmt(stmt->getSubStmt());
-        }
-
-        return result;
-    }
-
-    std::string BaseStatementTranslator::translateDefaultStmt(const clang::DefaultStmt *stmt)
-    {
-        std::string result = "default:\n";
-        if (stmt->getSubStmt())
-        {
-            result += mVisitor.TranslateStmt(stmt->getSubStmt());
+            result += mSpaceManager.getSpace() + "else " + wrapBranch(stmt->getElse());
         }
         return result;
     }

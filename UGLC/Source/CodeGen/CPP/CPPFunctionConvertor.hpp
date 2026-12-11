@@ -1,15 +1,15 @@
 #pragma once
-#include <CodeGen/AbstractFunctionConvertor.hpp>
+
+#include <string>
+#include <vector>
+
 namespace UGLC::CodeGen::CPP
 {
-
-    class CPPFunctionConvertor final : public AbstractFunctionConvertor
+    /** Maps UGL DSL function spellings to host C++ / GVM Core function spellings. */
+    class CPPFunctionConvertor final
     {
     public:
-        virtual std::string convertFunc(const std::string &canonicalName, const std::vector<std::string> &templateArgs) const override;
-        virtual bool checkShouldIgnoreParams(const std::string &canonicalName) const override;
-
-    private:
+        std::string convertFunc(const std::string &canonicalName, const std::vector<std::string> &templateArgs) const;
+        bool checkShouldIgnoreParams(const std::string &canonicalName) const;
     };
-
 } // namespace UGLC::CodeGen::CPP

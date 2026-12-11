@@ -270,8 +270,6 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         ASSERT_TRUE(static_cast<bool>(objects.pipelineLayout));
         ASSERT_TRUE(static_cast<bool>(objects.shaderModule));
         ASSERT_TRUE(static_cast<bool>(objects.computePipeline));
-
-        device->freeBuffer(objects.outputBuffer);
     }
 
     TEST_F(RhiExecutionTest, DispatchesComputePipelineCompletesWithoutGpuError)
@@ -298,8 +296,6 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         eastl::vector<GVM::RHI::CommandEncoder> encoders(1);
         encoders[0] = commandEncoder;
         submitAndWait(encoders);
-
-        device->freeBuffer(objects.outputBuffer);
     }
 
     TEST_F(RhiExecutionTest, DispatchesComputePipelineWritesReadableMappedStorageBuffer)
@@ -335,8 +331,6 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         EXPECT_EQ(mapped[2], 39u);
         EXPECT_EQ(mapped[3], 56u);
         objects.outputBuffer->unmap();
-
-        device->freeBuffer(objects.outputBuffer);
     }
 
     TEST_F(RhiExecutionTest, BlitCopiesStorageOnlyComputeOutputIntoMappedReadbackBuffer)
@@ -435,8 +429,8 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         EXPECT_EQ(mapped[3], 56u);
         readbackBuffer->unmap();
 
-        device->freeBuffer(readbackBuffer);
-        device->freeBuffer(outputBuffer);
+        readbackBuffer.reset();
+        outputBuffer.reset();
     }
 
     TEST_F(RhiExecutionTest, SubmitsBlitFillPassCompletesWithoutGpuError)
@@ -461,7 +455,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         encoders[0] = commandEncoder;
         submitAndWait(encoders);
 
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 
     TEST_F(RhiExecutionTest, RepeatedComputeDispatchBatchesComplete)
@@ -493,11 +487,9 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
             encoders[0] = commandEncoder;
             submitAndWait(encoders);
         }
-
-        device->freeBuffer(objects.outputBuffer);
     }
 
-    TEST_F(RhiExecutionTest, CopyBufferMultipleRegionRejectsNonAlignedRanges)
+    TEST_F(RhiExecutionTest, CopyBufferMultipleRegionCopiesUnalignedRanges)
     {
         auto srcBuffer = device->createBuffer({
             .label = "MultiRegionSrc",
@@ -506,7 +498,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         });
         auto dstBuffer = device->createBuffer({
             .label = "MultiRegionDst",
-            .usage = GVM::RHI::BufferUsage::CopyDst | GVM::RHI::BufferUsage::Storage | GVM::RHI::BufferUsage::MapRead | GVM::RHI::BufferUsage::MapWrite,
+            .usage = GVM::RHI::BufferUsage::CopyDst | GVM::RHI::BufferUsage::CopySrc | GVM::RHI::BufferUsage::Storage | GVM::RHI::BufferUsage::MapRead | GVM::RHI::BufferUsage::MapWrite,
             .size = 16,
         });
         auto regionBuffer = device->createBuffer({
@@ -550,11 +542,28 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         *regionMapped = region;
         regionBuffer->unmap();
 
-        EXPECT_THROW(device->getMainQueue()->copyBufferToBufferMultipleRegion(srcBuffer, dstBuffer, regionBuffer, 1), std::invalid_argument);
+        device->getMainQueue()->copyBufferToBufferMultipleRegion(srcBuffer, dstBuffer, regionBuffer, 1);
 
-        device->freeBuffer(regionBuffer);
-        device->freeBuffer(dstBuffer);
-        device->freeBuffer(srcBuffer);
+        auto commandEncoder = device->getMainQueue()->createCommandEncoder();
+        ASSERT_TRUE(static_cast<bool>(commandEncoder));
+        commandEncoder->begin();
+        commandEncoder->end();
+
+        std::array<std::uint8_t, 16> readbackBytes = {};
+        const auto readback = device->getMainQueue()->readBufferAsync(GVM::RHI::BufferRange{dstBuffer, 0, readbackBytes.size()});
+        device->getMainQueue()->submit({commandEncoder});
+        readback->wait();
+        const auto data = readback->getData();
+        ASSERT_EQ(data.size(), readbackBytes.size());
+        std::memcpy(readbackBytes.data(), data.data(), readbackBytes.size());
+
+        std::array<std::uint8_t, 16> expectedBytes = dstBytes;
+        std::memcpy(expectedBytes.data() + region.dstOffset, srcBytes.data() + region.srcOffset, region.size);
+        EXPECT_EQ(readbackBytes, expectedBytes);
+
+        regionBuffer.reset();
+        dstBuffer.reset();
+        srcBuffer.reset();
     }
 
     TEST_F(RhiExecutionTest, CopyBufferMultipleRegionCopiesAlignedWordRanges)
@@ -630,9 +639,9 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         EXPECT_EQ(resultBytes[region.dstOffset + region.size], dstBytes[region.dstOffset + region.size]);
         dstBuffer->unmap();
 
-        device->freeBuffer(regionBuffer);
-        device->freeBuffer(dstBuffer);
-        device->freeBuffer(srcBuffer);
+        regionBuffer.reset();
+        dstBuffer.reset();
+        srcBuffer.reset();
     }
 
     /** Verifies that the RenderSet-sized copy path processes regions beyond one compute workgroup. */
@@ -716,9 +725,9 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         }
         dstBuffer->unmap();
 
-        device->freeBuffer(regionBuffer);
-        device->freeBuffer(dstBuffer);
-        device->freeBuffer(srcBuffer);
+        regionBuffer.reset();
+        dstBuffer.reset();
+        srcBuffer.reset();
     }
 
     /** Verifies that region counts beyond one 65472-region dispatch chunk copy correctly on both sides of the boundary. */
@@ -786,9 +795,9 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         EXPECT_EQ(resultWords[RegionCount - 1u], RegionCount);
         dstBuffer->unmap();
 
-        device->freeBuffer(regionBuffer);
-        device->freeBuffer(dstBuffer);
-        device->freeBuffer(srcBuffer);
+        regionBuffer.reset();
+        dstBuffer.reset();
+        srcBuffer.reset();
     }
 
     /** Verifies that queued writes and multi-region copies execute in call order within one submission. */
@@ -845,93 +854,12 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         EXPECT_EQ(resultWords[3u], 3u);
         dstBuffer->unmap();
 
-        device->freeBuffer(regionBuffer);
-        device->freeBuffer(dstBuffer);
-        device->freeBuffer(srcBuffer);
+        regionBuffer.reset();
+        dstBuffer.reset();
+        srcBuffer.reset();
     }
 
-    /** Verifies that a destination buffer created without Storage usage is rejected on both backends. */
-    TEST_F(RhiExecutionTest, CopyBufferMultipleRegionRejectsDestinationWithoutStorageUsage)
-    {
-        const auto usage = GVM::RHI::BufferUsage::Storage | GVM::RHI::BufferUsage::CopySrc |
-            GVM::RHI::BufferUsage::CopyDst | GVM::RHI::BufferUsage::MapRead | GVM::RHI::BufferUsage::MapWrite;
-        auto srcBuffer = device->createBuffer({.label = "MultiRegionNoStorageSrc", .usage = usage, .size = 16u});
-        auto dstBuffer = device->createBuffer({
-            .label = "MultiRegionNoStorageDst",
-            .usage = GVM::RHI::BufferUsage::CopyDst | GVM::RHI::BufferUsage::MapRead | GVM::RHI::BufferUsage::MapWrite,
-            .size = 16u,
-        });
-        auto regionBuffer = device->createBuffer({
-            .label = "MultiRegionNoStorageDescriptor",
-            .usage = usage,
-            .size = sizeof(GVM::RHI::BufferCopyRegion),
-        });
-        ASSERT_FALSE(srcBuffer.isNull());
-        ASSERT_FALSE(dstBuffer.isNull());
-        ASSERT_FALSE(regionBuffer.isNull());
-
-        EXPECT_THROW(device->getMainQueue()->copyBufferToBufferMultipleRegion(srcBuffer, dstBuffer, regionBuffer, 1u), std::invalid_argument);
-
-        device->freeBuffer(regionBuffer);
-        device->freeBuffer(dstBuffer);
-        device->freeBuffer(srcBuffer);
-    }
-
-    /** Verifies that a rejected multi-region copy leaves no queue state behind that disturbs later queued writes. */
-    TEST_F(RhiExecutionTest, CopyBufferMultipleRegionRejectedCallLeavesQueueUsable)
-    {
-        const auto usage = GVM::RHI::BufferUsage::Storage | GVM::RHI::BufferUsage::CopySrc |
-            GVM::RHI::BufferUsage::CopyDst | GVM::RHI::BufferUsage::MapRead | GVM::RHI::BufferUsage::MapWrite;
-        auto srcBuffer = device->createBuffer({.label = "MultiRegionRejectSrc", .usage = usage, .size = 16u});
-        auto rejectedDstBuffer = device->createBuffer({
-            .label = "MultiRegionRejectDst",
-            .usage = GVM::RHI::BufferUsage::CopyDst | GVM::RHI::BufferUsage::MapRead | GVM::RHI::BufferUsage::MapWrite,
-            .size = 16u,
-        });
-        auto writeDstBuffer = device->createBuffer({
-            .label = "MultiRegionRejectWriteDst",
-            .usage = GVM::RHI::BufferUsage::CopyDst | GVM::RHI::BufferUsage::MapRead | GVM::RHI::BufferUsage::MapWrite,
-            .size = 16u,
-        });
-        auto regionBuffer = device->createBuffer({
-            .label = "MultiRegionRejectDescriptor",
-            .usage = usage,
-            .size = sizeof(GVM::RHI::BufferCopyRegion),
-        });
-        ASSERT_FALSE(srcBuffer.isNull());
-        ASSERT_FALSE(rejectedDstBuffer.isNull());
-        ASSERT_FALSE(writeDstBuffer.isNull());
-        ASSERT_FALSE(regionBuffer.isNull());
-
-        auto *queue = device->getMainQueue();
-        EXPECT_THROW(queue->copyBufferToBufferMultipleRegion(srcBuffer, rejectedDstBuffer, regionBuffer, 1u), std::invalid_argument);
-
-        const std::array<uint32_t, 4> writeWords = {11u, 22u, 33u, 44u};
-        queue->writeBuffer(GVM::RHI::BufferRange{writeDstBuffer, 0u, 16u}, writeWords.data(), writeWords.size() * sizeof(uint32_t));
-
-        auto commandEncoder = queue->createCommandEncoder();
-        ASSERT_TRUE(static_cast<bool>(commandEncoder));
-        commandEncoder->end();
-        eastl::vector<GVM::RHI::CommandEncoder> encoders(1u);
-        encoders[0u] = commandEncoder;
-        EXPECT_NO_THROW(submitAndWait(encoders));
-
-        writeDstBuffer->map();
-        const auto *resultWords = static_cast<const uint32_t *>(writeDstBuffer->getConstMappedRange(0u, 16u));
-        ASSERT_NE(resultWords, nullptr);
-        for (uint32_t word = 0u; word < 4u; ++word)
-        {
-            EXPECT_EQ(resultWords[word], writeWords[word]);
-        }
-        writeDstBuffer->unmap();
-
-        device->freeBuffer(regionBuffer);
-        device->freeBuffer(writeDstBuffer);
-        device->freeBuffer(rejectedDstBuffer);
-        device->freeBuffer(srcBuffer);
-    }
-
-    TEST_F(RhiExecutionTest, CopyBufferMultipleRegionRejectsNonAlignedOffsets)
+    TEST_F(RhiExecutionTest, CopyBufferMultipleRegionCopiesArbitraryByteOffsetsAndSharedWordRegionsOnComputePassEncoder)
     {
         auto srcBuffer = device->createBuffer({
             .label = "MultiRegionByteFallbackSrc",
@@ -940,21 +868,46 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         });
         auto dstBuffer = device->createBuffer({
             .label = "MultiRegionByteFallbackDst",
-            .usage = GVM::RHI::BufferUsage::CopyDst | GVM::RHI::BufferUsage::Storage | GVM::RHI::BufferUsage::MapRead | GVM::RHI::BufferUsage::MapWrite,
+            .usage = GVM::RHI::BufferUsage::CopyDst | GVM::RHI::BufferUsage::CopySrc | GVM::RHI::BufferUsage::Storage | GVM::RHI::BufferUsage::MapRead | GVM::RHI::BufferUsage::MapWrite,
             .size = 24,
         });
+        // 6-byte odd-sized buffer (e.g., 3 uint16 indices) verifying tail-word atomic updates under Vulkan robustBufferAccess2.
+        auto oddDstBuffer = device->createBuffer({
+            .label = "MultiRegionOddSizedDst",
+            .usage = GVM::RHI::BufferUsage::CopyDst | GVM::RHI::BufferUsage::CopySrc | GVM::RHI::BufferUsage::Storage | GVM::RHI::BufferUsage::MapRead | GVM::RHI::BufferUsage::MapWrite,
+            .size = 6,
+        });
+        // Regions cover mismatched src%4 != dst%4, single-byte, and two disjoint 2-byte regions sharing word 0 ([0,2) and [2,4)).
+        const std::array<GVM::RHI::BufferCopyRegion, 4> regions = {{
+            {.srcOffset = 1, .dstOffset = 2, .size = 8},
+            {.srcOffset = 19, .dstOffset = 0, .size = 2},
+            {.srcOffset = 11, .dstOffset = 13, .size = 1},
+            {.srcOffset = 15, .dstOffset = 21, .size = 3},
+        }};
         auto regionBuffer = device->createBuffer({
             .label = "MultiRegionByteFallbackDescriptor",
             .usage = GVM::RHI::BufferUsage::CopyDst | GVM::RHI::BufferUsage::Storage | GVM::RHI::BufferUsage::MapRead | GVM::RHI::BufferUsage::MapWrite,
-            .size = sizeof(GVM::RHI::BufferCopyRegion),
+            .size = sizeof(regions),
+        });
+        const std::array<GVM::RHI::BufferCopyRegion, 2> oddRegions = {{
+            {.srcOffset = 3, .dstOffset = 0, .size = 2},
+            {.srcOffset = 9, .dstOffset = 4, .size = 2},
+        }};
+        auto oddRegionBuffer = device->createBuffer({
+            .label = "MultiRegionOddSizedDescriptor",
+            .usage = GVM::RHI::BufferUsage::CopyDst | GVM::RHI::BufferUsage::Storage | GVM::RHI::BufferUsage::MapRead | GVM::RHI::BufferUsage::MapWrite,
+            .size = sizeof(oddRegions),
         });
 
         ASSERT_FALSE(srcBuffer.isNull());
         ASSERT_FALSE(dstBuffer.isNull());
+        ASSERT_FALSE(oddDstBuffer.isNull());
         ASSERT_FALSE(regionBuffer.isNull());
+        ASSERT_FALSE(oddRegionBuffer.isNull());
 
         std::array<std::uint8_t, 24> srcBytes = {};
         std::array<std::uint8_t, 24> dstBytes = {};
+        std::array<std::uint8_t, 6> oddDstBytes = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
         for (std::size_t index = 0; index < srcBytes.size(); ++index)
         {
             srcBytes[index] = static_cast<std::uint8_t>(0x40u + index);
@@ -962,32 +915,65 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         }
 
         srcBuffer->map();
-        dstBuffer->map();
-        auto *srcMapped = static_cast<std::uint8_t *>(srcBuffer->getMappedRange(0, srcBytes.size()));
-        auto *dstMapped = static_cast<std::uint8_t *>(dstBuffer->getMappedRange(0, dstBytes.size()));
-        ASSERT_NE(srcMapped, nullptr);
-        ASSERT_NE(dstMapped, nullptr);
-        std::memcpy(srcMapped, srcBytes.data(), srcBytes.size());
-        std::memcpy(dstMapped, dstBytes.data(), dstBytes.size());
+        std::memcpy(srcBuffer->getMappedRange(0, srcBytes.size()), srcBytes.data(), srcBytes.size());
         srcBuffer->unmap();
+
+        dstBuffer->map();
+        std::memcpy(dstBuffer->getMappedRange(0, dstBytes.size()), dstBytes.data(), dstBytes.size());
         dstBuffer->unmap();
 
+        oddDstBuffer->map();
+        std::memcpy(oddDstBuffer->getMappedRange(0, oddDstBytes.size()), oddDstBytes.data(), oddDstBytes.size());
+        oddDstBuffer->unmap();
+
         regionBuffer->map();
-        const GVM::RHI::BufferCopyRegion region = {
-            .srcOffset = 1,
-            .dstOffset = 2,
-            .size = 8,
-        };
-        auto *regionMapped = static_cast<GVM::RHI::BufferCopyRegion *>(regionBuffer->getMappedRange(0, sizeof(region)));
-        ASSERT_NE(regionMapped, nullptr);
-        *regionMapped = region;
+        std::memcpy(regionBuffer->getMappedRange(0, sizeof(regions)), regions.data(), sizeof(regions));
         regionBuffer->unmap();
 
-        EXPECT_THROW(device->getMainQueue()->copyBufferToBufferMultipleRegion(srcBuffer, dstBuffer, regionBuffer, 1), std::invalid_argument);
+        oddRegionBuffer->map();
+        std::memcpy(oddRegionBuffer->getMappedRange(0, sizeof(oddRegions)), oddRegions.data(), sizeof(oddRegions));
+        oddRegionBuffer->unmap();
 
-        device->freeBuffer(regionBuffer);
-        device->freeBuffer(dstBuffer);
-        device->freeBuffer(srcBuffer);
+        auto encoder = device->getMainQueue()->createCommandEncoder();
+        ASSERT_TRUE(static_cast<bool>(encoder));
+        encoder->begin();
+        auto computePass = encoder->beginComputePass({.label = "DirectMultiRegionComputeCopy"});
+        computePass->copyBufferToBufferMultipleRegion(srcBuffer, dstBuffer, regionBuffer, static_cast<uint32_t>(regions.size()));
+        computePass->copyBufferToBufferMultipleRegion(srcBuffer, oddDstBuffer, oddRegionBuffer, static_cast<uint32_t>(oddRegions.size()));
+        computePass->end();
+        encoder->end();
+
+        const auto dstReadback = device->getMainQueue()->readBufferAsync(GVM::RHI::BufferRange{dstBuffer, 0, dstBytes.size()});
+        const auto oddReadback = device->getMainQueue()->readBufferAsync(GVM::RHI::BufferRange{oddDstBuffer, 0, oddDstBytes.size()});
+        device->getMainQueue()->submit({encoder});
+        dstReadback->wait();
+        oddReadback->wait();
+
+        std::array<std::uint8_t, 24> expectedDst = dstBytes;
+        for (const auto &r : regions)
+        {
+            std::memcpy(expectedDst.data() + r.dstOffset, srcBytes.data() + r.srcOffset, r.size);
+        }
+        std::array<std::uint8_t, 24> actualDst = {};
+        ASSERT_EQ(dstReadback->getData().size(), actualDst.size());
+        std::memcpy(actualDst.data(), dstReadback->getData().data(), actualDst.size());
+        EXPECT_EQ(actualDst, expectedDst);
+
+        std::array<std::uint8_t, 6> expectedOdd = oddDstBytes;
+        for (const auto &r : oddRegions)
+        {
+            std::memcpy(expectedOdd.data() + r.dstOffset, srcBytes.data() + r.srcOffset, r.size);
+        }
+        std::array<std::uint8_t, 6> actualOdd = {};
+        ASSERT_EQ(oddReadback->getData().size(), actualOdd.size());
+        std::memcpy(actualOdd.data(), oddReadback->getData().data(), actualOdd.size());
+        EXPECT_EQ(actualOdd, expectedOdd);
+
+        oddRegionBuffer.reset();
+        regionBuffer.reset();
+        oddDstBuffer.reset();
+        dstBuffer.reset();
+        srcBuffer.reset();
     }
 
     TEST_F(RhiExecutionTest, RepeatedResourceCreationRoundTripDoesNotCrash)
@@ -1028,9 +1014,9 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
             ASSERT_FALSE(texture.isNull());
             ASSERT_FALSE(sampler.isNull());
 
-            device->freeSampler(sampler);
-            device->freeTexture(texture);
-            device->freeBuffer(buffer);
+            sampler.reset();
+            texture.reset();
+            buffer.reset();
         }
     }
 
@@ -1055,7 +1041,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         queue->submit(encoders);
 
         EXPECT_EQ(actual, expected);
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 
     /// Verifies a direct-mapped queue readback on a queue with no prior submission resolves during an empty submit.
@@ -1085,7 +1071,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         queue->submit(encoders);
 
         EXPECT_EQ(actual, expected);
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 
     TEST_F(RhiExecutionTest, QueueReadBufferStagesCopySrcOnlySourceIntoCpuMemory)
@@ -1109,7 +1095,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         queue->submit(encoders);
 
         EXPECT_EQ(actual, expected);
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 
     TEST_F(RhiExecutionTest, RepeatedBlockingReadbacksReuseUploadStorageWithoutPresenting)
@@ -1138,7 +1124,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
             if (iteration == 0) { initialResourceBytes = device->getDiagnosticsResourceSnapshot().totalEstimatedBytes; }
         }
         EXPECT_LE(device->getDiagnosticsResourceSnapshot().totalEstimatedBytes, initialResourceBytes);
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 
     TEST_F(RhiExecutionTest, MetalQueuePreservesSequentialUploadStagingWithinOneFrame)
@@ -1191,7 +1177,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         for (uint32_t uploadIndex = 0u; uploadIndex < UploadCount; ++uploadIndex)
         {
             EXPECT_EQ(actualValues[uploadIndex], expectedValues[uploadIndex]);
-            device->freeBuffer(buffers[uploadIndex]);
+            buffers[uploadIndex].reset();
         }
     }
 
@@ -1247,7 +1233,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         EXPECT_EQ(stateAfterSecondRead.lastWriteStageMaskBits, stateAfterWrite.lastWriteStageMaskBits);
         EXPECT_EQ(stateAfterSecondRead.lastWriteAccessMaskBits, stateAfterWrite.lastWriteAccessMaskBits);
 
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 
     TEST_F(RhiExecutionTest, SubmittedOrderOverridesRecordedOrderAndPreservesDisjointRanges)
@@ -1267,7 +1253,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         const uint32_t firstValue = 17u * 0x01010101u;
         const uint32_t secondValue = 29u * 0x01010101u;
         EXPECT_EQ(values, (std::array<uint32_t, 4>{firstValue, firstValue, secondValue, secondValue}));
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 
     TEST_F(RhiExecutionTest, FillBufferPreservesBackendPatternAndRangeBoundaries)
@@ -1298,7 +1284,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
             for (size_t index = 1u; index + 1u < wordCount; ++index)
                 ASSERT_EQ(values[index], expected) << "word=" << index;
         }
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 
     TEST_F(RhiExecutionTest, FillBufferAcceptsByteValueOnBothBackends)
@@ -1316,7 +1302,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         queue->readBuffer(GVM::RHI::BufferRange(buffer), values.data(), sizeof(values));
         queue->submit({});
         EXPECT_EQ(values, (std::array<uint32_t, 4>{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu}));
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 
     TEST_F(RhiExecutionTest, AbandonedEncoderDoesNotPublishBufferStateOrWrites)
@@ -1336,7 +1322,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         queue->writeBuffer(GVM::RHI::BufferRange(buffer), expected.data(), sizeof(expected));
         queue->readBuffer(GVM::RHI::BufferRange(buffer), values.data(), sizeof(values)); queue->submit({});
         EXPECT_EQ(values, expected);
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 
     TEST_F(RhiExecutionTest, CoreQueueReadTextureMatchesCoreQueueWriteTextureForMipReadback)
@@ -1369,7 +1355,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
             ->submit();
 
         EXPECT_EQ(readbackBytes, mipLevelOneBytes);
-        device->freeTexture(texture);
+        texture.reset();
     }
 
     TEST_F(RhiExecutionTest, CoreQueueReadTextureMatchesCoreQueueWriteTextureFor3DVolume)
@@ -1401,79 +1387,8 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
             ->submit();
 
         EXPECT_EQ(readbackBytes, volumeBytes);
-        device->freeTexture(texture);
+        texture.reset();
     }
-    /** Rejects oversized region counts before inspecting descriptors beyond their allocation. */
-    TEST_F(RhiExecutionTest, CopyBufferMultipleRegionRejectsDescriptorCountBeyondCapacity)
-    {
-        using namespace GVM::RHI;
-        const auto usage = BufferUsage::Storage | BufferUsage::MapWrite | BufferUsage::CopySrc | BufferUsage::CopyDst;
-        auto source = device->createBuffer({.usage = usage, .size = 16u});
-        auto destination = device->createBuffer({.usage = usage, .size = 16u});
-        auto regions = device->createBuffer({.usage = usage, .size = sizeof(BufferCopyRegion)});
-        EXPECT_THROW(device->getMainQueue()->copyBufferToBufferMultipleRegion(
-            source, destination, regions, ~uint32_t(0)), std::exception);
-        device->freeBuffer(regions);
-        device->freeBuffer(destination);
-        device->freeBuffer(source);
-    }
-
-    /** Rejects explicit mip and layer counts that would wrap the end of a texture view. */
-    TEST_F(RhiExecutionTest, TextureViewsRejectWrappedMipAndLayerCounts)
-    {
-        using namespace GVM::RHI;
-        auto texture = device->createTexture({
-            .usage = TextureUsage::TextureBinding,
-            .dimension = TextureDimension::e2D,
-            .size = {8u, 8u, 1u},
-            .format = TextureFormat::RGBA8Unorm,
-            .mipLevelCount = 2u,
-            .arrayLayerCount = 2u,
-        });
-        TextureViewDescriptor view;
-        view.baseMipLevel = 1u;
-        view.mipLevelCount = ~uint32_t(0);
-        EXPECT_THROW(texture->createView(view), std::out_of_range);
-        view.baseMipLevel = 0u;
-        view.mipLevelCount = 1u;
-        view.baseArrayLayer = 1u;
-        view.arrayLayerCount = ~uint32_t(0);
-        EXPECT_THROW(texture->createView(view), std::out_of_range);
-        device->freeTexture(texture);
-    }
-
-    /** Rejects view dimensions that cannot be created from the texture shape on both backends. */
-    TEST_F(RhiExecutionTest, TextureViewsRejectIncompatibleDimensions)
-    {
-        using namespace GVM::RHI;
-        auto volume = device->createTexture({
-            .usage = TextureUsage::TextureBinding,
-            .dimension = TextureDimension::e3D,
-            .size = {8u, 8u, 8u},
-            .format = TextureFormat::RGBA8Unorm,
-            .mipLevelCount = 1u,
-            .arrayLayerCount = 1u,
-        });
-        TextureViewDescriptor planarView;
-        planarView.dimension = TextureViewDimension::e2D;
-        EXPECT_THROW(volume->createView(planarView), std::invalid_argument);
-        device->freeTexture(volume);
-
-        auto layers = device->createTexture({
-            .usage = TextureUsage::TextureBinding,
-            .dimension = TextureDimension::e2D,
-            .size = {8u, 8u, 1u},
-            .format = TextureFormat::RGBA8Unorm,
-            .mipLevelCount = 1u,
-            .arrayLayerCount = 4u,
-        });
-        TextureViewDescriptor cubeView;
-        cubeView.dimension = TextureViewDimension::Cube;
-        cubeView.arrayLayerCount = 4u;
-        EXPECT_THROW(layers->createView(cubeView), std::invalid_argument);
-        device->freeTexture(layers);
-    }
-
     /** Round-trips a compressed 2D-array upload whose buffer layout spaces layers farther apart than the image rows. */
     TEST_F(RhiExecutionTest, WriteThenReadCompressedArrayTextureWithExplicitRowsPerImage)
     {
@@ -1533,7 +1448,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
                 uploadBytes.data() + layer * bytesPerImage,
                 layerPayloadBytes));
         }
-        device->freeTexture(texture);
+        texture.reset();
     }
 
     /// Provides a one-color-attachment framebuffer for QueueProxy ordering render tests.
@@ -1587,8 +1502,8 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         queue->readBuffer(GVM::RHI::BufferRange(destination), &copied, sizeof(copied));
         queue->submit();
         EXPECT_EQ(copied, hoistedValue);
-        device->freeBuffer(destination);
-        device->freeBuffer(source);
+        destination.reset();
+        source.reset();
     }
 
     /** Verifies that queued QueueProxy writes execute in call order among themselves. */
@@ -1645,8 +1560,8 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
 
         EXPECT_EQ(bufferReadback, expectedValues);
         EXPECT_EQ(textureReadback, secondPixels);
-        device->freeTexture(texture);
-        device->freeBuffer(buffer);
+        texture.reset();
+        buffer.reset();
     }
 
     /** Verifies that a QueueProxy read queued before submit() observes the recorded passes once the submission completes. */
@@ -1685,9 +1600,9 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
                 ->submit();
 
             EXPECT_EQ(readback, passValue);
-            device->freeBuffer(destination);
+            destination.reset();
         }
-        device->freeBuffer(source);
+        source.reset();
     }
 
     /** Verifies that a QueueProxy texture read queued before submit() observes the recorded pass output. */
@@ -1738,8 +1653,8 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
             ->submit();
 
         EXPECT_EQ(readback, passPixels);
-        device->freeTexture(texture);
-        device->freeBuffer(source);
+        texture.reset();
+        source.reset();
     }
 
     /** Verifies that queue writes are hoisted ahead of queue reads regardless of call order. */
@@ -1765,159 +1680,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
             ->submit();
 
         EXPECT_EQ(readback, hoistedValue);
-        device->freeBuffer(buffer);
-    }
-
-    TEST_F(RhiExecutionTest, DiscardsPendingPassesWhenBlitRecordingThrows)
-    {
-        GVM::Core::DeviceProxy coreDevice(device);
-        auto queue = coreDevice->graphicsQueue(0);
-        constexpr auto usage = GVM::RHI::BufferUsage::CopyDst | GVM::RHI::BufferUsage::CopySrc;
-        auto source = device->createBuffer({.label = "QueueProxyDiscardBlitSource", .usage = usage, .size = sizeof(uint32_t)});
-        auto destination = device->createBuffer({.label = "QueueProxyDiscardBlitDestination", .usage = usage, .size = sizeof(uint32_t)});
-        ASSERT_FALSE(source.isNull());
-        ASSERT_FALSE(destination.isNull());
-
-        const uint32_t sentinel = 0xdeadbeefu;
-        const uint32_t value = 0x12345678u;
-        uint32_t readback = 0u;
-
-        queue->writeBuffer(GVM::RHI::BufferRange(destination), &sentinel, sizeof(sentinel))
-            ->writeBuffer(GVM::RHI::BufferRange(source), &value, sizeof(value))
-            ->blitPass("DiscardedCopy", GVM::Core::copyBufferToBuffer(source, 0, destination, 0, sizeof(uint32_t)));
-
-        EXPECT_THROW(
-            queue->blitPass(
-                "ThrowingBlitPass",
-                GVM::Core::BlitPassTaskDescriptor{.blitFn = [](GVM::RHI::BlitPassEncoder) {
-                    throw std::runtime_error("QueueProxy test blit failure");
-                }}),
-            std::runtime_error);
-
-        queue->submit();
-        queue->readBuffer(GVM::RHI::BufferRange(destination), &readback, sizeof(readback))->submit();
-        EXPECT_EQ(readback, sentinel);
-
-        queue->blitPass("RecoveredCopy", GVM::Core::copyBufferToBuffer(source, 0, destination, 0, sizeof(uint32_t)))->submit();
-        queue->readBuffer(GVM::RHI::BufferRange(destination), &readback, sizeof(readback))->submit();
-        EXPECT_EQ(readback, value);
-        device->freeBuffer(destination);
-        device->freeBuffer(source);
-    }
-
-    TEST_F(RhiExecutionTest, DiscardsPendingPassesWhenComputeRecordingThrows)
-    {
-        GVM::Core::DeviceProxy coreDevice(device);
-        auto queue = coreDevice->graphicsQueue(0);
-        constexpr auto usage = GVM::RHI::BufferUsage::CopyDst | GVM::RHI::BufferUsage::CopySrc;
-        auto source = device->createBuffer({.label = "QueueProxyDiscardComputeSource", .usage = usage, .size = sizeof(uint32_t)});
-        auto destination = device->createBuffer({.label = "QueueProxyDiscardComputeDestination", .usage = usage, .size = sizeof(uint32_t)});
-        ASSERT_FALSE(source.isNull());
-        ASSERT_FALSE(destination.isNull());
-
-        const uint32_t sentinel = 0xdeadbeefu;
-        const uint32_t value = 0x12345678u;
-        uint32_t readback = 0u;
-
-        queue->writeBuffer(GVM::RHI::BufferRange(destination), &sentinel, sizeof(sentinel))
-            ->writeBuffer(GVM::RHI::BufferRange(source), &value, sizeof(value))
-            ->blitPass("DiscardedCopy", GVM::Core::copyBufferToBuffer(source, 0, destination, 0, sizeof(uint32_t)));
-
-        EXPECT_THROW(
-            queue->computePass(
-                "ThrowingComputePass",
-                GVM::Core::ComputePassTaskDescriptor{.dispatchFn = [](GVM::RHI::ComputePassEncoder) {
-                    throw std::runtime_error("QueueProxy test compute failure");
-                }}),
-            std::runtime_error);
-
-        queue->submit();
-        queue->readBuffer(GVM::RHI::BufferRange(destination), &readback, sizeof(readback))->submit();
-        EXPECT_EQ(readback, sentinel);
-
-        queue->blitPass("RecoveredCopy", GVM::Core::copyBufferToBuffer(source, 0, destination, 0, sizeof(uint32_t)))->submit();
-        queue->readBuffer(GVM::RHI::BufferRange(destination), &readback, sizeof(readback))->submit();
-        EXPECT_EQ(readback, value);
-        device->freeBuffer(destination);
-        device->freeBuffer(source);
-    }
-
-    TEST_F(RhiExecutionTest, DiscardsPendingPassesWhenRenderRecordingThrows)
-    {
-        GVM::Core::DeviceProxy coreDevice(device);
-        auto queue = coreDevice->graphicsQueue(0);
-        constexpr auto usage = GVM::RHI::BufferUsage::CopyDst | GVM::RHI::BufferUsage::CopySrc;
-        auto source = device->createBuffer({.label = "QueueProxyDiscardRenderSource", .usage = usage, .size = sizeof(uint32_t)});
-        auto destination = device->createBuffer({.label = "QueueProxyDiscardRenderDestination", .usage = usage, .size = sizeof(uint32_t)});
-        auto target = device->createTexture({
-            .label = "QueueProxyDiscardRenderTarget",
-            .usage = GVM::RHI::TextureUsage::RenderAttachment,
-            .dimension = GVM::RHI::TextureDimension::e2D,
-            .size = {4, 4, 1},
-            .format = GVM::RHI::TextureFormat::RGBA8Unorm,
-            .mipLevelCount = 1,
-            .arrayLayerCount = 1,
-        });
-        ASSERT_FALSE(source.isNull());
-        ASSERT_FALSE(destination.isNull());
-        ASSERT_FALSE(target.isNull());
-        const QueueOrderingRenderTarget framebuffer{.colorView = target->createView()};
-
-        const uint32_t sentinel = 0xdeadbeefu;
-        const uint32_t value = 0x12345678u;
-        uint32_t readback = 0u;
-
-        queue->writeBuffer(GVM::RHI::BufferRange(destination), &sentinel, sizeof(sentinel))
-            ->writeBuffer(GVM::RHI::BufferRange(source), &value, sizeof(value))
-            ->blitPass("DiscardedCopy", GVM::Core::copyBufferToBuffer(source, 0, destination, 0, sizeof(uint32_t)));
-
-        EXPECT_THROW(
-            queue->renderPass(
-                "ThrowingRenderPass",
-                framebuffer,
-                GVM::Core::RenderPassTaskDescriptor{.drawFn = [](GVM::RHI::RenderPassEncoder) {
-                    throw std::runtime_error("QueueProxy test render failure");
-                }}),
-            std::runtime_error);
-
-        queue->submit();
-        queue->readBuffer(GVM::RHI::BufferRange(destination), &readback, sizeof(readback))->submit();
-        EXPECT_EQ(readback, sentinel);
-
-        queue->blitPass("RecoveredCopy", GVM::Core::copyBufferToBuffer(source, 0, destination, 0, sizeof(uint32_t)))->submit();
-        queue->readBuffer(GVM::RHI::BufferRange(destination), &readback, sizeof(readback))->submit();
-        EXPECT_EQ(readback, value);
-        device->freeTexture(target);
-        device->freeBuffer(destination);
-        device->freeBuffer(source);
-    }
-
-    TEST_F(RhiExecutionTest, KeepsPendingPassesWhenTransferValidationFails)
-    {
-        GVM::Core::DeviceProxy coreDevice(device);
-        auto queue = coreDevice->graphicsQueue(0);
-        constexpr auto usage = GVM::RHI::BufferUsage::CopyDst | GVM::RHI::BufferUsage::CopySrc;
-        auto source = device->createBuffer({.label = "QueueProxyKeepSource", .usage = usage, .size = sizeof(uint32_t)});
-        auto destination = device->createBuffer({.label = "QueueProxyKeepDestination", .usage = usage, .size = sizeof(uint32_t)});
-        ASSERT_FALSE(source.isNull());
-        ASSERT_FALSE(destination.isNull());
-
-        const uint32_t value = 0x12345678u;
-        uint32_t readback = 0u;
-        const std::array<uint32_t, 4> oversized = {};
-
-        queue->writeBuffer(GVM::RHI::BufferRange(source), &value, sizeof(value))
-            ->blitPass("KeptCopy", GVM::Core::copyBufferToBuffer(source, 0, destination, 0, sizeof(uint32_t)));
-
-        EXPECT_THROW(
-            queue->writeBuffer(GVM::RHI::BufferRange(destination), oversized.data(), sizeof(oversized)),
-            std::out_of_range);
-
-        queue->submit();
-        queue->readBuffer(GVM::RHI::BufferRange(destination), &readback, sizeof(readback))->submit();
-        EXPECT_EQ(readback, value);
-        device->freeBuffer(destination);
-        device->freeBuffer(source);
+        buffer.reset();
     }
 
     /// Verifies the fixed Metal buffer table keeps a bind group bound at index 0 visible
@@ -2025,9 +1788,9 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
             EXPECT_EQ(pixels[offset + 2], 0u);
             EXPECT_EQ(pixels[offset + 3], 255u);
         }
-        device->freeTexture(target);
-        device->freeBuffer(vertexBuffer);
-        device->freeBuffer(groupBuffer);
+        target.reset();
+        vertexBuffer.reset();
+        groupBuffer.reset();
     }
 
 
@@ -2108,82 +1871,9 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
             EXPECT_EQ(pixels[offset + 2], 255u);
             EXPECT_EQ(pixels[offset + 3], 255u);
         }
-        device->freeTexture(target);
-        device->freeBuffer(indirectBuffer);
-        device->freeBuffer(vertexBuffer);
-    }
-
-    /// Verifies resubmitting an already-submitted encoder is rejected and the queue stays usable.
-    TEST_F(RhiExecutionTest, RejectsAlreadySubmittedCommandEncoder)
-    {
-        auto *queue = device->getMainQueue();
-        ASSERT_NE(queue, nullptr);
-        auto encoder = queue->createCommandEncoder();
-        ASSERT_NE(encoder, nullptr);
-        encoder->end();
-        queue->submit({encoder});
-        EXPECT_THROW(queue->submit({encoder}), std::logic_error);
-
-        const std::array<uint32_t, 4> expected = {5u, 6u, 7u, 8u};
-        auto source = device->createBuffer({
-            .label = "ResubmitUsableSource",
-            .usage = GVM::RHI::BufferUsage::CopySrc | GVM::RHI::BufferUsage::CopyDst,
-            .size = sizeof(expected),
-        });
-        auto destination = device->createBuffer({
-            .label = "ResubmitUsableDestination",
-            .usage = GVM::RHI::BufferUsage::CopySrc | GVM::RHI::BufferUsage::CopyDst,
-            .size = sizeof(expected),
-        });
-        ASSERT_FALSE(source.isNull());
-        ASSERT_FALSE(destination.isNull());
-        queue->writeBuffer(GVM::RHI::BufferRange(source), expected.data(), sizeof(expected));
-        auto copyEncoder = queue->createCommandEncoder();
-        auto copyPass = copyEncoder->beginBlitPass({});
-        copyPass->copyBufferToBuffer(GVM::RHI::BufferRange(source), GVM::RHI::BufferRange(destination));
-        copyPass->end();
-        auto readback = queue->readBufferAsync(GVM::RHI::BufferRange(destination));
-        queue->submit({copyEncoder});
-        readback->wait();
-        EXPECT_EQ(std::memcmp(readback->getData().data(), expected.data(), sizeof(expected)), 0);
-        device->freeBuffer(destination);
-        device->freeBuffer(source);
-    }
-
-    /// Verifies listing one encoder twice in a submit is rejected and the queue stays usable.
-    TEST_F(RhiExecutionTest, RejectsDuplicateCommandEncoderInSubmitList)
-    {
-        auto *queue = device->getMainQueue();
-        ASSERT_NE(queue, nullptr);
-        auto encoder = queue->createCommandEncoder();
-        ASSERT_NE(encoder, nullptr);
-        encoder->end();
-        EXPECT_THROW(queue->submit({encoder, encoder}), std::logic_error);
-
-        const std::array<uint32_t, 4> expected = {9u, 10u, 11u, 12u};
-        auto source = device->createBuffer({
-            .label = "DuplicateSubmitUsableSource",
-            .usage = GVM::RHI::BufferUsage::CopySrc | GVM::RHI::BufferUsage::CopyDst,
-            .size = sizeof(expected),
-        });
-        auto destination = device->createBuffer({
-            .label = "DuplicateSubmitUsableDestination",
-            .usage = GVM::RHI::BufferUsage::CopySrc | GVM::RHI::BufferUsage::CopyDst,
-            .size = sizeof(expected),
-        });
-        ASSERT_FALSE(source.isNull());
-        ASSERT_FALSE(destination.isNull());
-        queue->writeBuffer(GVM::RHI::BufferRange(source), expected.data(), sizeof(expected));
-        auto copyEncoder = queue->createCommandEncoder();
-        auto copyPass = copyEncoder->beginBlitPass({});
-        copyPass->copyBufferToBuffer(GVM::RHI::BufferRange(source), GVM::RHI::BufferRange(destination));
-        copyPass->end();
-        auto readback = queue->readBufferAsync(GVM::RHI::BufferRange(destination));
-        queue->submit({copyEncoder});
-        readback->wait();
-        EXPECT_EQ(std::memcmp(readback->getData().data(), expected.data(), sizeof(expected)), 0);
-        device->freeBuffer(destination);
-        device->freeBuffer(source);
+        target.reset();
+        indirectBuffer.reset();
+        vertexBuffer.reset();
     }
 
 } // namespace
@@ -2210,7 +1900,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         const auto bytes = readback->getData();
         ASSERT_EQ(bytes.size(), 32u);
         EXPECT_EQ(std::memcmp(bytes.data(), expected.data(), 32u), 0);
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 
     /// Verifies isReady() is false before submission and true after the readback completes.
@@ -2233,7 +1923,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         queue->submit({});
         readback->wait();
         EXPECT_TRUE(readback->isReady());
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 
     /// Verifies releasing a Readback before submission is safe; the tracker retains it until completion.
@@ -2255,7 +1945,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
             ASSERT_TRUE(readback != nullptr);
         }
         queue->submit({});
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 
     /// Verifies multiple readbacks in flight at once each resolve to their own bytes.
@@ -2288,12 +1978,12 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         {
             readbacks[index]->wait();
             EXPECT_EQ(std::memcmp(readbacks[index]->getData().data(), patterns[index].data(), 16u), 0);
-            device->freeBuffer(buffers[index]);
+            buffers[index].reset();
         }
     }
 
-    /// Keeps a direct source readable after explicit free and safely drops submitted and unsubmitted reads after device teardown.
-    TEST_F(RhiExecutionTest, AsyncReadbackReleaseAcrossDeviceTeardown)
+    /// Keeps a direct source readable after dropping caller handles and cleanly retires submitted and unsubmitted reads.
+    TEST_F(RhiExecutionTest, AsyncReadbackRetainsSourceAndDropsCleanly)
     {
         using namespace GVM::RHI;
         auto *queue = device->getMainQueue();
@@ -2303,16 +1993,15 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         std::memset(source->getMappedRange(0, 4), 73, 4);
         source->unmap();
         auto submitted = queue->readBufferAsync({source, 0, 4});
-        device->freeBuffer(source);
+        source.reset();
+        source.reset();
         queue->submit({});
         submitted->wait();
         ASSERT_EQ(submitted->getData().size(), 4u);
         EXPECT_EQ(submitted->getData()[3], 73u);
         auto pending = queue->readBufferAsync({privateSource, 0, 4});
-        device->freeBuffer(privateSource);
-        destroyInstance(instance);
-        instance = nullptr;
-        device = nullptr;
+        privateSource.reset();
+        privateSource.reset();
         submitted.reset();
         pending.reset();
     }
@@ -2338,7 +2027,6 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
             auto discarded = queue->readBufferAsync({buffer, 0, 4});
             discarded.reset();
             EXPECT_FALSE(bytes->isReady());
-            EXPECT_THROW(bytes->wait(), std::logic_error);
             ASSERT_TRUE(queue->submit({}, {}).wait(5'000'000'000));
             ASSERT_TRUE(bytes->isReady());
             ASSERT_TRUE(pixels->isReady());
@@ -2355,8 +2043,8 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         first.reset();
         queue->submit({});
         EXPECT_EQ(device->getDiagnosticsResourceSnapshot().entries.size(), baseline);
-        device->freeTexture(texture);
-        device->freeBuffer(buffer);
+        texture.reset();
+        buffer.reset();
     }
 
     /// Verifies a texture readback preserves row-pitch layout across each row.
@@ -2401,7 +2089,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         {
             EXPECT_EQ(std::memcmp(bytes.data() + row * bytesPerRow, sourceData.data() + row * bytesPerRow, bytesPerRow), 0);
         }
-        device->freeTexture(texture);
+        texture.reset();
     }
 
     /// Verifies direct-mapped and staging readbacks both return correct bytes.
@@ -2438,8 +2126,8 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
             EXPECT_EQ(mappableBytes[index], 0x11u);
             EXPECT_EQ(stagingBytes[index], 0x22u);
         }
-        device->freeBuffer(staging);
-        device->freeBuffer(mappable);
+        staging.reset();
+        mappable.reset();
     }
 
     /// Verifies a typed GpuReadback via QueueProxy returns the written value after submit and wait.
@@ -2465,5 +2153,7 @@ fragment float4 write_white_main(PersistenceVertexOut input [[stage_in]])
         {
             EXPECT_EQ(actual[index], expected[index]);
         }
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
+
+

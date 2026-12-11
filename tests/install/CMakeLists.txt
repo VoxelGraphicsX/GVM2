@@ -3,22 +3,21 @@ project(GVMInstalledConsumer LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 find_package(GVM CONFIG REQUIRED)
 
-set(GVM_UGLC_EXECUTABLE "" CACHE FILEPATH "Host UGLC executable used to compile the installed SDK fixture.")
-set(GVM_UGLC_RESOURCE_DIR "" CACHE PATH "Optional Clang resource directory for the host UGLC executable.")
-if(NOT EXISTS "${GVM_UGLC_EXECUTABLE}")
-    message(FATAL_ERROR "Set GVM_UGLC_EXECUTABLE to a built host UGLC executable.")
+set(GVM_UGLC_EXECUTABLE "${GVM_UGLC_EXECUTABLE}" CACHE FILEPATH "Host UGLC executable used to compile the installed SDK fixture.")
+set(GVM_UGLC_RESOURCE_DIR "${GVM_UGLC_RESOURCE_DIR}" CACHE PATH "Optional Clang resource directory for the host UGLC executable.")
+if(GVM_UGLC_EXECUTABLE AND EXISTS "${GVM_UGLC_EXECUTABLE}")
+    set(_gvm_installed_uglc "${GVM_UGLC_EXECUTABLE}")
+elseif(TARGET GVM::UGLC)
+    set(_gvm_installed_uglc GVM::UGLC)
+else()
+    message(FATAL_ERROR "Installed GVM package did not export GVM::UGLC; set GVM_UGLC_EXECUTABLE explicitly.")
 endif()
-set(UGLC_COMMON_INCLUDE_DIRS)
-foreach(_target GVM::UGLHeaders EASTL EABase)
-    get_target_property(_include_dirs ${_target} INTERFACE_INCLUDE_DIRECTORIES)
-    list(APPEND UGLC_COMMON_INCLUDE_DIRS ${_include_dirs})
-endforeach()
 add_executable(gvm_installed_consumer main.cpp)
 target_link_libraries(gvm_installed_consumer PRIVATE GVM::GVM)
 UGLCOMPILE(gvm_installed_consumer
     "${CMAKE_CURRENT_SOURCE_DIR}/InstalledCompute.hpp"
     "${CMAKE_CURRENT_BINARY_DIR}/generated"
-    "${GVM_UGLC_EXECUTABLE}"
+    "${_gvm_installed_uglc}"
     UGLC_ARGS --shader-pipeline=uglir)
 
 enable_testing()

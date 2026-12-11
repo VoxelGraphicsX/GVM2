@@ -4,7 +4,8 @@
 
 #include <vector>
 
-static_assert(std::is_trivially_copyable_v<GVM::RHI::BufferRange>);
+static_assert(std::is_copy_constructible_v<GVM::RHI::BufferRange>);
+static_assert(std::is_move_constructible_v<GVM::RHI::BufferRange>);
 
 namespace
 {
@@ -36,125 +37,62 @@ namespace
 
         void unmap() override {}
 
-        void destroy() override {}
-
     private:
         std::vector<unsigned char> mStorage;
     };
 
-    TEST(BufferRangeTests, NullBufferThrows)
-    {
-        EXPECT_THROW((GVM::RHI::BufferRange(GVM::RHI::Buffer{})), std::invalid_argument);
-    }
-
-    TEST(BufferRangeTests, OffsetPastEndThrows)
-    {
-        GVM::RHI::BufferPool pool;
-        pool.init();
-
-        const auto handle = pool.alloc(new DummyBuffer(64, "OffsetBuffer"));
-        EXPECT_THROW((GVM::RHI::BufferRange(handle, 65)), std::out_of_range);
-        EXPECT_THROW((GVM::RHI::BufferRange(handle, 65, GVM::RHI::WholeSize)), std::out_of_range);
-        EXPECT_THROW((GVM::RHI::BufferRange(handle, 65, 4)), std::out_of_range);
-
-        pool.freeByHandle(handle);
-    }
-
-    TEST(BufferRangeTests, SizePastEndThrows)
-    {
-        GVM::RHI::BufferPool pool;
-        pool.init();
-
-        const auto handle = pool.alloc(new DummyBuffer(64, "SizedBuffer"));
-        EXPECT_THROW((GVM::RHI::BufferRange(handle, 0, 65)), std::out_of_range);
-        EXPECT_THROW((GVM::RHI::BufferRange(handle, 32, 33)), std::out_of_range);
-        EXPECT_THROW((GVM::RHI::BufferRange(handle, 64, 1)), std::out_of_range);
-
-        pool.freeByHandle(handle);
-    }
-
     TEST(BufferRangeTests, WholeSizeClampsToBufferStorage)
     {
-        GVM::RHI::BufferPool pool;
-        pool.init();
-
-        const auto handle = pool.alloc(new DummyBuffer(64, "DummyBuffer"));
+        const GVM::RHI::Buffer handle(new DummyBuffer(64, "DummyBuffer"));
         const GVM::RHI::BufferRange range(handle, 0);
 
         EXPECT_EQ(range.offset, 0u);
         EXPECT_EQ(range.size, 64u);
-
-        pool.freeByHandle(handle);
     }
 
     TEST(BufferRangeTests, EmptyRangeAtEndIsAllowed)
     {
-        GVM::RHI::BufferPool pool;
-        pool.init();
-
-        const auto handle = pool.alloc(new DummyBuffer(64, "EmptyTailBuffer"));
+        const GVM::RHI::Buffer handle(new DummyBuffer(64, "EmptyTailBuffer"));
         const GVM::RHI::BufferRange range(handle, 64, GVM::RHI::WholeSize);
 
         EXPECT_EQ(range.offset, 64u);
         EXPECT_EQ(range.size, 0u);
-
-        pool.freeByHandle(handle);
     }
 
     TEST(BufferRangeTests, ExactFitRangeIsAllowed)
     {
-        GVM::RHI::BufferPool pool;
-        pool.init();
-
-        const auto handle = pool.alloc(new DummyBuffer(64, "ExactBuffer"));
+        const GVM::RHI::Buffer handle(new DummyBuffer(64, "ExactBuffer"));
         const GVM::RHI::BufferRange range(handle, 16, 48);
 
         EXPECT_EQ(range.offset, 16u);
         EXPECT_EQ(range.size, 48u);
-
-        pool.freeByHandle(handle);
     }
 
     TEST(BufferRangeTests, ExplicitSizeStaysUnchangedWhenInsideBounds)
     {
-        GVM::RHI::BufferPool pool;
-        pool.init();
-
-        const auto handle = pool.alloc(new DummyBuffer(128, "SizedBuffer"));
+        const GVM::RHI::Buffer handle(new DummyBuffer(128, "SizedBuffer"));
         const GVM::RHI::BufferRange range(handle, 16, 32);
 
         EXPECT_EQ(range.offset, 16u);
         EXPECT_EQ(range.size, 32u);
-
-        pool.freeByHandle(handle);
     }
 
     TEST(BufferRangeTests, ExplicitZeroSizeRemainsZero)
     {
-        GVM::RHI::BufferPool pool;
-        pool.init();
-
-        const auto handle = pool.alloc(new DummyBuffer(256, "ZeroSizedBuffer"));
+        const GVM::RHI::Buffer handle(new DummyBuffer(256, "ZeroSizedBuffer"));
         const GVM::RHI::BufferRange range(handle, 48, 0);
 
         EXPECT_EQ(range.offset, 48u);
         EXPECT_EQ(range.size, 0u);
-
-        pool.freeByHandle(handle);
     }
 
     TEST(BufferRangeTests, WholeSizeWithOffsetUsesRemainingBytes)
     {
-        GVM::RHI::BufferPool pool;
-        pool.init();
-
-        const auto handle = pool.alloc(new DummyBuffer(128, "OffsetWholeSizeBuffer"));
+        const GVM::RHI::Buffer handle(new DummyBuffer(128, "OffsetWholeSizeBuffer"));
         const GVM::RHI::BufferRange range(handle, 24, GVM::RHI::WholeSize);
 
         EXPECT_EQ(range.offset, 24u);
         EXPECT_EQ(range.size, 104u);
-
-        pool.freeByHandle(handle);
     }
 
     TEST(TimestampQueryTests, DefaultPassDescriptorsDoNotWriteTimestamps)

@@ -50,16 +50,6 @@ namespace GVM::RHI::Vulkan::Testing
         return vkQueue->getBackendSubmitCount();
     }
 
-    uint64_t getQueuePresentInternalSubmitCount(Queue queue)
-    {
-        auto *vkQueue = static_cast<GVM::RHI::Vulkan::VKQueue *>(queue);
-        if (vkQueue == nullptr)
-        {
-            throw std::invalid_argument("Vulkan::Testing::getQueuePresentInternalSubmitCount requires a valid Vulkan queue.");
-        }
-        return vkQueue->getPresentInternalSubmitCount();
-    }
-
     size_t getFramebufferCacheSize(Device device)
     {
         auto *vkDevice = static_cast<GVM::RHI::Vulkan::VKDevice *>(device);
@@ -78,6 +68,16 @@ namespace GVM::RHI::Vulkan::Testing
             throw std::invalid_argument("Vulkan::Testing::getRenderPassCacheSize requires a valid Vulkan device.");
         }
         return vkDevice->getRenderPassFramebufferCache().getRenderPassCacheSize();
+    }
+
+    uint64_t getObjectCacheCreationCount(Device device)
+    {
+        auto *vkDevice = static_cast<GVM::RHI::Vulkan::VKDevice *>(device);
+        if (vkDevice == nullptr)
+        {
+            throw std::invalid_argument("Vulkan::Testing::getObjectCacheCreationCount requires a valid Vulkan device.");
+        }
+        return vkDevice->getObjectCache().getCreationCount();
     }
 
     size_t getPipelineCompatibleRenderPassCacheSize(Device device)
@@ -148,7 +148,6 @@ namespace GVM::RHI::Vulkan::Testing
         {
             throw std::invalid_argument("Vulkan::Testing::collectReleasedResources requires a valid Vulkan device.");
         }
-        vkDevice->getResourceRegistry().collectReleasedResources();
     }
 
     void setArgumentTableCapacityForTesting(Device device, uint32_t sampledImages, uint32_t storageImages, uint32_t samplers)
@@ -159,16 +158,6 @@ namespace GVM::RHI::Vulkan::Testing
             throw std::invalid_argument("Vulkan::Testing::setArgumentTableCapacityForTesting requires a valid Vulkan device.");
         }
         vkDevice->getArgumentResources().setTableCapacitiesForTesting(sampledImages, storageImages, samplers);
-    }
-
-    bool isTextureInSteadyStateLayout(Texture texture)
-    {
-        auto *vkTexture = static_cast<GVM::RHI::Vulkan::VKTexture *>(texture.get());
-        if (vkTexture == nullptr)
-        {
-            throw std::invalid_argument("Vulkan::Testing::isTextureInSteadyStateLayout requires a valid Vulkan texture.");
-        }
-        return vkTexture->isInSteadyStateLayout();
     }
 
     namespace

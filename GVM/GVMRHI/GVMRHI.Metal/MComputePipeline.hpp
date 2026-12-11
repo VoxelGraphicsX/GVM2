@@ -5,11 +5,11 @@
 namespace GVM::RHI::Metal
 {
 
-	class MComputePipeline final : public ComputePipelineImpl
+	class GVM_RHI_TEST_API MComputePipeline final : public ComputePipelineImpl
 	{
 	public:
 		MComputePipeline();
-		~MComputePipeline();
+		~MComputePipeline() override = default;
 		void init(MDevice *device, const ComputePipelineDescriptor &descriptor);
 		MTL::ComputePipelineState *getNativePipelineState() const;
 		MTL::Size getLocalThreadGroupSize() const;
@@ -19,7 +19,7 @@ namespace GVM::RHI::Metal
 	private:
 		MDevice *mDevice = nullptr;
 		ComputePipelineDescriptor mDescriptor;
-		MTL::ComputePipelineState *mNativePipelineState = nullptr;
+		NS::SharedPtr<MTL::ComputePipelineState> mNativePipelineState;
 		MTL::Size mLocalThreadGroupSize;
 	};
 

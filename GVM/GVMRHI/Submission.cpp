@@ -1,6 +1,6 @@
 #include "Submission.hpp"
+#include "GVMAssert.hpp"
 #include "Private/SubmissionState.hpp"
-#include <stdexcept>
 
 namespace GVM::RHI
 {
@@ -42,28 +42,19 @@ namespace GVM::RHI
 
     uint64_t Submission::timelineValue() const
     {
-        if (!mState)
-        {
-            throw std::logic_error("Submission is not bound to accepted GPU work.");
-        }
+        GVM_REQUIRE(mState != nullptr, "Submission is not bound to accepted GPU work.");
         return mState->timelineValue();
     }
 
     bool Submission::isComplete() const
     {
-        if (!mState)
-        {
-            throw std::logic_error("Submission is not bound to accepted GPU work.");
-        }
+        GVM_REQUIRE(mState != nullptr, "Submission is not bound to accepted GPU work.");
         return mState->wait(0);
     }
 
     bool Submission::wait(uint64_t timeoutNanoseconds) const
     {
-        if (!mState)
-        {
-            throw std::logic_error("Submission is not bound to accepted GPU work.");
-        }
+        GVM_REQUIRE(mState != nullptr, "Submission is not bound to accepted GPU work.");
         return mState->wait(timeoutNanoseconds);
     }
 
@@ -74,10 +65,7 @@ namespace GVM::RHI
 
     bool Submission::tryAddNativeCompletionCallback(eastl::function<void()> callback) const
     {
-        if (!mState)
-        {
-            throw std::logic_error("Submission is not bound to accepted GPU work.");
-        }
+        GVM_REQUIRE(mState != nullptr, "Submission is not bound to accepted GPU work.");
         return mState->tryAddNativeCompletionCallback(eastl::move(callback));
     }
 
@@ -99,11 +87,11 @@ namespace GVM::RHI
         {
             return hostState != nullptr ? hostState->wait(hostTargetValue, timeoutNanoseconds) : true;
         }
-        const auto &first = Private::submissionStateOf(submissions.front());
-        if (!first)
+        for (const Submission &submission : submissions)
         {
-            throw std::invalid_argument("RHI::waitAny received an unbound Submission.");
+            GVM_REQUIRE(Private::submissionStateOf(submission) != nullptr, "RHI::waitAny received an unbound Submission.");
         }
+        const auto &first = Private::submissionStateOf(submissions.front());
         return first->waitAny(submissions, hostState, hostTargetValue, timeoutNanoseconds);
     }
 }

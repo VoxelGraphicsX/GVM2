@@ -348,7 +348,7 @@ function createExpectedRenderSetResources(layout, bindGroupIndex) {
       role: isTexture ? 'texture_value' : 'buffer_value',
       componentName: component.name,
       names: [component.name],
-      arrayCount: isTexture ? component.maxResourceCount : 1,
+      arrayCount: isTexture ? component.maxResourceCount + 1 : 1,
       resourceIndex: component.index + 1
     });
     binding += 1;

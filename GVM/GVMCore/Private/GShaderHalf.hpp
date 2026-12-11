@@ -1,7 +1,7 @@
 #pragma once
 
-#include <cstdint>
 #include <bit>
+#include <cstdint>
 #include <limits>
 
 namespace GVM::Core::Math
@@ -19,22 +19,38 @@ namespace GVM::Core::Math
             return static_cast<uint16_t>(sign | 0x7c00u | (fraction == 0 ? 0u : (payload == 0 ? 1u : payload)));
         }
         int32_t halfExponent = static_cast<int32_t>(exponent) - 112;
-        if (halfExponent >= 31) { return static_cast<uint16_t>(sign | 0x7c00u); }
+        if (halfExponent >= 31)
+        {
+            return static_cast<uint16_t>(sign | 0x7c00u);
+        }
         if (halfExponent <= 0)
         {
-            if (halfExponent < -10) { return sign; }
+            if (halfExponent < -10)
+            {
+                return sign;
+            }
             const uint32_t significand = fraction | 0x800000u;
             const uint32_t shift = static_cast<uint32_t>(14 - halfExponent);
             uint32_t rounded = significand >> shift;
             const uint32_t remainder = significand & ((1u << shift) - 1u);
             const uint32_t halfway = 1u << (shift - 1u);
-            if (remainder > halfway || (remainder == halfway && (rounded & 1u))) { ++rounded; }
+            if (remainder > halfway || (remainder == halfway && (rounded & 1u)))
+            {
+                ++rounded;
+            }
             return static_cast<uint16_t>(sign | rounded);
         }
         uint32_t rounded = fraction >> 13u;
         const uint32_t remainder = fraction & 0x1fffu;
-        if (remainder > 0x1000u || (remainder == 0x1000u && (rounded & 1u))) { ++rounded; }
-        if (rounded == 0x400u) { rounded = 0; ++halfExponent; }
+        if (remainder > 0x1000u || (remainder == 0x1000u && (rounded & 1u)))
+        {
+            ++rounded;
+        }
+        if (rounded == 0x400u)
+        {
+            rounded = 0;
+            ++halfExponent;
+        }
         return static_cast<uint16_t>(sign | (static_cast<uint32_t>(halfExponent) << 10u) | rounded);
     }
 
@@ -46,12 +62,22 @@ namespace GVM::Core::Math
         uint32_t fraction = value & 0x3ffu;
         if (exponent == 0)
         {
-            if (fraction == 0) { return std::bit_cast<float>(sign); }
+            if (fraction == 0)
+            {
+                return std::bit_cast<float>(sign);
+            }
             exponent = 113u;
-            while ((fraction & 0x400u) == 0) { fraction <<= 1u; --exponent; }
+            while ((fraction & 0x400u) == 0)
+            {
+                fraction <<= 1u;
+                --exponent;
+            }
             fraction &= 0x3ffu;
         }
-        else { exponent = exponent == 31u ? 255u : exponent + 112u; }
+        else
+        {
+            exponent = exponent == 31u ? 255u : exponent + 112u;
+        }
         return std::bit_cast<float>(sign | (exponent << 23u) | (fraction << 13u));
     }
 
@@ -63,7 +89,12 @@ namespace GVM::Core::Math
         /** Preserves trivial default construction for GLM unions; value-initialize with {} for zero. */
         constexpr ShaderHalf() = default;
         /** Creates a half value from its exact binary16 representation, including NaN payloads. */
-        static constexpr ShaderHalf fromBits(uint16_t value) { ShaderHalf result; result.bits = value; return result; }
+        static constexpr ShaderHalf fromBits(uint16_t value)
+        {
+            ShaderHalf result;
+            result.bits = value;
+            return result;
+        }
         /** Rounds a host float to the shader's binary16 storage representation. */
         constexpr ShaderHalf(float value) : bits(encodeShaderHalf(value)) {}
         /** Decodes binary16 storage for host arithmetic or inspection. */
@@ -106,14 +137,16 @@ namespace GVM::Core::Math
     inline bool operator>=(ShaderHalf lhs, ShaderHalf rhs) { return float(lhs) >= float(rhs); }
 
     static_assert(sizeof(ShaderHalf) == 2 && alignof(ShaderHalf) == 2);
-}
+} // namespace GVM::Core::Math
 
 namespace std
 {
     /** Exposes binary16 numeric properties to GLM's host-side scalar constraints. */
-    template <> class numeric_limits<GVM::Core::Math::ShaderHalf>
+    template <>
+    class numeric_limits<GVM::Core::Math::ShaderHalf>
     {
         using Value = GVM::Core::Math::ShaderHalf;
+
     public:
         static constexpr bool is_specialized = true;
         static constexpr bool is_signed = true;
@@ -157,4 +190,4 @@ namespace std
         /** Returns the smallest positive binary16 subnormal. */
         static constexpr Value denorm_min() noexcept { return Value::fromBits(0x0001); }
     };
-}
+} // namespace std

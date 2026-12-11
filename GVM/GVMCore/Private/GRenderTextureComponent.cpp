@@ -1,300 +1,122 @@
 #include "GRenderTextureComponent.hpp"
-#include "GGPUVectorFactory.hpp"
+#include <GVMRHI/Private/GEnumUtils.hpp>
+#include <GVMRHI/Private/TextureCopyFootprint.hpp>
+#include <EASTL/algorithm.h>
 #include <algorithm>
 #include <limits>
-#include <stdexcept>
-#include <xGEFoundation/xMath.hpp>
+
 namespace GVM::Core
 {
     namespace
     {
-        /** Describes one compressed or uncompressed texture block for upload byte validation. */
-        struct TextureBlockInfo
+        void buildTextureMipUploadDescriptors(
+            const GVM::RHI::Texture &targetTexture,
+            const RenderSetTextureComponentTextureCopyCommand &cmd,
+            const RHI::BufferRange &source,
+            eastl::vector<RHI::TextureDataLayout> &outLayouts,
+            eastl::vector<RHI::Extent3D> &outExtents)
         {
-            uint64_t width = 1u;
-            uint64_t height = 1u;
-            uint64_t bytes = 1u;
-        };
-
-        /** Returns the block footprint used to validate TextureComponent mip upload payloads. */
-        TextureBlockInfo getTextureBlockInfo(GVM::RHI::TextureFormat format)
-        {
-            TextureBlockInfo blockInfo = {};
-            switch (format)
+            const uint32_t mipCount = targetTexture->getMipLevelCount();
+            GVM_REQUIRE(cmd.mipmapOffsetBytes.size() >= mipCount,
+                "TextureComponent mip upload requires one byte offset per destination mip level.");
+            const auto blockInfo = RHI::Private::getTextureBlockInfo(targetTexture->getFormat());
+            outLayouts.resize(mipCount);
+            outExtents.resize(mipCount);
+            for (uint32_t level = 0u; level < mipCount; ++level)
             {
-            case GVM::RHI::TextureFormat::BC1RGBAUnorm:
-            case GVM::RHI::TextureFormat::BC1RGBAUnormSrgb:
-            case GVM::RHI::TextureFormat::BC4RUnorm:
-            case GVM::RHI::TextureFormat::BC4RSnorm:
-            case GVM::RHI::TextureFormat::ETC2RGB8Unorm:
-            case GVM::RHI::TextureFormat::ETC2RGB8UnormSrgb:
-            case GVM::RHI::TextureFormat::ETC2RGB8A1Unorm:
-            case GVM::RHI::TextureFormat::ETC2RGB8A1UnormSrgb:
-                blockInfo = {.width = 4u, .height = 4u, .bytes = 8u};
-                break;
-
-            case GVM::RHI::TextureFormat::BC2RGBAUnorm:
-            case GVM::RHI::TextureFormat::BC2RGBAUnormSrgb:
-            case GVM::RHI::TextureFormat::BC3RGBAUnorm:
-            case GVM::RHI::TextureFormat::BC3RGBAUnormSrgb:
-            case GVM::RHI::TextureFormat::BC5RGUnorm:
-            case GVM::RHI::TextureFormat::BC5RGSnorm:
-            case GVM::RHI::TextureFormat::BC6HRGBUfloat:
-            case GVM::RHI::TextureFormat::BC6HRGBFloat:
-            case GVM::RHI::TextureFormat::BC7RGBAUnorm:
-            case GVM::RHI::TextureFormat::BC7RGBAUnormSrgb:
-            case GVM::RHI::TextureFormat::EACR11Unorm:
-            case GVM::RHI::TextureFormat::EACR11Snorm:
-            case GVM::RHI::TextureFormat::EACRG11Unorm:
-            case GVM::RHI::TextureFormat::EACRG11Snorm:
-            case GVM::RHI::TextureFormat::ASTC4x4Unorm:
-            case GVM::RHI::TextureFormat::ASTC4x4UnormSrgb:
-                blockInfo = {.width = 4u, .height = 4u, .bytes = 16u};
-                break;
-
-            case GVM::RHI::TextureFormat::ASTC5x4Unorm:
-            case GVM::RHI::TextureFormat::ASTC5x4UnormSrgb:
-                blockInfo = {.width = 5u, .height = 4u, .bytes = 16u};
-                break;
-
-            case GVM::RHI::TextureFormat::ASTC5x5Unorm:
-            case GVM::RHI::TextureFormat::ASTC5x5UnormSrgb:
-                blockInfo = {.width = 5u, .height = 5u, .bytes = 16u};
-                break;
-
-            case GVM::RHI::TextureFormat::ASTC6x5Unorm:
-            case GVM::RHI::TextureFormat::ASTC6x5UnormSrgb:
-                blockInfo = {.width = 6u, .height = 5u, .bytes = 16u};
-                break;
-
-            case GVM::RHI::TextureFormat::ASTC6x6Unorm:
-            case GVM::RHI::TextureFormat::ASTC6x6UnormSrgb:
-                blockInfo = {.width = 6u, .height = 6u, .bytes = 16u};
-                break;
-
-            case GVM::RHI::TextureFormat::ASTC8x5Unorm:
-            case GVM::RHI::TextureFormat::ASTC8x5UnormSrgb:
-                blockInfo = {.width = 8u, .height = 5u, .bytes = 16u};
-                break;
-
-            case GVM::RHI::TextureFormat::ASTC8x6Unorm:
-            case GVM::RHI::TextureFormat::ASTC8x6UnormSrgb:
-                blockInfo = {.width = 8u, .height = 6u, .bytes = 16u};
-                break;
-
-            case GVM::RHI::TextureFormat::ASTC8x8Unorm:
-            case GVM::RHI::TextureFormat::ASTC8x8UnormSrgb:
-                blockInfo = {.width = 8u, .height = 8u, .bytes = 16u};
-                break;
-
-            case GVM::RHI::TextureFormat::ASTC10x5Unorm:
-            case GVM::RHI::TextureFormat::ASTC10x5UnormSrgb:
-                blockInfo = {.width = 10u, .height = 5u, .bytes = 16u};
-                break;
-
-            case GVM::RHI::TextureFormat::ASTC10x6Unorm:
-            case GVM::RHI::TextureFormat::ASTC10x6UnormSrgb:
-                blockInfo = {.width = 10u, .height = 6u, .bytes = 16u};
-                break;
-
-            case GVM::RHI::TextureFormat::ASTC10x8Unorm:
-            case GVM::RHI::TextureFormat::ASTC10x8UnormSrgb:
-                blockInfo = {.width = 10u, .height = 8u, .bytes = 16u};
-                break;
-
-            case GVM::RHI::TextureFormat::ASTC10x10Unorm:
-            case GVM::RHI::TextureFormat::ASTC10x10UnormSrgb:
-                blockInfo = {.width = 10u, .height = 10u, .bytes = 16u};
-                break;
-
-            case GVM::RHI::TextureFormat::ASTC12x10Unorm:
-            case GVM::RHI::TextureFormat::ASTC12x10UnormSrgb:
-                blockInfo = {.width = 12u, .height = 10u, .bytes = 16u};
-                break;
-
-            case GVM::RHI::TextureFormat::ASTC12x12Unorm:
-            case GVM::RHI::TextureFormat::ASTC12x12UnormSrgb:
-                blockInfo = {.width = 12u, .height = 12u, .bytes = 16u};
-                break;
-
-            case GVM::RHI::TextureFormat::R8Unorm:
-            case GVM::RHI::TextureFormat::R8Snorm:
-            case GVM::RHI::TextureFormat::R8Uint:
-            case GVM::RHI::TextureFormat::R8Sint:
-                blockInfo = {.width = 1u, .height = 1u, .bytes = 1u};
-                break;
-
-            case GVM::RHI::TextureFormat::R16Uint:
-            case GVM::RHI::TextureFormat::R16Sint:
-            case GVM::RHI::TextureFormat::R16Float:
-            case GVM::RHI::TextureFormat::Depth16Unorm:
-            case GVM::RHI::TextureFormat::RG8Unorm:
-            case GVM::RHI::TextureFormat::RG8Snorm:
-            case GVM::RHI::TextureFormat::RG8Uint:
-            case GVM::RHI::TextureFormat::RG8Sint:
-                blockInfo = {.width = 1u, .height = 1u, .bytes = 2u};
-                break;
-
-            case GVM::RHI::TextureFormat::R32Float:
-            case GVM::RHI::TextureFormat::Depth32Float:
-            case GVM::RHI::TextureFormat::R32Uint:
-            case GVM::RHI::TextureFormat::R32Sint:
-            case GVM::RHI::TextureFormat::RG16Uint:
-            case GVM::RHI::TextureFormat::RG16Sint:
-            case GVM::RHI::TextureFormat::RG16Float:
-            case GVM::RHI::TextureFormat::RGBA8Unorm:
-            case GVM::RHI::TextureFormat::RGBA8UnormSrgb:
-            case GVM::RHI::TextureFormat::RGBA8Snorm:
-            case GVM::RHI::TextureFormat::RGBA8Uint:
-            case GVM::RHI::TextureFormat::RGBA8Sint:
-            case GVM::RHI::TextureFormat::BGRA8Unorm:
-            case GVM::RHI::TextureFormat::BGRA8UnormSrgb:
-            case GVM::RHI::TextureFormat::RGB10A2Uint:
-            case GVM::RHI::TextureFormat::RGB10A2Unorm:
-            case GVM::RHI::TextureFormat::RG11B10Ufloat:
-            case GVM::RHI::TextureFormat::RGB9E5Ufloat:
-                blockInfo = {.width = 1u, .height = 1u, .bytes = 4u};
-                break;
-
-            case GVM::RHI::TextureFormat::RG32Float:
-            case GVM::RHI::TextureFormat::RG32Uint:
-            case GVM::RHI::TextureFormat::RG32Sint:
-            case GVM::RHI::TextureFormat::RGBA16Uint:
-            case GVM::RHI::TextureFormat::RGBA16Sint:
-            case GVM::RHI::TextureFormat::RGBA16Float:
-                blockInfo = {.width = 1u, .height = 1u, .bytes = 8u};
-                break;
-
-            case GVM::RHI::TextureFormat::RGBA32Float:
-            case GVM::RHI::TextureFormat::RGBA32Uint:
-            case GVM::RHI::TextureFormat::RGBA32Sint:
-                blockInfo = {.width = 1u, .height = 1u, .bytes = 16u};
-                break;
-
-            default:
-                throw std::runtime_error("TextureComponent::performTextureCopy encountered an unsupported texture format.");
-            }
-            return blockInfo;
-        }
-
-        /** Computes the byte count required by one TextureComponent mip upload. */
-        uint64_t computeMipUploadByteSize(GVM::RHI::TextureFormat format, uint32_t width, uint32_t height)
-        {
-            const auto blockInfo = getTextureBlockInfo(format);
-            const uint64_t blocksX = (static_cast<uint64_t>(width) + blockInfo.width - 1u) / blockInfo.width;
-            const uint64_t blocksY = (static_cast<uint64_t>(height) + blockInfo.height - 1u) / blockInfo.height;
-            const uint64_t rowBytes = blocksX * blockInfo.bytes;
-            if (blocksY != 0u && rowBytes > ~uint64_t(0) / blocksY)
-                throw std::overflow_error("Texture mip payload exceeds the supported byte-size range.");
-            return rowBytes * blocksY;
-        }
-
-        /** Validates that a queued TextureComponent copy command has a complete in-bounds staging payload. */
-        void validateTextureCopyCommand(const RenderSetTextureComponentTextureCopyCommand &cmd)
-        {
-            if (cmd.stagingBuffer.isNull())
-            {
-                throw std::invalid_argument("TextureComponent::performTextureCopy requires a valid staging buffer.");
-            }
-            if (cmd.width == 0u || cmd.height == 0u)
-            {
-                throw std::invalid_argument("TextureComponent::performTextureCopy requires non-zero texture dimensions.");
-            }
-            if (cmd.mipmapOffsetBytes.size() > 32u)
-                throw std::invalid_argument("TextureComponent mip count exceeds the 32-bit texture dimension range.");
-            if (cmd.mipmapOffsetBytes.empty())
-            {
-                throw std::invalid_argument("TextureComponent::performTextureCopy requires at least one mip offset.");
-            }
-
-            uint64_t previousOffset = 0u;
-            for (size_t level = 0; level < cmd.mipmapOffsetBytes.size(); ++level)
-            {
-                const uint64_t mipOffset = cmd.mipmapOffsetBytes[level];
-                const uint32_t mipWidth = std::max(1u, cmd.width >> level);
-                const uint32_t mipHeight = std::max(1u, cmd.height >> level);
-                const uint64_t mipByteSize = computeMipUploadByteSize(cmd.format, mipWidth, mipHeight);
-                if (level > 0u && mipOffset < previousOffset)
-                {
-                    throw std::invalid_argument("TextureComponent::performTextureCopy requires mip offsets in ascending order.");
-                }
-                if (mipOffset > cmd.copyByteSize || mipByteSize > cmd.copyByteSize - mipOffset)
-                {
-                    throw std::invalid_argument("TextureComponent::performTextureCopy received mip offsets that exceed the recorded staging payload.");
-                }
-                previousOffset = mipOffset;
+                const RHI::Extent3D size = {
+                    .width = eastl::max(1u, targetTexture->getWidth() >> level),
+                    .height = eastl::max(1u, targetTexture->getHeight() >> level),
+                    .depth = 1u,
+                };
+                const uint32_t blocksX = static_cast<uint32_t>((uint64_t(size.width) + blockInfo.width - 1u) / blockInfo.width);
+                const uint32_t blocksY = static_cast<uint32_t>((uint64_t(size.height) + blockInfo.height - 1u) / blockInfo.height);
+                const uint64_t tightRowBytes = uint64_t(blocksX) * blockInfo.bytes;
+                const uint64_t relativeOffset = cmd.mipmapOffsetBytes[level];
+                GVM_REQUIRE(relativeOffset <= source.size && (tightRowBytes * uint64_t(blocksY)) <= source.size - relativeOffset,
+                    "TextureComponent mip upload source range is smaller than the requested mip region.");
+                const RHI::TextureDataLayout layout = {
+                    .offset = source.offset + relativeOffset,
+                    .bytesPerRow = static_cast<uint32_t>(tightRowBytes),
+                    .rowsPerImage = blocksY,
+                };
+                (void)RHI::Private::computeTextureCopyFootprint(
+                    "TextureComponent::appendTextureCopyBlitTask", targetTexture->getFormat(), layout, size, 1u);
+                outLayouts[level] = layout;
+                outExtents[level] = size;
             }
         }
 
-        /** Returns the bindless sampled texture descriptor count, including the extra fallback descriptor. */
-        uint32_t getTextureComponentBindlessDescriptorCountOrThrow(uint64_t maxTextureCount)
+        uint32_t getBindlessDescriptorCount(uint64_t maxTextureCount)
         {
-            if (maxTextureCount == 0u)
-            {
-                throw std::invalid_argument("TextureComponent requires maxTextureCount > 0 so RenderSet can reserve bindless texture descriptors.");
-            }
-            if (maxTextureCount >= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
-            {
-                throw std::out_of_range("TextureComponent maxTextureCount is too large for a uint32_t bindless descriptor count.");
-            }
+            GVM_REQUIRE(maxTextureCount > 0u && maxTextureCount < static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()),
+                "TextureComponent requires 0 < maxTextureCount < UINT32_MAX.");
             return static_cast<uint32_t>(maxTextureCount + 1u);
         }
 
-        /** Returns the byte count occupied by one entity's fixed texture slot index page. */
         uint64_t getPerEntityTextureIndexBytes()
         {
             return sizeof(RenderComponentIndex) * static_cast<uint64_t>(RenderTextureMaxTextureCountPerEntity);
+        }
+
+        RenderComponentIndexCopyInfo stageTextureIndexPage(
+            RenderEntityIndex entity,
+            const RenderComponentIndex (&indices)[RenderTextureMaxTextureCountPerEntity],
+            StagingLinearAllocator &allocator)
+        {
+            RenderComponentIndexCopyInfo info{};
+            info.GPUBufferDstOffset = static_cast<uint32_t>(entity * getPerEntityTextureIndexBytes());
+            info.size = static_cast<uint32_t>(getPerEntityTextureIndexBytes());
+            info.CPUDataSrcOffset = allocator.appendRaw(indices, info.size, alignof(RenderComponentIndex));
+            return info;
         }
     } // namespace
 
     void TextureComponent::alloc(RenderEntityIndex entity, const RenderSetTextureComponentAllocInfo &allocInfo)
     {
-        if (allocInfo.textures.size() > static_cast<size_t>(RenderTextureMaxTextureCountPerEntity))
-        {
-            throw std::invalid_argument("TextureComponent supports at most 8 texture slots per entity.");
-        }
-
+        GVM_REQUIRE(allocInfo.textures.size() <= static_cast<size_t>(RenderTextureMaxTextureCountPerEntity),
+            "TextureComponent supports at most 8 texture slots per entity.");
         eastl::vector<eastl::string> textureNames(allocInfo.textures.size());
-        std::lock_guard lock(mMtx);
-        for (size_t textureIndex = 0; textureIndex < allocInfo.textures.size(); textureIndex++)
+        for (size_t textureIndex = 0u; textureIndex < allocInfo.textures.size(); ++textureIndex)
         {
             const auto &textureInfo = allocInfo.textures[textureIndex];
-            if (textureInfo.textureName.empty())
-            {
-                throw std::runtime_error("Texture name can't be empty");
-            }
-
-            const auto existingInfoIt = mTextureUseInfos.find(textureInfo.textureName);
+            GVM_REQUIRE(!textureInfo.textureName.empty(), "TextureComponent texture name cannot be empty.");
             RenderComponentIndex componentIndex = RenderComponentNullIndex;
-            if (existingInfoIt != mTextureUseInfos.end())
+            const auto existingIt = mTextureUseInfos.find(textureInfo.textureName);
+            if (existingIt != mTextureUseInfos.end())
             {
-                existingInfoIt->second.useCount++;
-                componentIndex = existingInfoIt->second.index;
+                const auto &existingTex = mTextureSlots[existingIt->second.index].texture;
+                const bool hasExplicitSpec = textureInfo.data != nullptr || textureInfo.width != 0u || textureInfo.height != 0u;
+                if (hasExplicitSpec && !existingTex.isNull())
+                {
+                    GVM_REQUIRE(textureInfo.width == existingTex->getWidth() &&
+                            textureInfo.height == existingTex->getHeight() &&
+                            textureInfo.format == existingTex->getFormat(),
+                        "TextureComponent received the same texture name with mismatched dimensions or format.");
+                    GVM_REQUIRE(textureInfo.mipmapOffsetBytes.empty() ||
+                            textureInfo.mipmapOffsetBytes.size() == existingTex->getMipLevelCount(),
+                        "TextureComponent received the same texture name with a mismatched mip level count.");
+                }
+                existingIt->second.useCount++;
+                componentIndex = existingIt->second.index;
             }
             else
             {
                 componentIndex = mTextureLibFreeList.allocIndex();
-                if (componentIndex >= mTextureLib.size())
-                {
-                    mTextureLibFreeList.collectIndex(componentIndex);
-                    throw std::out_of_range("TextureComponent exhausted the configured bindless texture descriptor capacity.");
-                }
-
+                GVM_REQUIRE(componentIndex < mTextureSlots.size(),
+                    "TextureComponent exhausted the configured bindless texture descriptor capacity.");
                 GVM::RHI::Texture texture = createTexture(textureInfo);
                 GVM::RHI::TextureView view = texture->createView();
-                mTextureLib[componentIndex] = texture;
-                mTextureViewLib[componentIndex] = view;
+                mTextureSlots[componentIndex] = TextureSlot{eastl::move(texture), eastl::move(view)};
                 mTextureUseInfos.emplace(textureInfo.textureName, TextureUseInfo{.index = componentIndex, .useCount = 1});
                 ++mTextureLibGenerationCounter;
             }
-
             mComponentIndex.write(
                 entity * static_cast<uint64_t>(RenderTextureMaxTextureCountPerEntity) + textureIndex,
                 componentIndex);
             textureNames[textureIndex] = textureInfo.textureName;
         }
-
-        mEntities.write(entity, ComponentUseInfo{.textureNames = textureNames});
+        mEntities.write(entity, ComponentUseInfo{.textureNames = eastl::move(textureNames)});
         if (mComponentIndexBuffer != nullptr)
         {
             mComponentIndexBuffer->reserveGPUBytes((entity + 1u) * getPerEntityTextureIndexBytes());
@@ -303,43 +125,34 @@ namespace GVM::Core
 
     RenderComponentIndexCopyInfo TextureComponent::getComponentIndexAllocInfo(RenderEntityIndex entity, StagingLinearAllocator &allocator)
     {
-        RenderComponentIndexCopyInfo info{};
-        if (!check(entity))
+        bool hasTextures = false;
+        mEntities.withRead(entity, [&hasTextures](const ComponentUseInfo &useInfo)
         {
-            return info;
+            hasTextures = !useInfo.textureNames.empty();
+        });
+        if (!hasTextures)
+        {
+            return {};
         }
-
         RenderComponentIndex componentIndices[RenderTextureMaxTextureCountPerEntity] = {};
         std::fill_n(componentIndices, RenderTextureMaxTextureCountPerEntity, RenderComponentNullIndex);
         mComponentIndex.copyRangeTo(
             entity * static_cast<uint64_t>(RenderTextureMaxTextureCountPerEntity),
             componentIndices,
             RenderTextureMaxTextureCountPerEntity);
-
-        info.GPUBufferDstOffset = static_cast<uint32_t>(entity * getPerEntityTextureIndexBytes());
-        info.size = static_cast<uint32_t>(getPerEntityTextureIndexBytes());
-        info.CPUDataSrcOffset = allocator.appendRaw(componentIndices, info.size, alignof(RenderComponentIndex));
-        return info;
+        return stageTextureIndexPage(entity, componentIndices, allocator);
     }
 
-    /** Records a null texture page only for a live binding before its allocation is released. */
     RenderComponentIndexCopyInfo TextureComponent::getComponentIndexRemoveInfo(
         RenderEntityIndex entity, StagingLinearAllocator &allocator)
     {
-        RenderComponentIndexCopyInfo info{};
         if (!check(entity))
         {
-            return info;
+            return {};
         }
-
         RenderComponentIndex componentIndices[RenderTextureMaxTextureCountPerEntity] = {};
-        std::fill_n(componentIndices, RenderTextureMaxTextureCountPerEntity,
-                    RenderComponentNullIndex);
-        info.GPUBufferDstOffset = static_cast<uint32_t>(entity * getPerEntityTextureIndexBytes());
-        info.size = static_cast<uint32_t>(getPerEntityTextureIndexBytes());
-        info.CPUDataSrcOffset =
-            allocator.appendRaw(componentIndices, info.size, alignof(RenderComponentIndex));
-        return info;
+        std::fill_n(componentIndices, RenderTextureMaxTextureCountPerEntity, RenderComponentNullIndex);
+        return stageTextureIndexPage(entity, componentIndices, allocator);
     }
 
     uint64_t TextureComponent::getPerEntityComponentIndexStorageBytes() const
@@ -347,83 +160,167 @@ namespace GVM::Core
         return getPerEntityTextureIndexBytes();
     }
 
-    GVM::RHI::Texture TextureComponent::createTexture(const RenderSetTextureComponentTextureInfo &info)
+    GVM::RHI::Texture TextureComponent::createTexture(const RenderSetTextureComponentTextureInfo &info) const
     {
-        GVM::RHI::TextureDescriptor textureDescriptor = {};
-        textureDescriptor.label = info.textureName;
-        textureDescriptor.arrayLayerCount = 1u;
-        textureDescriptor.mipLevelCount = static_cast<uint32_t>(info.mipmapOffsetBytes.size());
-        textureDescriptor.size.width = info.width;
-        textureDescriptor.size.height = info.height;
-        textureDescriptor.size.depth = 1u;
-        textureDescriptor.dimension = GVM::RHI::TextureDimension::e2D;
-        textureDescriptor.format = info.format;
-        textureDescriptor.usage = GVM::RHI::TextureUsage::TextureBinding | GVM::RHI::TextureUsage::CopyDst;
-
-        return mDevice->createTexture(textureDescriptor);
+        GVM_REQUIRE(!info.mipmapOffsetBytes.empty(),
+            "TextureComponent::createTexture requires non-empty mipmapOffsetBytes.");
+        GVM::RHI::TextureDescriptor desc = {};
+        desc.label = info.textureName;
+        desc.arrayLayerCount = 1u;
+        desc.mipLevelCount = static_cast<uint32_t>(info.mipmapOffsetBytes.size());
+        desc.size = {info.width, info.height, 1u};
+        desc.dimension = GVM::RHI::TextureDimension::e2D;
+        desc.format = info.format;
+        desc.usage = GVM::RHI::TextureUsage::TextureBinding | GVM::RHI::TextureUsage::CopyDst;
+        return mDevice->createTexture(desc);
     }
 
-    void TextureComponent::performTextureCopy(const RenderSetTextureComponentTextureCopyCommand &cmd)
+    void TextureComponent::appendTextureCopyBlitTask(
+        const RenderSetTextureComponentTextureCopyCommand &cmd,
+        eastl::vector<BlitPassTaskDescriptor> &blitTasks)
     {
-        validateTextureCopyCommand(cmd);
+        GVM_REQUIRE(!cmd.stagingBuffer.isNull() && !cmd.targetTexture.isNull(),
+            "TextureComponent::appendTextureCopyBlitTask requires valid staging buffer and target texture.");
+        (void)RenderSetUpdateDetail::validateTextureMipOffsets(
+            cmd.format, cmd.width, cmd.height, cmd.copyByteSize, cmd.mipmapOffsetBytes);
+        GVM::RHI::Texture targetTexture = cmd.targetTexture;
+        const RHI::BufferRange source(cmd.stagingBuffer, cmd.stagingBufferOffset, cmd.copyByteSize);
+        eastl::vector<RHI::TextureDataLayout> layouts;
+        eastl::vector<RHI::Extent3D> extents;
+        buildTextureMipUploadDescriptors(targetTexture, cmd, source, layouts, extents);
 
-        std::lock_guard lock(mMtx);
-        auto &textureInfo = mTextureUseInfos.at(cmd.textureName);
-        mDevice->getMainQueue()->uploadTexture(
-            mTextureLib.at(textureInfo.index),
-            GVM::RHI::BufferRange(cmd.stagingBuffer, cmd.stagingBufferOffset, cmd.copyByteSize),
-            cmd.mipmapOffsetBytes);
-    }
-
-    void TextureComponent::resizeBuffer()
-    {
-        if (mComponentIndexBuffer != nullptr)
+        BlitPassTaskDescriptor task;
+        task.weight = Private::estimateTransferPassWeight(source.size);
+        task.requiresMainQueue = RHI::Private::isDepthStencilFormat(targetTexture->getFormat());
+        task.requiresComputeCapableQueue = true;
+        task.resources.complete = true;
+        task.resources.accesses = {
+            Private::PassResourceAccess::buffer(source, false),
+            Private::PassResourceAccess::textureRange(
+                targetTexture.get(), true, 0u, static_cast<uint32_t>(layouts.size()), 0u, 1u, RHI::TextureAspect::All),
+        };
+        auto stagingBuffer = source.buffer;
+        task.blitFn = [stagingBuffer = eastl::move(stagingBuffer),
+                       destination = eastl::move(targetTexture),
+                       layouts = eastl::move(layouts),
+                       extents = eastl::move(extents)](GVM::RHI::BlitPassEncoder blit)
         {
-            mComponentIndexBuffer->commitStorage();
+            for (size_t level = 0u; level < layouts.size(); ++level)
+            {
+                blit->copyBufferToTexture(
+                    {.layout = layouts[level], .buffer = stagingBuffer},
+                    {.texture = destination, .mipLevel = static_cast<uint32_t>(level)},
+                    extents[level]);
+            }
+        };
+        blitTasks.push_back(eastl::move(task));
+    }
+
+    eastl::vector<uint64_t> TextureComponent::buildBindlessHandleTable() const
+    {
+        const uint32_t descriptorCount = getBindlessDescriptorCount(mMaxTextureCount);
+        const uint64_t fallbackHandle = !mEmptyTexture.view.isNull() ? mEmptyTexture.view->getBindlessHandle() : 0u;
+        eastl::vector<uint64_t> handles(descriptorCount, fallbackHandle);
+        const size_t slotCount = eastl::min<size_t>(mTextureSlots.size(), static_cast<size_t>(mMaxTextureCount));
+        for (size_t slotIndex = 0u; slotIndex < slotCount; ++slotIndex)
+        {
+            if (!mTextureSlots[slotIndex].view.isNull())
+            {
+                handles[slotIndex] = mTextureSlots[slotIndex].view->getBindlessHandle();
+            }
         }
+        handles[mMaxTextureCount] = fallbackHandle;
+        return handles;
+    }
+
+    void TextureComponent::uploadBindlessHandleTableHost()
+    {
+        if (mDevice == nullptr || mMaxTextureCount == 0u ||
+            (!mBindlessHandleBuffer.isNull() && mPublishedBindlessHandleGeneration == mTextureLibGenerationCounter))
+        {
+            return;
+        }
+        const eastl::vector<uint64_t> handles = buildBindlessHandleTable();
+        mBindlessHandleBuffer = RenderSetUpdateDetail::createAndUploadStorageBufferHost(
+            mDevice,
+            mTextureComponentName + "_BindlessHandles_GEN_" + eastl::to_string(mTextureLibGenerationCounter),
+            handles.data(),
+            handles.size() * sizeof(uint64_t),
+            sizeof(uint64_t));
+        mPublishedBindlessHandleGeneration = mTextureLibGenerationCounter;
+    }
+
+    GVM::RHI::Buffer TextureComponent::getBindlessHandleBuffer() const
+    {
+        return mBindlessHandleBuffer;
+    }
+
+    GVM::RHI::Texture TextureComponent::getTextureByName(const eastl::string &textureName) const
+    {
+        const auto it = mTextureUseInfos.find(textureName);
+        if (it == mTextureUseInfos.end() || it->second.index >= mTextureSlots.size())
+        {
+            return {};
+        }
+        return mTextureSlots[it->second.index].texture;
+    }
+
+    GVM::RHI::TextureView TextureComponent::getTextureViewAtSlot(size_t slotIndex) const
+    {
+        if (slotIndex < mTextureSlots.size())
+        {
+            return mTextureSlots[slotIndex].view;
+        }
+        return slotIndex == mTextureSlots.size() ? mEmptyTexture.view : GVM::RHI::TextureView{};
+    }
+
+    void TextureComponent::createFallbackEmptyTexture(const eastl::string &componentName)
+    {
+        GVM::RHI::TextureDescriptor desc = {};
+        desc.label = componentName + "_EmptyTexture";
+        desc.arrayLayerCount = 1u;
+        desc.mipLevelCount = 1u;
+        desc.size = {1u, 1u, 1u};
+        desc.dimension = GVM::RHI::TextureDimension::e2D;
+        desc.format = GVM::RHI::TextureFormat::RGBA8Unorm;
+        desc.usage = GVM::RHI::TextureUsage::TextureBinding | GVM::RHI::TextureUsage::CopyDst;
+        GVM::RHI::Texture emptyTex = mDevice->createTexture(desc);
+        const uint8_t zeroPixel[4] = {0u, 0u, 0u, 0u};
+        mDevice->getMainQueue()->writeTexture(
+            {.texture = emptyTex, .mipLevel = 0u, .origin = {0u, 0u, 0u}},
+            zeroPixel, sizeof(zeroPixel),
+            {.offset = 0u, .bytesPerRow = sizeof(zeroPixel), .rowsPerImage = 1u},
+            {1u, 1u, 1u});
+        GVM::RHI::TextureView emptyView = emptyTex->createView();
+        mEmptyTexture = TextureSlot{eastl::move(emptyTex), eastl::move(emptyView)};
     }
 
     void TextureComponent::create(GVM::RHI::Device device, const TextureComponentCreateInfo &info)
     {
-        (void)getTextureComponentBindlessDescriptorCountOrThrow(info.maxTextureCount);
+        (void)getBindlessDescriptorCount(info.maxTextureCount);
         mDevice = device;
         mTextureComponentName = info.textureComponentName;
         mMaxTextureCount = info.maxTextureCount;
 
-        GVM::RHI::TextureDescriptor textureDescriptor = {};
-        textureDescriptor.label = info.textureComponentName + "_EmptyTexture";
-        textureDescriptor.arrayLayerCount = 1u;
-        textureDescriptor.mipLevelCount = 1u;
-        textureDescriptor.size.width = 1u;
-        textureDescriptor.size.height = 1u;
-        textureDescriptor.size.depth = 1u;
-        textureDescriptor.dimension = GVM::RHI::TextureDimension::e2D;
-        textureDescriptor.format = GVM::RHI::TextureFormat::RGBA8Unorm;
-        textureDescriptor.usage = GVM::RHI::TextureUsage::TextureBinding | GVM::RHI::TextureUsage::CopyDst;
-        mEmptyTexture = mDevice->createTexture(textureDescriptor);
-        mEmptyTextureView = mEmptyTexture->createView();
-
-        mTextureLib.resize(static_cast<size_t>(mMaxTextureCount), mEmptyTexture);
-        mTextureViewLib.resize(static_cast<size_t>(mMaxTextureCount), mEmptyTextureView);
+        createFallbackEmptyTexture(info.textureComponentName);
+        mTextureSlots.assign(static_cast<size_t>(mMaxTextureCount), mEmptyTexture);
 
         const uint64_t indexGrowthBytes = getPerEntityTextureIndexBytes() * info.dataElementIncreamentCount;
-        mComponentIndexBuffer = createGPUVectorStorage<uint8_t>(
-            device,
-            info.textureComponentName + "_Index",
-            GVM::RHI::BufferUsage::Storage,
-            indexGrowthBytes,
-            indexGrowthBytes);
-        mComponentIndexBuffer->reserveGPUBytes(indexGrowthBytes);
-        mComponentIndexBuffer->commitStorage();
+        mComponentIndexBuffer = RenderSetUpdateDetail::createInitialGPUVector(
+            device, info.textureComponentName + "_Index", GVM::RHI::BufferUsage::Storage, indexGrowthBytes, true, 0xFFu);
 
         mComponentIndex.create(
             {.dataName = info.textureComponentName + "_IndexData",
              .dataElementStorageSize = sizeof(RenderComponentIndex),
              .dataElementIncreamentCount = info.dataElementIncreamentCount * static_cast<uint64_t>(RenderTextureMaxTextureCountPerEntity)},
             RenderComponentNullIndex);
-
-        mEntities.create({.dataName = info.textureComponentName + "_mEntities", .dataElementStorageSize = sizeof(ComponentUseInfo), .dataElementIncreamentCount = info.dataElementIncreamentCount}, {});
+        mEntities.create(
+            {.dataName = info.textureComponentName + "_mEntities",
+             .dataElementStorageSize = sizeof(ComponentUseInfo),
+             .dataElementIncreamentCount = info.dataElementIncreamentCount},
+            {});
         ++mTextureLibGenerationCounter;
+        uploadBindlessHandleTableHost();
     }
 
     GVM::RHI::Buffer TextureComponent::getComponentIndexBuffer() const
@@ -441,65 +338,105 @@ namespace GVM::Core
         return mComponentIndexBuffer != nullptr ? mComponentIndexBuffer->generation() : 0u;
     }
 
-    void TextureComponent::appendBindGroupLayoutEntries(eastl::vector<GVM::RHI::BindGroupLayoutEntry> &entries, uint32_t &bindingIndex) const
-    {
-        GVM::RHI::BindGroupLayoutEntry componentIndexEntry = {};
-        componentIndexEntry.binding = bindingIndex++;
-        componentIndexEntry.visibility = GVM::RHI::ShaderStage::Compute | GVM::RHI::ShaderStage::Vertex | GVM::RHI::ShaderStage::Fragment;
-        componentIndexEntry.buffer.type = GVM::RHI::BufferBindingType::Storage;
-        componentIndexEntry.buffer.access = GVM::RHI::StorageBufferAccess::ReadOnly;
-        entries.push_back(componentIndexEntry);
-
-        GVM::RHI::BindGroupLayoutEntry resourceEntry = getBindGroupLayoutEntry();
-        resourceEntry.binding = bindingIndex++;
-        resourceEntry.visibility = GVM::RHI::ShaderStage::Compute | GVM::RHI::ShaderStage::Vertex | GVM::RHI::ShaderStage::Fragment;
-        entries.push_back(resourceEntry);
-    }
-
-    void TextureComponent::appendBindGroupEntries(eastl::vector<GVM::RHI::BindGroupEntry> &entries, uint32_t &bindingIndex) const
-    {
-        GVM::RHI::BindGroupEntry componentIndexEntry = {};
-        componentIndexEntry.binding = bindingIndex++;
-        componentIndexEntry.buffer = GVM::RHI::BufferRange(getComponentIndexBuffer());
-        entries.push_back(componentIndexEntry);
-
-        GVM::RHI::BindGroupEntry resourceEntry = getResourceBindGroupEntry();
-        resourceEntry.binding = bindingIndex++;
-        entries.push_back(resourceEntry);
-    }
-
-    RenderComponentBindingGeneration TextureComponent::getBindGroupGeneration() const
-    {
-        return {
-            .resource = getResourceGenerationCounter(),
-            .componentIndex = getComponentIndexBufferGenerationCounter(),
-        };
-    }
-
     GVM::RHI::BindGroupLayoutEntry TextureComponent::getBindGroupLayoutEntry() const
     {
         GVM::RHI::BindGroupLayoutEntry entry = {};
         entry.visibility = GVM::RHI::ShaderStage::Compute | GVM::RHI::ShaderStage::Vertex | GVM::RHI::ShaderStage::Fragment;
         entry.texture.sampleType = GVM::RHI::TextureSampleType::Float;
         entry.texture.viewDimension = GVM::RHI::TextureViewDimension::e2D;
-        entry.maxCount = getTextureComponentBindlessDescriptorCountOrThrow(mMaxTextureCount);
-
+        entry.maxCount = getBindlessDescriptorCount(mMaxTextureCount);
         return entry;
     }
 
     GVM::RHI::BindGroupEntry TextureComponent::getResourceBindGroupEntry() const
     {
         GVM::RHI::BindGroupEntry entry = {};
-        eastl::vector<GVM::RHI::TextureView> textureViews = mTextureViewLib;
-        textureViews.push_back(mEmptyTextureView);
-        entry.textureView = textureViews;
-
+        eastl::vector<GVM::RHI::TextureView> textureViews;
+        textureViews.reserve(mTextureSlots.size() + 1u);
+        for (const auto &slot : mTextureSlots)
+        {
+            textureViews.push_back(slot.view);
+        }
+        textureViews.push_back(mEmptyTexture.view);
+        entry.textureView = eastl::move(textureViews);
         return entry;
+    }
+
+    bool TextureComponent::needsStorageExpansion() const
+    {
+        return (mComponentIndexBuffer != nullptr && mComponentIndexBuffer->needsExpansion()) ||
+            mBindlessHandleBuffer.isNull() ||
+            mPublishedBindlessHandleGeneration != mTextureLibGenerationCounter;
+    }
+
+    eastl::shared_ptr<const eastl::vector<GVM::RHI::TextureView>> TextureComponent::getCachedLiveTextureViews() const
+    {
+        if (mCachedLiveTextureViews != nullptr && mCachedLiveTextureViewsGeneration == mTextureLibGenerationCounter)
+        {
+            return mCachedLiveTextureViews;
+        }
+        auto views = eastl::make_shared<eastl::vector<GVM::RHI::TextureView>>();
+        views->reserve(mTextureUseInfos.size() + 1u);
+        if (!mEmptyTexture.view.isNull())
+        {
+            views->push_back(mEmptyTexture.view);
+        }
+        for (const auto &[name, info] : mTextureUseInfos)
+        {
+            (void)name;
+            if (info.index < mTextureSlots.size() && !mTextureSlots[info.index].view.isNull())
+            {
+                views->push_back(mTextureSlots[info.index].view);
+            }
+        }
+        mCachedLiveTextureViews = eastl::move(views);
+        mCachedLiveTextureViewsGeneration = mTextureLibGenerationCounter;
+        return mCachedLiveTextureViews;
+    }
+
+    void TextureComponent::expandStorage(
+        GVM::RHI::Device device,
+        const GVM::RHI::Buffer &patternBuffer,
+        eastl::vector<ComputePassTaskDescriptor> &computeTasks)
+    {
+        RenderSetUpdateDetail::expandGPUVectorForCompute(device, patternBuffer, mComponentIndexBuffer.get(), true, 0xFFu, computeTasks);
+    }
+
+    void TextureComponent::syncBindlessTable(
+        GVM::RHI::Device device,
+        eastl::vector<ComputePassTaskDescriptor> &computeTasks)
+    {
+        if (device == nullptr || mMaxTextureCount == 0u ||
+            (!mBindlessHandleBuffer.isNull() && mPublishedBindlessHandleGeneration == mTextureLibGenerationCounter))
+        {
+            return;
+        }
+        const eastl::vector<uint64_t> handles = buildBindlessHandleTable();
+        mBindlessHandleBuffer = RenderSetUpdateDetail::createStorageTableBuffer(
+            device,
+            mTextureComponentName + "_BindlessHandles_GEN_" + eastl::to_string(mTextureLibGenerationCounter),
+            handles.size() * sizeof(uint64_t),
+            sizeof(uint64_t));
+        mPublishedBindlessHandleGeneration = mTextureLibGenerationCounter;
+        RenderSetUpdateDetail::appendComputeUploadBytesTask(
+            device,
+            mTextureComponentName + "_BindlessHandlesStaging",
+            handles.data(),
+            handles.size() * sizeof(uint64_t),
+            mBindlessHandleBuffer,
+            computeTasks);
+    }
+
+    void TextureComponent::populateViewComponentData(Private::RenderSetViewComponentData &outData) const
+    {
+        outData.indexBuffer = mComponentIndexBuffer != nullptr ? mComponentIndexBuffer->gpuBuffer() : GVM::RHI::Buffer{};
+        outData.bindlessHandleBuffer = mBindlessHandleBuffer;
+        outData.liveTextureViews = getCachedLiveTextureViews();
     }
 
     uint64_t TextureComponent::getResourceElementCountForRenderSetAccessBounds() const
     {
-        return getTextureComponentBindlessDescriptorCountOrThrow(mMaxTextureCount);
+        return getBindlessDescriptorCount(mMaxTextureCount);
     }
 
     uint64_t TextureComponent::getComponentIndexElementCountForRenderSetAccessBounds() const
@@ -509,58 +446,41 @@ namespace GVM::Core
 
     bool TextureComponent::check(const eastl::string &textureName) const
     {
-        std::lock_guard lock(mMtx);
-        if (textureName.empty())
-        {
-            return false;
-        }
-        auto res = mTextureUseInfos.find(textureName);
-        return res != mTextureUseInfos.end();
+        return !textureName.empty() && mTextureUseInfos.find(textureName) != mTextureUseInfos.end();
     }
 
     bool TextureComponent::check(RenderEntityIndex entity) const
     {
-        std::lock_guard lock(mMtx);
-        return mEntities.contains(entity) && !mEntities.read(entity).textureNames.empty();
-    }
-
-    void TextureComponent::update()
-    {
-        resizeBuffer();
+        bool hasTextures = false;
+        mEntities.withRead(entity, [&hasTextures](const ComponentUseInfo &info)
+        {
+            hasTextures = !info.textureNames.empty();
+        });
+        return hasTextures;
     }
 
     void TextureComponent::remove(RenderEntityIndex entity)
     {
-        std::lock_guard lock(mMtx);
         if (!mEntities.contains(entity))
         {
             return;
         }
-
-        auto componentInfo = mEntities.read(entity);
-        for (size_t textureIndex = 0; textureIndex < componentInfo.textureNames.size(); textureIndex++)
+        const auto componentInfo = mEntities.read(entity);
+        for (size_t textureIndex = 0u; textureIndex < componentInfo.textureNames.size(); ++textureIndex)
         {
-            const auto &textureName = componentInfo.textureNames[textureIndex];
-            auto textureUseInfoIt = mTextureUseInfos.find(textureName);
+            auto textureUseInfoIt = mTextureUseInfos.find(componentInfo.textureNames[textureIndex]);
             if (textureUseInfoIt == mTextureUseInfos.end())
             {
                 continue;
             }
-
-            auto &textureUseInfo = textureUseInfoIt->second;
-            textureUseInfo.useCount--;
-            if (textureUseInfo.useCount == 0)
+            if (--textureUseInfoIt->second.useCount == 0)
             {
-                if (textureUseInfo.index < mTextureLib.size() && !mTextureLib[textureUseInfo.index].isNull() && mTextureLib[textureUseInfo.index] != mEmptyTexture)
+                const RenderComponentIndex freedSlot = textureUseInfoIt->second.index;
+                if (freedSlot < mTextureSlots.size())
                 {
-                    mDevice->freeTexture(mTextureLib[textureUseInfo.index]);
+                    mTextureSlots[freedSlot] = mEmptyTexture;
                 }
-                if (textureUseInfo.index < mTextureLib.size())
-                {
-                    mTextureLib[textureUseInfo.index] = mEmptyTexture;
-                    mTextureViewLib[textureUseInfo.index] = mEmptyTextureView;
-                }
-                mTextureLibFreeList.collectIndex(textureUseInfo.index);
+                mTextureLibFreeList.collectIndex(freedSlot);
                 mTextureUseInfos.erase(textureUseInfoIt);
                 ++mTextureLibGenerationCounter;
             }
@@ -568,23 +488,18 @@ namespace GVM::Core
                 entity * static_cast<uint64_t>(RenderTextureMaxTextureCountPerEntity) + textureIndex,
                 RenderComponentNullIndex);
         }
-
         mEntities.write(entity, {});
     }
 
     void TextureComponent::destroy()
     {
-        for (auto &texture : mTextureLib)
-        {
-            if (!texture.isNull() && texture != mEmptyTexture)
-            {
-                mDevice->freeTexture(texture);
-            }
-        }
-        if (!mEmptyTexture.isNull())
-        {
-            mDevice->freeTexture(mEmptyTexture);
-        }
+        mBindlessHandleBuffer.reset();
+        mPublishedBindlessHandleGeneration = 0u;
+        mCachedLiveTextureViews.reset();
+        mCachedLiveTextureViewsGeneration = 0u;
+        mTextureSlots.clear();
+        mEmptyTexture = {};
+        mTextureUseInfos.clear();
         if (mComponentIndexBuffer != nullptr)
         {
             mComponentIndexBuffer->destroy();
@@ -592,11 +507,6 @@ namespace GVM::Core
         }
         mComponentIndex.clear();
         mEntities.clear();
-        mTextureUseInfos.clear();
-        mTextureLib.clear();
-        mTextureViewLib.clear();
-        mEmptyTexture.reset();
-        mEmptyTextureView.reset();
+        mTextureLibFreeList.reset();
     }
-
 } // namespace GVM::Core

@@ -783,4 +783,764 @@ namespace GpuGraphFixture
         return execution.get();
     }
 
+    /// Packed vertex element stored inside GeometryTaskGraphRenderSet and consumed at [[VertexInput0]].
+    struct GpuDrivenVertex
+    {
+        float4 position [[Attribute0]];
+        float4 color [[Attribute1]];
+    };
+
+    /// Per-entity instance record controlling visibility, placement, and bindless texture selection.
+    struct GpuDrivenInstanceData
+    {
+        float4 offsetAndScale;
+        uint visible;
+        uint textureSlot;
+        uint onlyDefaultPass;
+        uint pad;
+    };
+
+    /// Standard five-word indexed indirect draw command written by GPU culling.
+    struct GpuDrivenIndexedIndirectCommand
+    {
+        uint indexCount = 0u;
+        uint instanceCount = 0u;
+        uint firstIndex = 0u;
+        int vertexOffset = 0;
+        uint firstInstance = 0u;
+    };
+
+    /// Geometry and bindless texture RenderSet updated inside TaskGraph and bound via [[Args0]].
+    struct GeometryTaskGraphRenderSet : public IRenderSet
+    {
+        constructor(
+            BufferComponent<GpuDrivenVertex> vertices [[RenderSetVertexBuffer]],
+            BufferComponent<uint> indices [[RenderSetIndexBuffer]],
+            BufferComponent<GpuDrivenInstanceData> instances,
+            (TextureComponent<half4, 8> textures))
+        {
+        }
+    };
+
+    /// Samples an entity's bindless mip-zero tint through an IN RenderSetView<T> and IN Sampler helper boundary.
+    inline float4 sampleEntityTint(
+        IN RenderSetView<GeometryTaskGraphRenderSet> geometry,
+        IN Sampler linearSampler,
+        uint entity,
+        uint slot)
+    {
+        Texture2D<half4> tex = geometry->textures->get(entity, slot);
+        return float4(tex->sampleLevel(linearSampler, float2(0.5f, 0.5f), 0.0f));
+    }
+
+    /// Culls RenderSet entities on GPU and emits default-IB and override-IB indirect command streams.
+    class [[LocalWorkGroupSize(64, 1, 1)]] GpuDrivenCullCompute final : public IComputeClass
+    {
+    public:
+        /// Binds GeometryTaskGraphRenderSet view at Args0 alongside indirect command, count, sampler, and texture arguments.
+        constructor(
+            RenderSetView<GeometryTaskGraphRenderSet> geometry [[Args0]],
+            RWStructuredBuffer<GpuDrivenIndexedIndirectCommand> defaultCommands [[Args1]],
+            RWStructuredBuffer<GpuDrivenIndexedIndirectCommand> overrideCommands [[Args2]],
+            RWStructuredBuffer<uint> drawCount [[Args3]],
+            Sampler linearSampler [[Args4]],
+            Texture2D<TextureFormat::RGBA8Unorm> maskLayer [[Args5]],
+            uint totalCmds [[Args6]])
+        {
+        }
+
+    private:
+        /// Emits indirect draw commands for visible entities whose mask and bindless tint alpha are active.
+        void compute(uint3 id [[DispatchThreadID]])
+        {
+            if (id.x >= totalCmds)
+            {
+                return;
+            }
+            uint entity = 0u;
+            uint instanceIndex = 0u;
+            geometry->getRenderEntityCMDParams(id.x, entity, instanceIndex);
+            if (!geometry->checkValid(entity))
+            {
+                return;
+            }
+            uint indexCount = 0u;
+            uint instanceCount = 0u;
+            uint firstIndex = 0u;
+            int vertexOffset = 0;
+            uint globalInstanceBase = 0u;
+            geometry->getRenderEntityInfo(entity, indexCount, instanceCount, firstIndex, vertexOffset, globalInstanceBase);
+            (void)instanceCount;
+            (void)globalInstanceBase;
+
+            auto inst = geometry->instances->get(entity, instanceIndex);
+            float4 mask = float4(maskLayer->sampleLevel(linearSampler, float2(0.5f, 0.5f), 0.0f));
+            float4 tint = sampleEntityTint(geometry, linearSampler, entity, inst.textureSlot);
+            if (inst.visible == 0u || mask.x <= 0.5f || tint.w <= 0.5f)
+            {
+                return;
+            }
+            uint slot = atomicAdd(drawCount[0], 1u);
+
+            GpuDrivenIndexedIndirectCommand defCmd;
+            defCmd.indexCount = indexCount;
+            defCmd.instanceCount = 1u;
+            defCmd.firstIndex = firstIndex;
+            defCmd.vertexOffset = vertexOffset;
+            defCmd.firstInstance = entity;
+            defaultCommands[slot] = defCmd;
+
+            GpuDrivenIndexedIndirectCommand ovrCmd;
+            ovrCmd.indexCount = 3u;
+            ovrCmd.instanceCount = 1u;
+            ovrCmd.firstIndex = 0u;
+            ovrCmd.vertexOffset = vertexOffset;
+            ovrCmd.firstInstance = entity;
+            overrideCommands[slot] = ovrCmd;
+        }
+    };
+
+    /// Populates indirect workgroup arguments and records an indirect-dispatch verification marker.
+    class [[LocalWorkGroupSize(1, 1, 1)]] GpuDrivenIndirectDispatchCompute final : public IComputeClass
+    {
+    public:
+        /// Captures drawCount, indirect workgroup buffer, verification output, and execution phase mode.
+        constructor(
+            RWStructuredBuffer<uint> drawCount [[Args0]],
+            RWStructuredBuffer<uint4> dispatchArgs [[Args1]],
+            RWStructuredBuffer<uint> verifiedMarker [[Args2]],
+            uint mode [[Args3]])
+        {
+        }
+
+    private:
+        /// Writes a single-workgroup indirect command in mode 0 and records drawCount * 10 + 7 in mode 1.
+        void compute(uint3 id [[DispatchThreadID]])
+        {
+            if (id.x != 0u)
+            {
+                return;
+            }
+            if (mode == 0u)
+            {
+                dispatchArgs[0] = uint4(1u, 1u, 1u, 0u);
+            }
+            else
+            {
+                verifiedMarker[0] = drawCount[0] * 10u + 7u;
+            }
+        }
+    };
+
+    /// Interpolants shared by the mesh-input and procedural RenderSet raster shaders.
+    struct GpuDrivenVaryings
+    {
+        float4 position [[Position]];
+        float4 color [[Attribute0]];
+    };
+
+    /// Single RGBA8Unorm color target used by the GPU-driven RenderSet verification pass.
+    struct GpuDrivenFrameBuffer final : public IFrameBuffer
+    {
+        ColorAttachment<TextureFormat::RGBA8Unorm> color;
+    };
+
+    /// Raster shader with [[VertexInput0]] that exercises explicit RenderSetView vertex buffer binding.
+    class GpuDrivenMeshShader final : public IRenderClass
+    {
+    public:
+        /// Captures the RenderSetView, sampler, clip-space column offset, and pass selector.
+        constructor(
+            RenderSetView<GeometryTaskGraphRenderSet> geometry [[Args0]],
+            Sampler linearSampler [[Args1]],
+            float2 clipOffset [[Args2]],
+            uint passIndex [[Args3]])
+        {
+        }
+
+    private:
+        /// Transforms the hardware-fetched vertex and modulates its color by the entity's bindless texture.
+        GpuDrivenVaryings vertex(GpuDrivenVertex in [[VertexInput0]], uint entity [[InstanceID]])
+        {
+            GpuDrivenVaryings out;
+            auto inst = geometry->instances->get(entity, 0u);
+            if (passIndex != 0u && inst.onlyDefaultPass != 0u)
+            {
+                out.position = float4(4.0f, 4.0f, 0.5f, 1.0f);
+                out.color = float4(0.0f, 0.0f, 0.0f, 0.0f);
+                return out;
+            }
+            float4 tint = sampleEntityTint(geometry, linearSampler, entity, inst.textureSlot);
+            float2 pos = in.position.xy * inst.offsetAndScale.zw + inst.offsetAndScale.xy + clipOffset;
+            out.position = float4(pos.x, pos.y, 0.5f, 1.0f);
+            out.color = in.color * tint;
+            return out;
+        }
+
+        /// Writes modulated vertex color to the RGBA8Unorm attachment.
+        GpuDrivenFrameBuffer fragment(GpuDrivenVaryings in)
+        {
+            GpuDrivenFrameBuffer fb;
+            fb.color = half4(in.color);
+            return fb;
+        }
+    };
+
+    /// Procedural raster shader without [[VertexInput0]] that pulls vertices manually from RenderSetView storage.
+    class GpuDrivenProceduralShader final : public IRenderClass
+    {
+    public:
+        /// Captures the RenderSetView, sampler, and clip-space column offset without requiring a bound vertex buffer.
+        constructor(
+            RenderSetView<GeometryTaskGraphRenderSet> geometry [[Args0]],
+            Sampler linearSampler [[Args1]],
+            float2 clipOffset [[Args2]])
+        {
+        }
+
+    private:
+        /// Fetches vertex attributes directly from geometry->vertices using [[VertexID]] and swizzles Red to Blue.
+        GpuDrivenVaryings vertex(uint vertexId [[VertexID]], uint entity [[InstanceID]])
+        {
+            GpuDrivenVaryings out;
+            auto inst = geometry->instances->get(entity, 0u);
+            if (inst.onlyDefaultPass != 0u)
+            {
+                out.position = float4(4.0f, 4.0f, 0.5f, 1.0f);
+                out.color = float4(0.0f, 0.0f, 0.0f, 0.0f);
+                return out;
+            }
+            GpuDrivenVertex pulled = geometry->vertices->getRaw(vertexId);
+            float4 tint = sampleEntityTint(geometry, linearSampler, entity, inst.textureSlot);
+            float2 pos = pulled.position.xy * inst.offsetAndScale.zw + inst.offsetAndScale.xy + clipOffset;
+            out.position = float4(pos.x, pos.y, 0.5f, 1.0f);
+            out.color = float4(pulled.color.z, pulled.color.y, pulled.color.x, pulled.color.w) * tint;
+            return out;
+        }
+
+        /// Writes procedurally pulled and tinted color to the RGBA8Unorm attachment.
+        GpuDrivenFrameBuffer fragment(GpuDrivenVaryings in)
+        {
+            GpuDrivenFrameBuffer fb;
+            fb.color = half4(in.color);
+            return fb;
+        }
+    };
+
+    using GpuDrivenCmdBuffer = Buffer<GpuDrivenIndexedIndirectCommand, BufferUsage<Storage, Indirect>>;
+    using GpuDrivenUintBuffer = Buffer<uint, BufferUsage<Storage, Indirect, CopyDst, CopySrc>>;
+    using GpuDrivenDispatchBuffer = Buffer<uint4, BufferUsage<Storage, Indirect>>;
+    using GpuDrivenIndexBuffer = Buffer<uint, BufferUsage<Index, CopyDst>>;
+    using GpuDrivenColorTexture = Texture<TextureFormat::RGBA8Unorm,
+        TextureUsage<RenderAttachment, TextureBinding, CopySrc, CopyDst>, TextureDimension::e2D>;
+
+    /// Bundles the GPU outputs produced by GpuDrivenPipelineNode for downstream readback tasks.
+    struct GpuDrivenNodeOutputs
+    {
+        GpuDrivenUintBuffer drawCount;
+        GpuDrivenUintBuffer verifiedMarker;
+        GpuDrivenColorTexture renderedTarget;
+    };
+
+    /// Carries a live RenderSet and borrowed sampler into the exported GPU-driven TaskGraph entry.
+    struct GpuDrivenGraphInput
+    {
+        RenderSet<GeometryTaskGraphRenderSet> renderSet;
+        Sampler linearSampler;
+    };
+
+    /// Aggregates CPU-readback counts, indirect-dispatch marker, and rendered RGBA8 pixels.
+    struct GpuDrivenGraphResult
+    {
+        uint visibleDrawCount = 0u;
+        uint indirectDispatchMarker = 0u;
+        eastl::vector<uint8_t> pixels;
+    };
+
+    /// Executes GPU culling, indirect compute dispatch, multi-mip/array texture views, and all three RenderSet draw modes.
+    class GpuDrivenPipelineNode final : public IRenderNode<RenderSetView<GeometryTaskGraphRenderSet>, GpuDrivenNodeOutputs>
+    {
+    public:
+        Sampler linearSampler;
+
+        /// Records culling, indirect compute, and default-IB / override-IB / procedural-pull indirect draws.
+        GpuDrivenNodeOutputs build(RenderNode &node, IN RenderSetView<GeometryTaskGraphRenderSet> geometry) const
+        {
+            uint totalCmds = uint(geometry.getCMDParamsCount());
+            int maxEntities = geometry.getMaxEntityCount();
+            uint capacity = totalCmds > 0u ? totalCmds : uint(maxEntities > 0 ? maxEntities : 1);
+
+            auto defaultCommands = node.createBuffer<GpuDrivenCmdBuffer>("GpuDrivenDefaultCmds", capacity);
+            auto overrideCommands = node.createBuffer<GpuDrivenCmdBuffer>("GpuDrivenOverrideCmds", capacity);
+            auto drawCount = node.createBuffer<GpuDrivenUintBuffer>("GpuDrivenDrawCount", 1u);
+            auto verifiedMarker = node.createBuffer<GpuDrivenUintBuffer>("GpuDrivenVerifiedMarker", 1u);
+            auto dispatchArgs = node.createBuffer<GpuDrivenDispatchBuffer>("GpuDrivenDispatchArgs", 1u);
+            auto overrideIndices = node.createBuffer<GpuDrivenIndexBuffer>("GpuDrivenOverrideIndices", 3u);
+
+            node.writeBuffer(drawCount, 0u);
+            node.writeBuffer(verifiedMarker, 0u);
+            eastl::vector<uint> greenTriangleIndices = {3u, 4u, 5u};
+            node.writeBuffer(overrideIndices, greenTriangleIndices);
+
+            auto maskArray = node.createTexture<GpuDrivenColorTexture>("GpuDrivenMaskArray", uint2(2u, 2u), 2u, 2u);
+            eastl::vector<uint> activeMaskTexels(4u, 0xFFFFFFFFu);
+            node.writeTexture(maskArray, activeMaskTexels, 0u, 0u);
+            node.copyTexture(maskArray, 0u, 0u, maskArray, 0u, 1u);
+            auto maskLayerView = node.view(maskArray, 0u, 1u, 1u, 1u);
+
+            if (totalCmds > 0u)
+            {
+                node.computePass("GpuDrivenCull",
+                    node.dispatchThreads<GpuDrivenCullCompute>(
+                        geometry, defaultCommands, overrideCommands, drawCount, linearSampler, maskLayerView, totalCmds,
+                        totalCmds, 1u, 1u));
+            }
+            node.computePass("GpuDrivenBuildIndirectDispatch",
+                node.dispatchThreads<GpuDrivenIndirectDispatchCompute>(
+                    drawCount, dispatchArgs, verifiedMarker, 0u, 1u, 1u, 1u));
+            node.computePass("GpuDrivenRunIndirectDispatch",
+                node.dispatchWorkgroupsIndirect<GpuDrivenIndirectDispatchCompute>(
+                    drawCount, dispatchArgs, verifiedMarker, 1u, dispatchArgs));
+
+            auto colorTarget = node.createTexture<GpuDrivenColorTexture>("GpuDrivenColorTarget", uint2(4u, 1u), 2u, 1u);
+            TextureViewDescriptor mipZeroDesc;
+            mipZeroDesc.label = "GpuDrivenColorTargetMip0";
+            mipZeroDesc.baseMipLevel = 0u;
+            mipZeroDesc.mipLevelCount = 1u;
+            mipZeroDesc.baseArrayLayer = 0u;
+            mipZeroDesc.arrayLayerCount = 1u;
+
+            GpuDrivenFrameBuffer fb;
+            fb.color = node.view(colorTarget, mipZeroDesc);
+            fb.color.loadOp = LoadOp::Clear;
+            fb.color.storeOp = StoreOp::Store;
+            node.renderPass("GpuDrivenDrawAllModes", fb,
+                node.setVertexBuffer(geometry.vertexBuffer(), 0u),
+                node.drawIndexedIndirectCount<GpuDrivenMeshShader>(
+                    geometry, linearSampler, float2(-0.75f, 0.0f), 0u,
+                    geometry.indexBuffer(), geometry.indexFormat(), defaultCommands, drawCount, capacity),
+                node.drawIndexedIndirectCount<GpuDrivenMeshShader>(
+                    geometry, linearSampler, float2(-0.25f, 0.0f), 1u,
+                    overrideIndices, IndexFormat::Uint32, overrideCommands, drawCount, capacity, 0u),
+                node.drawIndexedIndirectCount<GpuDrivenProceduralShader>(
+                    geometry, linearSampler, float2(0.25f, 0.0f),
+                    geometry.indexBuffer(), geometry.indexFormat(), defaultCommands, drawCount, capacity));
+
+            auto resolvedOutput = node.createTexture<GpuDrivenColorTexture>("GpuDrivenResolvedOutput", uint2(4u, 1u), 1u, 1u);
+            node.copyTexture(colorTarget, 0u, 0u, resolvedOutput, 0u, 0u);
+
+            GpuDrivenNodeOutputs outputs;
+            outputs.drawCount = drawCount;
+            outputs.verifiedMarker = verifiedMarker;
+            outputs.renderedTarget = resolvedOutput;
+            return outputs;
+        }
+    };
+
+    /// Packages readback buffers and pixels into one owned GpuDrivenGraphResult.
+    inline GpuDrivenGraphResult summarizeGpuDrivenOutputs(
+        IN eastl::vector<uint> drawCounts,
+        IN eastl::vector<uint> markers,
+        IN eastl::vector<uint8_t> pixels)
+    {
+        GpuDrivenGraphResult summary;
+        if (!drawCounts.empty())
+        {
+            summary.visibleDrawCount = drawCounts[0];
+        }
+        if (!markers.empty())
+        {
+            summary.indirectDispatchMarker = markers[0];
+        }
+        summary.pixels = pixels;
+        return summary;
+    }
+
+    /// Updates GeometryTaskGraphRenderSet via standard compute/blit passes and emits its RenderSetView.
+    class PrepareGeometryTaskGraphSetNode final
+        : public IRenderNode<RenderSet<GeometryTaskGraphRenderSet>, RenderSetView<GeometryTaskGraphRenderSet>>
+    {
+    public:
+        RenderSetView<GeometryTaskGraphRenderSet> build(RenderNode &node, IN RenderSet<GeometryTaskGraphRenderSet> renderSet) const
+        {
+            auto update = renderSet->prepareUpdate();
+            node.computePass("RenderSetUpdate", update.computeTasks);
+            node.blitPass("RenderSetTextureUpload", update.blitTasks);
+            return update.view;
+        }
+    };
+
+    /// Updates a RenderSet in-graph and runs the GPU-driven culling, indirect compute, and indirect raster pipeline.
+    [[Export]] auto buildGpuDrivenRenderSetGraph(IN GpuDrivenGraphInput input)
+    {
+        TaskGraph graph;
+        auto geometry = graph.add(PrepareGeometryTaskGraphSetNode{}, input.renderSet);
+        GpuDrivenPipelineNode pipeline;
+        pipeline.linearSampler = input.linearSampler;
+        auto outputs = graph.add(pipeline, geometry);
+        auto countReadback = graph.add(ReadbackNode<uint>{}, outputs.drawCount);
+        auto markerReadback = graph.add(ReadbackNode<uint>{}, outputs.verifiedMarker);
+        auto pixelReadback = graph.add(ReadbackTextureNode<uint8_t>{}, outputs.renderedTarget);
+        return graph.add(summarizeGpuDrivenOutputs, countReadback, markerReadback, pixelReadback);
+    }
+
+    /// Carries an already-captured RenderSetView snapshot and sampler into an exported TaskGraph entry.
+    struct GpuDrivenViewInput
+    {
+        RenderSetView<GeometryTaskGraphRenderSet> view;
+        Sampler linearSampler;
+    };
+
+    /// Forwards a borrowed RenderSetView through a nested TaskGraph subgraph into GpuDrivenPipelineNode.
+    inline auto runGpuDrivenViewSubgraph(
+        TaskGraph &sub,
+        IN RenderSetView<GeometryTaskGraphRenderSet> view,
+        IN Sampler linearSampler)
+    {
+        GpuDrivenPipelineNode pipeline;
+        pipeline.linearSampler = linearSampler;
+        return sub.add(pipeline, view);
+    }
+
+    /// Executes the GPU-driven pipeline against a retained RenderSetView snapshot across nested subgraphs.
+    [[Export]] auto buildGpuDrivenFromViewGraph(IN GpuDrivenViewInput input)
+    {
+        TaskGraph graph;
+        auto outputs = graph.add(runGpuDrivenViewSubgraph, input.view, input.linearSampler);
+        auto countReadback = graph.add(ReadbackNode<uint>{}, outputs.drawCount);
+        auto markerReadback = graph.add(ReadbackNode<uint>{}, outputs.verifiedMarker);
+        auto pixelReadback = graph.add(ReadbackTextureNode<uint8_t>{}, outputs.renderedTarget);
+        return graph.add(summarizeGpuDrivenOutputs, countReadback, markerReadback, pixelReadback);
+    }
+
+    /// Declares a RenderSet with sparse optional BufferComponent and distinct/unaligned multi-mip TextureComponents.
+    struct SparseAndMipRenderSet : public IRenderSet
+    {
+        /// Declares vertex, index, optional payload, two-mip RGBA8, and unaligned R8Unorm components.
+        constructor(
+            BufferComponent<float4> vertices [[RenderSetVertexBuffer]],
+            BufferComponent<uint> indices [[RenderSetIndexBuffer]],
+            BufferComponent<uint> optionalPayload,
+            (TextureComponent<half4, 8> colorMips),
+            (TextureComponent<half4, 8> unalignedR8Mips))
+        {
+        }
+    };
+
+    /// Samples a non-argument Texture2D directly at an explicit mip level through a specialized helper.
+    inline float4 sampleDirectMipLevel(IN Texture2D<half4> tex, IN Sampler mipSampler, float lod)
+    {
+        return float4(tex->sampleLevel(mipSampler, float2(0.5f, 0.5f), lod));
+    }
+
+    /// Verifies sparse component checkValid, overlapping buffer updates, distinct mips, unaligned mips, and single-layer copies.
+    class [[LocalWorkGroupSize(1, 1, 1)]] SparseMipVerifyCompute final : public IComputeClass
+    {
+    public:
+        /// Binds SparseAndMipRenderSet alongside four single-layer 2D views, a mip-enabled sampler, and output words.
+        constructor(
+            RenderSetView<SparseAndMipRenderSet> geometry [[Args0]],
+            Sampler mipSampler [[Args1]],
+            Texture2D<TextureFormat::RGBA8Unorm> layer0 [[Args2]],
+            Texture2D<TextureFormat::RGBA8Unorm> layer1 [[Args3]],
+            Texture2D<TextureFormat::RGBA8Unorm> layer2 [[Args4]],
+            Texture2D<TextureFormat::RGBA8Unorm> layer3 [[Args5]],
+            RWStructuredBuffer<uint> outWords [[Args6]])
+        {
+        }
+
+    private:
+        /// Records 14 diagnostic words covering P1-6, P1-7, P1-9, P2-1, and P2-8.
+        void compute()
+        {
+            outWords[0] = geometry->optionalPayload->checkValid(0u) ? 1u : 0u;
+            outWords[1] = geometry->optionalPayload->checkValid(1u) ? 1u : 0u;
+            outWords[2] = geometry->vertices->checkValid(1u) ? 1u : 0u;
+
+            outWords[3] = geometry->optionalPayload->get(0u, 0u);
+            outWords[4] = geometry->optionalPayload->get(0u, 1u);
+            outWords[5] = geometry->optionalPayload->get(0u, 2u);
+            outWords[6] = geometry->optionalPayload->get(0u, 3u);
+
+            float4 mip0Color = sampleDirectMipLevel(geometry->colorMips->get(0u, 0u), mipSampler, 0.0f);
+            float4 mip1Color = sampleDirectMipLevel(geometry->colorMips->get(0u, 0u), mipSampler, 1.0f);
+            outWords[7] = uint(mip0Color.x * 255.0f + 0.5f);
+            outWords[8] = uint(mip1Color.y * 255.0f + 0.5f);
+
+            float4 r8Mip0 = sampleDirectMipLevel(geometry->unalignedR8Mips->get(0u, 0u), mipSampler, 0.0f);
+            float4 r8Mip1 = sampleDirectMipLevel(geometry->unalignedR8Mips->get(0u, 0u), mipSampler, 1.0f);
+            outWords[9] = uint(r8Mip0.x * 255.0f + 0.5f);
+            outWords[10] = uint(r8Mip1.x * 255.0f + 0.5f);
+
+            float4 c0 = float4(layer0->sampleLevel(mipSampler, float2(0.5f, 0.5f), 0.0f));
+            float4 c1 = float4(layer1->sampleLevel(mipSampler, float2(0.5f, 0.5f), 0.0f));
+            float4 c2 = float4(layer2->sampleLevel(mipSampler, float2(0.5f, 0.5f), 0.0f));
+            float4 c3 = float4(layer3->sampleLevel(mipSampler, float2(0.5f, 0.5f), 0.0f));
+            outWords[11] = uint(c0.x * 255.0f + 0.5f) + (uint(c1.x * 255.0f + 0.5f) << 8u);
+            outWords[12] = uint(c2.x * 255.0f + 0.5f);
+            outWords[13] = uint(c3.x * 255.0f + 0.5f);
+        }
+    };
+
+    /// Carries SparseAndMipRenderSet and a mip-enabled sampler into the exported verification graph.
+    struct SparseMipGraphInput
+    {
+        RenderSet<SparseAndMipRenderSet> renderSet;
+        Sampler mipSampler;
+    };
+
+    /// Runs single-layer 2D array copyTexture and SparseMipVerifyCompute inside one RenderNode.
+    class SparseMipVerifyNode final : public IRenderNode<RenderSetView<SparseAndMipRenderSet>, GpuDrivenUintBuffer>
+    {
+    public:
+        Sampler mipSampler;
+
+        /// Populates four array layers, copies layer 1 to layer 2 without touching layer 3, and dispatches verification.
+        GpuDrivenUintBuffer build(RenderNode &node, IN RenderSetView<SparseAndMipRenderSet> geometry) const
+        {
+            auto outWords = node.createBuffer<GpuDrivenUintBuffer>("SparseMipOutWords", 14u);
+            auto arrayTex = node.createTexture<GpuDrivenColorTexture>("FourLayerCopyArray", uint2(2u, 2u), 1u, 4u);
+
+            eastl::vector<uint> p0(4u, 0xFF00000Bu);
+            eastl::vector<uint> p1(4u, 0xFF000016u);
+            eastl::vector<uint> p2(4u, 0xFF000021u);
+            eastl::vector<uint> p3(4u, 0xFF00002Cu);
+            node.writeTexture(arrayTex, p0, 0u, 0u);
+            node.writeTexture(arrayTex, p1, 0u, 1u);
+            node.writeTexture(arrayTex, p2, 0u, 2u);
+            node.writeTexture(arrayTex, p3, 0u, 3u);
+
+            node.copyTexture(arrayTex, 0u, 1u, arrayTex, 0u, 2u);
+
+            auto v0 = node.view(arrayTex, 0u, 1u, 0u, 1u);
+            auto v1 = node.view(arrayTex, 0u, 1u, 1u, 1u);
+            auto v2 = node.view(arrayTex, 0u, 1u, 2u, 1u);
+            auto v3 = node.view(arrayTex, 0u, 1u, 3u, 1u);
+
+            node.computePass("VerifySparseMipAndLayerCopy",
+                node.dispatchThreads<SparseMipVerifyCompute>(
+                    geometry, mipSampler, v0, v1, v2, v3, outWords, 1u, 1u, 1u));
+            return outWords;
+        }
+    };
+
+    /// Identity helper returning the readback uint vector as the final graph result.
+    inline eastl::vector<uint> returnObservedWords(IN eastl::vector<uint> words)
+    {
+        return words;
+    }
+
+    /// Updates SparseAndMipRenderSet via standard compute/blit passes and emits its RenderSetView.
+    class PrepareSparseAndMipSetNode final
+        : public IRenderNode<RenderSet<SparseAndMipRenderSet>, RenderSetView<SparseAndMipRenderSet>>
+    {
+    public:
+        RenderSetView<SparseAndMipRenderSet> build(RenderNode &node, IN RenderSet<SparseAndMipRenderSet> renderSet) const
+        {
+            auto update = renderSet->prepareUpdate();
+            node.computePass("RenderSetUpdate", update.computeTasks);
+            node.blitPass("RenderSetTextureUpload", update.blitTasks);
+            return update.view;
+        }
+    };
+
+    /// Updates SparseAndMipRenderSet in-graph and reads back all 14 verification words.
+    [[Export]] auto buildSparseMipRenderSetGraph(IN SparseMipGraphInput input)
+    {
+        TaskGraph graph;
+        auto geometry = graph.add(PrepareSparseAndMipSetNode{}, input.renderSet);
+        SparseMipVerifyNode verifyNode;
+        verifyNode.mipSampler = input.mipSampler;
+        auto outWords = graph.add(verifyNode, geometry);
+        auto readback = graph.add(ReadbackNode<uint>{}, outWords);
+        return graph.add(returnObservedWords, readback);
+    }
+
+    /// Reproduces Round-2 Astra #3: two helper calls with distinct texture slots plus local alias dynamic-slot mutation.
+    class [[LocalWorkGroupSize(1, 1, 1)]] AstraR2TextureSelectCompute final : public IComputeClass
+    {
+    public:
+        /// Binds SparseAndMipRenderSet, a sampler, and a 6-word output buffer.
+        constructor(
+            RenderSetView<SparseAndMipRenderSet> geometry [[Args0]],
+            Sampler mipSampler [[Args1]],
+            RWStructuredBuffer<uint> outWords [[Args2]])
+        {
+        }
+
+    private:
+        /// Samples slot 0 and slot 1 through sampleDirectMipLevel and checks local alias slot freezing.
+        void compute()
+        {
+            float4 slot0Mip0 = sampleDirectMipLevel(geometry->colorMips->get(0u, 0u), mipSampler, 0.0f);
+            float4 slot1Mip0 = sampleDirectMipLevel(geometry->colorMips->get(0u, 1u), mipSampler, 0.0f);
+            outWords[0] = uint(slot0Mip0.x * 255.0f + 0.5f);
+            outWords[1] = uint(slot1Mip0.z * 255.0f + 0.5f);
+
+            uint dynamicSlot = 0u;
+            auto aliasedTex = geometry->colorMips->get(0u, dynamicSlot);
+            dynamicSlot = 1u;
+            float4 aliasedColor = float4(aliasedTex->sampleLevel(mipSampler, float2(0.5f, 0.5f), 0.0f));
+            float4 aliasedHelperColor = sampleDirectMipLevel(aliasedTex, mipSampler, 0.0f);
+            outWords[2] = uint(aliasedColor.x * 255.0f + 0.5f);
+            outWords[3] = uint(aliasedColor.z * 255.0f + 0.5f);
+            outWords[4] = uint(aliasedHelperColor.x * 255.0f + 0.5f);
+            outWords[5] = uint(aliasedHelperColor.z * 255.0f + 0.5f);
+        }
+    };
+
+    /// Dispatches AstraR2TextureSelectCompute into a 6-word output buffer.
+    class AstraR2TextureSelectNode final : public IRenderNode<RenderSetView<SparseAndMipRenderSet>, GpuDrivenUintBuffer>
+    {
+    public:
+        Sampler mipSampler;
+
+        /// Allocates a 6-word output buffer and dispatches AstraR2TextureSelectCompute.
+        GpuDrivenUintBuffer build(RenderNode &node, IN RenderSetView<SparseAndMipRenderSet> geometry) const
+        {
+            auto outWords = node.createBuffer<GpuDrivenUintBuffer>("AstraR2TextureSelectOut", 6u);
+            node.computePass("VerifyRenderSetTextureHelperSpecialization",
+                node.dispatchThreads<AstraR2TextureSelectCompute>(geometry, mipSampler, outWords, 1u, 1u, 1u));
+            return outWords;
+        }
+    };
+
+    /// Updates SparseAndMipRenderSet in-graph and reads back the 4 texture-selection verification words.
+    [[Export]] auto buildAstraR2TextureSelectGraph(IN SparseMipGraphInput input)
+    {
+        TaskGraph graph;
+        auto geometry = graph.add(PrepareSparseAndMipSetNode{}, input.renderSet);
+        AstraR2TextureSelectNode verifyNode;
+        verifyNode.mipSampler = input.mipSampler;
+        auto outWords = graph.add(verifyNode, geometry);
+        auto readback = graph.add(ReadbackNode<uint>{}, outWords);
+        return graph.add(returnObservedWords, readback);
+    }
+
+    /// High-capacity 4096-texture RenderSet verifying P0-1 O(1) bindless handle-buffer ABI on Metal and Vulkan.
+    struct LargeBindless4096RenderSet : public IRenderSet
+    {
+        constructor(
+            BufferComponent<float4> vertices [[RenderSetVertexBuffer]],
+            BufferComponent<uint> indices [[RenderSetIndexBuffer]],
+            (TextureComponent<half4, 4096> textures))
+        {
+        }
+    };
+
+    /// Packs an RGBA float4 color into 0xAABBGGRR bytes for exact CPU readback checks.
+    inline uint packBindlessColor(IN float4 c)
+    {
+        uint r = uint(clamp(c.x, 0.0f, 1.0f) * 255.0f + 0.5f);
+        uint g = uint(clamp(c.y, 0.0f, 1.0f) * 255.0f + 0.5f);
+        uint b = uint(clamp(c.z, 0.0f, 1.0f) * 255.0f + 0.5f);
+        uint a = uint(clamp(c.w, 0.0f, 1.0f) * 255.0f + 0.5f);
+        return r | (g << 8u) | (b << 16u) | (a << 24u);
+    }
+
+    /// Samples low, mid, high, and fallback (4096) slots from a 4096-capacity TextureComponent in O(1) Args space.
+    class [[LocalWorkGroupSize(1, 1, 1)]] LargeBindless4096SampleCompute final : public IComputeClass
+    {
+    public:
+        /// Binds LargeBindless4096RenderSet view, sampler, output buffer, and target entity indices.
+        constructor(
+            RenderSetView<LargeBindless4096RenderSet> scene [[Args0]],
+            Sampler linearSampler [[Args1]],
+            RWStructuredBuffer<uint> outWords [[Args2]],
+            uint entity0 [[Args3]],
+            uint entity1 [[Args4]],
+            uint entity2 [[Args5]],
+            uint invalidEntity [[Args6]],
+            uint spinIterations [[Args7]])
+        {
+        }
+
+    private:
+        /// Executes optional spin work (for overlapping frames-in-flight testing) and reads vertex + bindless textures.
+        void compute()
+        {
+            float accum = 0.0f;
+            for (uint i = 0u; i < spinIterations; ++i)
+            {
+                accum = accum * 0.9999f + float(i & 7u) * 0.0001f;
+            }
+            float tinyOffset = accum * 0.0f;
+            float4 c0 = float4(scene->textures->get(entity0, 0u)->sampleLevel(linearSampler, float2(0.5f + tinyOffset, 0.5f), 0.0f));
+            float4 c1 = float4(scene->textures->get(entity1, 0u)->sampleLevel(linearSampler, float2(0.5f, 0.5f), 0.0f));
+            float4 c2 = float4(scene->textures->get(entity2, 0u)->sampleLevel(linearSampler, float2(0.5f, 0.5f), 0.0f));
+            float4 cFallback = float4(scene->textures->get(invalidEntity, 0u)->sampleLevel(linearSampler, float2(0.5f, 0.5f), 0.0f));
+            float4 v0 = scene->vertices->get(entity0, 0u);
+            outWords[0] = packBindlessColor(c0);
+            outWords[1] = packBindlessColor(c1);
+            outWords[2] = packBindlessColor(c2);
+            outWords[3] = packBindlessColor(cFallback);
+            outWords[4] = uint(v0.x + 0.5f + tinyOffset);
+        }
+    };
+
+    /// Carries LargeBindless4096RenderSet sampling parameters into the exported benchmark graph entry.
+    struct LargeBindless4096GraphInput
+    {
+        RenderSet<LargeBindless4096RenderSet> renderSet;
+        Sampler linearSampler;
+        uint entity0 = 0u;
+        uint entity1 = 0u;
+        uint entity2 = 0u;
+        uint invalidEntity = 9999u;
+        uint spinIterations = 0u;
+    };
+
+    /// Dispatches LargeBindless4096SampleCompute against a LargeBindless4096RenderSet view.
+    class LargeBindless4096Node final : public IRenderNode<RenderSetView<LargeBindless4096RenderSet>, GpuDrivenUintBuffer>
+    {
+    public:
+        Sampler linearSampler;
+        uint entity0 = 0u;
+        uint entity1 = 0u;
+        uint entity2 = 0u;
+        uint invalidEntity = 9999u;
+        uint spinIterations = 0u;
+
+        /// Allocates a 5-word output buffer and dispatches LargeBindless4096SampleCompute.
+        GpuDrivenUintBuffer build(RenderNode &node, IN RenderSetView<LargeBindless4096RenderSet> scene) const
+        {
+            auto outWords = node.createBuffer<GpuDrivenUintBuffer>("LargeBindless4096Out", 5u);
+            node.computePass("VerifyLargeBindless4096",
+                node.dispatchThreads<LargeBindless4096SampleCompute>(
+                    scene, linearSampler, outWords, entity0, entity1, entity2, invalidEntity, spinIterations, 1u, 1u, 1u));
+            return outWords;
+        }
+    };
+
+    /// Updates LargeBindless4096RenderSet via standard compute/blit passes and emits its RenderSetView.
+    class PrepareLargeBindless4096SetNode final
+        : public IRenderNode<RenderSet<LargeBindless4096RenderSet>, RenderSetView<LargeBindless4096RenderSet>>
+    {
+    public:
+        RenderSetView<LargeBindless4096RenderSet> build(RenderNode &node, IN RenderSet<LargeBindless4096RenderSet> renderSet) const
+        {
+            auto update = renderSet->prepareUpdate();
+            node.computePass("RenderSetUpdate", update.computeTasks);
+            node.blitPass("RenderSetTextureUpload", update.blitTasks);
+            return update.view;
+        }
+    };
+
+    /// Updates LargeBindless4096RenderSet in-graph and reads back 5 verification words.
+    [[Export]] auto buildLargeBindless4096Graph(IN LargeBindless4096GraphInput input)
+    {
+        TaskGraph graph;
+        auto scene = graph.add(PrepareLargeBindless4096SetNode{}, input.renderSet);
+        LargeBindless4096Node sampleNode;
+        sampleNode.linearSampler = input.linearSampler;
+        sampleNode.entity0 = input.entity0;
+        sampleNode.entity1 = input.entity1;
+        sampleNode.entity2 = input.entity2;
+        sampleNode.invalidEntity = input.invalidEntity;
+        sampleNode.spinIterations = input.spinIterations;
+        auto outWords = graph.add(sampleNode, scene);
+        auto readback = graph.add(ReadbackNode<uint>{}, outWords);
+        return graph.add(returnObservedWords, readback);
+    }
+
 }

@@ -1,5 +1,8 @@
 #pragma once
 
+#include "UGL.Resources.h"
+#include "UGL.Swapchain.h"
+#include "UGL.Sync.h"
 #include <EASTL/functional.h>
 #include <EASTL/string.h>
 #include <EASTL/vector.h>
@@ -34,21 +37,36 @@ namespace UGL
         /// Allocates an existing one-dimensional texture whose lifetime belongs to this execution.
         template <class TextureType>
             requires(IsTextureDimension1D<TextureType>)
-        TextureType createTexture(eastl::string label, uint width);
+        TextureType createTexture(eastl::string label, uint width,
+            uint32_t mipLevelCount = 1u, uint32_t arrayLayerCount = 1u);
         /// Allocates an existing two-dimensional texture whose lifetime belongs to this execution.
         template <class TextureType>
             requires(IsTextureDimension2D<TextureType>)
-        TextureType createTexture(eastl::string label, uint2 extent);
+        TextureType createTexture(eastl::string label, uint2 extent,
+            uint32_t mipLevelCount = 1u, uint32_t arrayLayerCount = 1u);
         /// Allocates an existing three-dimensional texture whose lifetime belongs to this execution.
         template <class TextureType>
             requires(IsTextureDimension3D<TextureType>)
-        TextureType createTexture(eastl::string label, uint3 extent);
+        TextureType createTexture(eastl::string label, uint3 extent, uint32_t mipLevelCount = 1u);
         /// Creates the default view without exposing a resource pointer or changing its ownership.
         template <class Format, class Usage, class Dimension>
         TextureView<Format, Usage, Dimension> view(Texture<Format, Usage, Dimension> texture);
+        /// Creates a subresource view from an explicit TextureViewDescriptor without exposing a resource pointer.
+        template <class Format, class Usage, class Dimension>
+        TextureView<Format, Usage, Dimension> view(Texture<Format, Usage, Dimension> texture,
+            const TextureViewDescriptor &descriptor);
+        /// Creates a subresource view over an explicit mip and array-layer range without exposing a resource pointer.
+        template <class Format, class Usage, class Dimension>
+        TextureView<Format, Usage, Dimension> view(Texture<Format, Usage, Dimension> texture,
+            uint32_t baseMipLevel, uint32_t mipLevelCount,
+            uint32_t baseArrayLayer = 0u, uint32_t arrayLayerCount = 1u);
         /// Captures CPU elements in an upload pass without mutating a shared queue's pending operations.
         template <class BufferType, class T>
         void writeBuffer(BufferType destination, eastl::vector<T> values);
+        /// Captures one trivially copyable CPU value in an upload pass without mutating a shared queue's pending operations.
+        template <class BufferType, class T>
+            requires(std::is_trivially_copyable_v<T> && !std::is_pointer_v<T>)
+        void writeBuffer(BufferType destination, const T &value);
         /// Captures owned CPU texels in a transfer upload pass targeting one mip level and array layer.
         template <class TextureType, class T>
             requires(IsCopyDstTexture<TextureType>)
@@ -57,26 +75,51 @@ namespace UGL
         /// Creates an immutable shader dispatch; the last three arguments are thread counts.
         template <class Shader, class... Arguments>
         ComputePassTaskDescriptor dispatchThreads(Arguments... arguments);
+        /// Creates an immutable indirect compute dispatch; the last argument is the indirect workgroup buffer.
+        template <class Shader, class... Arguments>
+        ComputePassTaskDescriptor dispatchWorkgroupsIndirect(Arguments... arguments);
+        /// Binds an explicit vertex buffer range to a render-pass vertex input slot.
+        template <class BufferType>
+            requires(IsVertexBuffer<BufferType>)
+        RenderPassTaskDescriptor setVertexBuffer(BufferType buffer, uint32_t slot = 0u);
         /// Captures a raster or pixel-local shader invocation; ordinary raster shaders append four draw arguments.
         template <class Shader, class... Arguments>
         RenderPassTaskDescriptor draw(Arguments... arguments);
+        /// Captures an indexed raster shader invocation from constructor arguments followed by index and draw controls.
+        template <class Shader, class... Arguments>
+        RenderPassTaskDescriptor drawIndexed(Arguments... arguments);
+        /// Captures an indirect non-indexed raster invocation from constructor arguments followed by indirect controls.
+        template <class Shader, class... Arguments>
+        RenderPassTaskDescriptor drawIndirect(Arguments... arguments);
+        /// Captures an indexed indirect raster invocation from constructor arguments followed by index and indirect controls.
+        template <class Shader, class... Arguments>
+        RenderPassTaskDescriptor drawIndexedIndirect(Arguments... arguments);
+        /// Captures a GPU-counted indirect non-indexed raster invocation from constructor arguments and indirect-count controls.
+        template <class Shader, class... Arguments>
+        RenderPassTaskDescriptor drawIndirectCount(Arguments... arguments);
+        /// Captures a GPU-counted indexed indirect raster invocation from constructor arguments and indirect-count controls.
+        template <class Shader, class... Arguments>
+        RenderPassTaskDescriptor drawIndexedIndirectCount(Arguments... arguments);
         /// Creates one logical compute pass from a set of immutable dispatch descriptors.
         template <class... Tasks>
         void computePass(eastl::string label, Tasks... tasks);
+        /// Creates one logical blit pass from a set of immutable blit task descriptors.
+        template <class... Tasks>
+        void blitPass(eastl::string label, Tasks... tasks);
         /// Creates one render pass from ordinary and pixel-local draw phases whose effects drive scheduling.
         template <class Framebuffer, class... Tasks>
             requires(Private::RenderPassPhase<Tasks> && ...)
         void renderPass(eastl::string label, const Framebuffer &framebuffer, Tasks... tasks);
         /// Blits a rendered texture onto a queried swapchain image and appends optional ordinary draws on the main queue.
         template <class SourceTexture, class... Args>
-            requires(IsSampledTexture<SourceTexture> && IsTextureDimension2D<SourceTexture> && (... && std::is_same_v<Args, RenderPassTaskDescriptor>))
+            requires(IsSampledTexture<SourceTexture> && IsTextureDimension2D<SourceTexture> && (... && std::is_same_v<std::remove_cvref_t<Args>, RenderPassTaskDescriptor>))
         void renderToSwapchain(const SwapchainQueryResult &swapchainResult,
             SourceTexture sourceTexture,
             const RenderToSwapchainDescriptor &descriptor,
             Args &&...args);
         /// Blits a rendered texture onto a queried swapchain image with default presentation options on the main queue.
         template <class SourceTexture, class... Args>
-            requires(IsSampledTexture<SourceTexture> && IsTextureDimension2D<SourceTexture> && (... && std::is_same_v<Args, RenderPassTaskDescriptor>))
+            requires(IsSampledTexture<SourceTexture> && IsTextureDimension2D<SourceTexture> && (... && std::is_same_v<std::remove_cvref_t<Args>, RenderPassTaskDescriptor>))
         void renderToSwapchain(const SwapchainQueryResult &swapchainResult,
             SourceTexture sourceTexture,
             Args &&...args);
@@ -87,6 +130,11 @@ namespace UGL
         template <class SourceTexture, class DestinationTexture>
             requires(IsCopySrcTexture<SourceTexture> && IsCopyDstTexture<DestinationTexture>)
         void copyTexture(SourceTexture source, DestinationTexture destination);
+        /// Copies one compatible mip level and array layer between two graph textures as a transfer pass.
+        template <class SourceTexture, class DestinationTexture>
+            requires(IsCopySrcTexture<SourceTexture> && IsCopyDstTexture<DestinationTexture>)
+        void copyTexture(SourceTexture source, uint32_t sourceMipLevel, uint32_t sourceArrayLayer,
+            DestinationTexture destination, uint32_t destinationMipLevel, uint32_t destinationArrayLayer);
         /// Fills an aligned graph range as a separately schedulable transfer pass.
         template <class BufferType>
         void fillBuffer(BufferType target, uint8_t value);
@@ -107,21 +155,36 @@ namespace UGL
         /// Allocates an existing one-dimensional texture whose lifetime belongs to this execution.
         template <class TextureType>
             requires(IsTextureDimension1D<TextureType>)
-        TextureType createTexture(eastl::string label, uint width) const;
+        TextureType createTexture(eastl::string label, uint width,
+            uint32_t mipLevelCount = 1u, uint32_t arrayLayerCount = 1u) const;
         /// Allocates an existing two-dimensional texture whose lifetime belongs to this execution.
         template <class TextureType>
             requires(IsTextureDimension2D<TextureType>)
-        TextureType createTexture(eastl::string label, uint2 extent) const;
+        TextureType createTexture(eastl::string label, uint2 extent,
+            uint32_t mipLevelCount = 1u, uint32_t arrayLayerCount = 1u) const;
         /// Allocates an existing three-dimensional texture whose lifetime belongs to this execution.
         template <class TextureType>
             requires(IsTextureDimension3D<TextureType>)
-        TextureType createTexture(eastl::string label, uint3 extent) const;
+        TextureType createTexture(eastl::string label, uint3 extent, uint32_t mipLevelCount = 1u) const;
         /// Creates the default view without exposing a resource pointer or changing its ownership.
         template <class Format, class Usage, class Dimension>
         TextureView<Format, Usage, Dimension> view(Texture<Format, Usage, Dimension> texture) const;
+        /// Creates a subresource view from an explicit TextureViewDescriptor without exposing a resource pointer.
+        template <class Format, class Usage, class Dimension>
+        TextureView<Format, Usage, Dimension> view(Texture<Format, Usage, Dimension> texture,
+            const TextureViewDescriptor &descriptor) const;
+        /// Creates a subresource view over an explicit mip and array-layer range without exposing a resource pointer.
+        template <class Format, class Usage, class Dimension>
+        TextureView<Format, Usage, Dimension> view(Texture<Format, Usage, Dimension> texture,
+            uint32_t baseMipLevel, uint32_t mipLevelCount,
+            uint32_t baseArrayLayer = 0u, uint32_t arrayLayerCount = 1u) const;
         /// Captures CPU elements in an upload pass, without mutating a shared queue's pending operations.
         template <class BufferType, class T>
         void writeBuffer(BufferType destination, eastl::vector<T> values) const;
+        /// Captures one trivially copyable CPU value in an upload pass without mutating a shared queue's pending operations.
+        template <class BufferType, class T>
+            requires(std::is_trivially_copyable_v<T> && !std::is_pointer_v<T>)
+        void writeBuffer(BufferType destination, const T &value) const;
         /// Captures owned CPU texels in a transfer upload pass targeting one mip level and array layer.
         template <class TextureType, class T>
             requires(IsCopyDstTexture<TextureType>)
@@ -130,26 +193,51 @@ namespace UGL
         /// Creates an immutable shader dispatch; the last three arguments are thread counts.
         template <class Shader, class... Arguments>
         ComputePassTaskDescriptor dispatchThreads(Arguments... arguments) const;
+        /// Creates an immutable indirect compute dispatch; the last argument is the indirect workgroup buffer.
+        template <class Shader, class... Arguments>
+        ComputePassTaskDescriptor dispatchWorkgroupsIndirect(Arguments... arguments) const;
+        /// Binds an explicit vertex buffer range to a render-pass vertex input slot.
+        template <class BufferType>
+            requires(IsVertexBuffer<BufferType>)
+        RenderPassTaskDescriptor setVertexBuffer(BufferType buffer, uint32_t slot = 0u) const;
         /// Captures a raster or pixel-local invocation; ordinary raster shaders append four draw arguments.
         template <class Shader, class... Arguments>
         RenderPassTaskDescriptor draw(Arguments... arguments) const;
+        /// Captures an indexed raster shader invocation from constructor arguments followed by index and draw controls.
+        template <class Shader, class... Arguments>
+        RenderPassTaskDescriptor drawIndexed(Arguments... arguments) const;
+        /// Captures an indirect non-indexed raster invocation from constructor arguments followed by indirect controls.
+        template <class Shader, class... Arguments>
+        RenderPassTaskDescriptor drawIndirect(Arguments... arguments) const;
+        /// Captures an indexed indirect raster invocation from constructor arguments followed by index and indirect controls.
+        template <class Shader, class... Arguments>
+        RenderPassTaskDescriptor drawIndexedIndirect(Arguments... arguments) const;
+        /// Captures a GPU-counted indirect non-indexed raster invocation from constructor arguments and indirect-count controls.
+        template <class Shader, class... Arguments>
+        RenderPassTaskDescriptor drawIndirectCount(Arguments... arguments) const;
+        /// Captures a GPU-counted indexed indirect raster invocation from constructor arguments and indirect-count controls.
+        template <class Shader, class... Arguments>
+        RenderPassTaskDescriptor drawIndexedIndirectCount(Arguments... arguments) const;
         /// Creates one logical compute pass from a set of immutable dispatch descriptors.
         template <class... Tasks>
         void computePass(eastl::string label, Tasks... tasks) const;
+        /// Creates one logical blit pass from a set of immutable blit task descriptors.
+        template <class... Tasks>
+        void blitPass(eastl::string label, Tasks... tasks) const;
         /// Creates one render pass from ordinary and pixel-local draw phases whose effects drive scheduling.
         template <class Framebuffer, class... Tasks>
             requires(Private::RenderPassPhase<Tasks> && ...)
         void renderPass(eastl::string label, const Framebuffer &framebuffer, Tasks... tasks) const;
         /// Blits a rendered texture onto a queried swapchain image and appends optional ordinary draws on the main queue.
         template <class SourceTexture, class... Args>
-            requires(IsSampledTexture<SourceTexture> && IsTextureDimension2D<SourceTexture> && (... && std::is_same_v<Args, RenderPassTaskDescriptor>))
+            requires(IsSampledTexture<SourceTexture> && IsTextureDimension2D<SourceTexture> && (... && std::is_same_v<std::remove_cvref_t<Args>, RenderPassTaskDescriptor>))
         void renderToSwapchain(const SwapchainQueryResult &swapchainResult,
             SourceTexture sourceTexture,
             const RenderToSwapchainDescriptor &descriptor,
             Args &&...args) const;
         /// Blits a rendered texture onto a queried swapchain image with default presentation options on the main queue.
         template <class SourceTexture, class... Args>
-            requires(IsSampledTexture<SourceTexture> && IsTextureDimension2D<SourceTexture> && (... && std::is_same_v<Args, RenderPassTaskDescriptor>))
+            requires(IsSampledTexture<SourceTexture> && IsTextureDimension2D<SourceTexture> && (... && std::is_same_v<std::remove_cvref_t<Args>, RenderPassTaskDescriptor>))
         void renderToSwapchain(const SwapchainQueryResult &swapchainResult,
             SourceTexture sourceTexture,
             Args &&...args) const;
@@ -160,6 +248,11 @@ namespace UGL
         template <class SourceTexture, class DestinationTexture>
             requires(IsCopySrcTexture<SourceTexture> && IsCopyDstTexture<DestinationTexture>)
         void copyTexture(SourceTexture source, DestinationTexture destination) const;
+        /// Copies one compatible mip level and array layer between two graph textures as a transfer pass.
+        template <class SourceTexture, class DestinationTexture>
+            requires(IsCopySrcTexture<SourceTexture> && IsCopyDstTexture<DestinationTexture>)
+        void copyTexture(SourceTexture source, uint32_t sourceMipLevel, uint32_t sourceArrayLayer,
+            DestinationTexture destination, uint32_t destinationMipLevel, uint32_t destinationArrayLayer) const;
         /// Fills an aligned graph range as a separately schedulable transfer pass.
         template <class BufferType>
         void fillBuffer(BufferType target, uint8_t value) const;
@@ -292,7 +385,7 @@ namespace UGL
         bool wait(uint64_t timeoutNanoseconds = std::numeric_limits<uint64_t>::max()) const { (void)timeoutNanoseconds; return true; }
         /// Requests cancellation while accepted operations retain their resources until drained.
         void cancel() const {}
-        /// Retrieves a successful result without waiting; exported Buffer and Texture allocations require explicit destruction.
+        /// Retrieves a successful result without waiting; exported Buffer and Texture allocations are RAII handles.
         T get() const { return {}; }
     };
 
@@ -302,8 +395,8 @@ namespace UGL
     public:
         /// Captures values and infers dependencies from Task arguments; functions are static declarations.
         template <class Callable, class... Arguments>
-        Task<typename Private::GraphResult<Callable, Private::HasRenderNodeProtocol<Callable>, typename Private::TaskArgument<Arguments>::Value...>::Value>
-        add(const Callable &callable, Arguments... arguments)
+        auto add(const Callable &callable, Arguments... arguments)
+            -> Task<typename Private::GraphResult<Callable, Private::HasRenderNodeProtocol<Callable>, typename Private::TaskArgument<Arguments>::Value...>::Value>
         {
             (void)callable;
             ((void)arguments, ...);

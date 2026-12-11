@@ -43,6 +43,29 @@ namespace GVM::Core::Private
         };
     }
 
+    namespace
+    {
+        /** Computes the exclusive end of a texture mip or layer subrange, treating count == 0 as unbounded. */
+        uint64_t textureSubrangeEnd(uint32_t base, uint32_t count) noexcept
+        {
+            return count == 0u ? UINT64_MAX : static_cast<uint64_t>(base) + count;
+        }
+
+        /** Reports whether two texture mip or layer subranges intersect. */
+        bool textureSubrangesOverlap(uint32_t aBase, uint32_t aCount, uint32_t bBase, uint32_t bCount) noexcept
+        {
+            return static_cast<uint64_t>(aBase) < textureSubrangeEnd(bBase, bCount) &&
+                static_cast<uint64_t>(bBase) < textureSubrangeEnd(aBase, aCount);
+        }
+
+        /** Reports whether [outerBase, outerBase + outerCount) completely contains [innerBase, innerBase + innerCount). */
+        bool textureSubrangeCovers(uint32_t outerBase, uint32_t outerCount, uint32_t innerBase, uint32_t innerCount) noexcept
+        {
+            return outerBase <= innerBase &&
+                textureSubrangeEnd(outerBase, outerCount) >= textureSubrangeEnd(innerBase, innerCount);
+        }
+    } // namespace
+
     bool PassResourceAccess::conflicts(const PassResourceAccess &other) const
     {
         if (resource != other.resource || (!writes && !other.writes))
@@ -55,19 +78,12 @@ namespace GVM::Core::Private
             {
                 return true;
             }
-            const auto rangesOverlap = [](uint32_t aBase, uint32_t aCount, uint32_t bBase, uint32_t bCount) -> bool
-            {
-                const uint64_t aEnd = aCount == 0 ? UINT64_MAX : static_cast<uint64_t>(aBase) + aCount;
-                const uint64_t bEnd = bCount == 0 ? UINT64_MAX : static_cast<uint64_t>(bBase) + bCount;
-                return static_cast<uint64_t>(aBase) < bEnd && static_cast<uint64_t>(bBase) < aEnd;
-            };
-            const auto aspectMatches = [](RHI::TextureAspectFlags lhs, RHI::TextureAspectFlags rhs) -> bool
-            {
-                return lhs == RHI::TextureAspect::All || rhs == RHI::TextureAspect::All || (lhs & rhs) != 0;
-            };
-            return aspectMatches(aspect, other.aspect) &&
-                rangesOverlap(baseMipLevel, mipLevelCount, other.baseMipLevel, other.mipLevelCount) &&
-                rangesOverlap(baseArrayLayer, arrayLayerCount, other.baseArrayLayer, other.arrayLayerCount);
+            const bool aspectMatches = aspect == RHI::TextureAspect::All ||
+                other.aspect == RHI::TextureAspect::All ||
+                (aspect & other.aspect) != 0;
+            return aspectMatches &&
+                textureSubrangesOverlap(baseMipLevel, mipLevelCount, other.baseMipLevel, other.mipLevelCount) &&
+                textureSubrangesOverlap(baseArrayLayer, arrayLayerCount, other.baseArrayLayer, other.arrayLayerCount);
         }
         if (size == 0 || other.size == 0)
         {
@@ -75,17 +91,6 @@ namespace GVM::Core::Private
         }
         return offset <= other.offset ? other.offset - offset < size : offset - other.offset < other.size;
     }
-
-    namespace
-    {
-        /// Reports whether [outerBase, outerBase + outerCount) completely contains [innerBase, innerBase + innerCount).
-        bool textureSubrangeCovers(uint32_t outerBase, uint32_t outerCount, uint32_t innerBase, uint32_t innerCount)
-        {
-            const uint64_t outerEnd = outerCount == 0 ? UINT64_MAX : static_cast<uint64_t>(outerBase) + outerCount;
-            const uint64_t innerEnd = innerCount == 0 ? UINT64_MAX : static_cast<uint64_t>(innerBase) + innerCount;
-            return outerBase <= innerBase && outerEnd >= innerEnd;
-        }
-    } // namespace
 
     bool PassResourceAccess::coversRange(const PassResourceAccess &inner) const
     {
@@ -101,11 +106,8 @@ namespace GVM::Core::Private
             }
             const bool aspectCovers = aspect == RHI::TextureAspect::All ||
                 (inner.aspect != RHI::TextureAspect::All && (aspect & inner.aspect) == inner.aspect);
-            if (!aspectCovers)
-            {
-                return false;
-            }
-            return textureSubrangeCovers(baseMipLevel, mipLevelCount, inner.baseMipLevel, inner.mipLevelCount) &&
+            return aspectCovers &&
+                textureSubrangeCovers(baseMipLevel, mipLevelCount, inner.baseMipLevel, inner.mipLevelCount) &&
                 textureSubrangeCovers(baseArrayLayer, arrayLayerCount, inner.baseArrayLayer, inner.arrayLayerCount);
         }
         if (size == 0 || inner.size == 0 || offset > inner.offset)

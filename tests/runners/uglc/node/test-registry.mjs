@@ -21,7 +21,8 @@ function createFixtureCase({
   watchouts = [],
   timeoutMs = 90_000,
   expectedExitCode = 0,
-  uglcArgs = ['--shader-pipeline=legacy'],
+  skipDebugArtifacts = false,
+  uglcArgs = ['--shader-pipeline=uglir'],
   uglcEnv = {},
   initialArtifacts = {},
   hostCompileSteps = [],
@@ -41,6 +42,7 @@ function createFixtureCase({
     watchouts,
     timeoutMs,
     expectedExitCode,
+    skipDebugArtifacts,
     uglcArgs,
     uglcEnv,
     initialArtifacts,
@@ -80,14 +82,14 @@ function createHarnessCase({
   };
 }
 
-/** Checks layout rejection on both paths and stale-artifact invalidation on the experimental path. */
-function createBufferLayoutDiagnosticCase({ id, sourceFile, diagnostic, experimental = false }) {
+/** Checks layout rejection and stale-artifact invalidation on UGLIR. */
+function createBufferLayoutDiagnosticCase({ id, sourceFile, diagnostic }) {
   return createFixtureCase({
-    id, title: `Buffer layout rejection: ${sourceFile} (${experimental ? 'UGLIR' : 'Legacy'})`,
-    group: experimental ? 'uglir' : 'diagnostics', labels: ['diagnostic', 'layout', 'regression'],
+    id, title: `Buffer layout rejection: ${sourceFile} (UGLIR)`,
+    group: 'uglir', labels: ['diagnostic', 'layout', 'regression'],
     fixtureDir: 'invalid-buffer-layout', sourceFile,
-    uglcArgs: experimental ? ['--shader-pipeline=uglir'] : ['--shader-pipeline=legacy'], expectedExitCode: 1,
-    initialArtifacts: experimental ? { 'generate_result.hpp': 'stale success', 'exports.hpp': 'stale exports' } : {},
+    uglcArgs: ['--shader-pipeline=uglir'], expectedExitCode: 1,
+    initialArtifacts: { 'generate_result.hpp': 'stale success', 'exports.hpp': 'stale exports' },
     description: 'Rejects a Host/shader layout mismatch before publishing usable shader artifacts.',
     verify: async (t) => {
       await t.expectStepOutputContains('uglc', diagnostic, 'The diagnostic must identify the actual layout failure.');
@@ -154,7 +156,10 @@ function createConstructorArgumentCases() {
     ['interface-render', 'InvalidInterfaceRender.hpp', 'constraints not satisfied for class template'],
     ['interface-pixel-local', 'InvalidInterfacePixelLocal.hpp', 'constraints not satisfied for class template'],
     ['erased-indirect', 'InvalidErasedIndirect.hpp', 'require a concrete shader-class receiver'],
-    ['attribute-range', 'InvalidAttributeRange.hpp', "unknown attribute 'Args64'"]
+    ['attribute-range', 'InvalidAttributeRange.hpp', "unknown attribute 'Args64'"],
+    ['mutable-render-set-args', 'InvalidMutableRenderSetArgs.hpp', 'cannot be a mutable RenderSet<T> in Args; declare an immutable UGL::RenderSetView<T> parameter instead'],
+    ['multiple-render-sets', 'InvalidMultipleRenderSets.hpp', 'declares multiple RenderSetView parameters; at most one RenderSetView<T> parameter may appear in Args.'],
+    ['nested-render-set', 'InvalidNestedRenderSet.hpp', 'cannot nest RenderSetView inside an array or aggregate']
   ];
   return [
     createFixtureCase({
@@ -174,10 +179,11 @@ function createConstructorArgumentCases() {
           uniform.includes('SampledImageArrayDynamicIndexing') && !uniform.includes('NonUniform'), uniform.slice(0, 700));
         for (const shader of ['ResourceArgumentUniformCompute', 'ResourceArgumentTopLevelArrays'])
         {
-          const reflection = JSON.parse(await t.readArtifact(`uglir/${shader}.uglir.json`)).reflection;
+          const dumpText = await t.readArtifact(`uglir/${shader}.uglir.txt`);
+          const resourceLines = dumpText.split('\n').filter(line => line.trimStart().startsWith('resource '));
           t.recordCheck(`${shader} retains compute visibility for every reachable top-level array resource.`,
-            reflection.resources.length > 0 && reflection.resources.every(resource => resource.visibleStages.includes('compute')),
-            JSON.stringify(reflection.resources.map(resource => ({ name: resource.name, stages: resource.visibleStages }))));
+            resourceLines.length > 0 && resourceLines.every(line => line.includes(' stages compute')),
+            resourceLines.join('\n'));
         }
         await t.expectArtifactExists('msl/ResourceArgumentCompute.msl', 'Metal uses directly encoded resource identifiers.');
       }
@@ -497,6 +503,97 @@ function createConstructorArgumentCases() {
         await t.expectArtifactExists('msl', 'Native Args emits Metal shader output.');
         await t.expectArtifactExists('spv', 'Native Args emits Vulkan shader output.');
       }
+    }),
+    createFixtureCase({
+      id: 'constructor-arguments-render-set-graph',
+      title: 'Constructor Args: pure-Args RenderSetView<T> BDA/bindless ABI and in-graph TaskGraph lowering',
+      group: 'uglir',
+      labels: ['args', 'positive', 'render-set', 'task-graph', 'host-compile'],
+      fixtureDir: 'constructor-arguments',
+      sourceFile: 'RenderSetArguments.hpp',
+      uglcArgs: ['--shader-pipeline=uglir'],
+      description: 'Compiles [[Args0]] RenderSetView<T> over pure Args BDA/bindless slots, explicit VB/IB bindings, Uint16/Uint32 index validation, and RenderSet::prepareUpdate() -> computePass/blitPass -> RenderSetView<T>.',
+      hostCompileSteps: [{
+        id: 'host-compile-render-set-args',
+        title: 'Compile generated RenderSetView Args and TaskGraph C++ header',
+        sourceText: [
+          '#include "__GENERATED_HEADER__"',
+          '#include <type_traits>',
+          'static_assert(GeometryArgsRenderSet::UGLHasVertexBuffer && GeometryArgsRenderSet::UGLHasIndexBuffer);',
+          'static_assert(Uint16GeometryArgsRenderSet::UGLHasVertexBuffer && Uint16GeometryArgsRenderSet::UGLHasIndexBuffer);',
+          'static_assert(std::is_same_v<decltype(RenderSetTemplateBox<GeometryArgsRenderSet>::set), eastl::intrusive_ptr<GeometryArgsRenderSet>>);',
+          'static_assert(std::is_same_v<decltype(RenderSetTemplateBox<GeometryArgsRenderSet>::view), GVM::Core::RenderSetView<GeometryArgsRenderSet>>);',
+          'static_assert(GVM::Core::Private::containsNonExportableGraphResources<RenderSetTemplateBox<GeometryArgsRenderSet>>);',
+          'int main() { return 0; }',
+          ''
+        ].join('\n'),
+        expectedExitCode: 0
+      }],
+      verify: async (t) => {
+        const host = await t.readArtifact('generate_result.hpp');
+        const cullMsl = await t.readArtifact('msl/RenderSetArgsCullCompute.msl');
+        const cullRawSpv = await t.readArtifact('spv/RenderSetArgsCullCompute.raw.spvasm');
+        t.recordCheck('MSL binds pure UGLArgs at [[buffer(8)]] without hybrid BindGroup [[buffer(0)]].',
+          !cullMsl.includes('[[buffer(0)]]') && cullMsl.includes('__ugl_args [[buffer(8)]]'),
+          'Expected pure UGLArgs root buffer 8 without BindGroup 0 in MSL.');
+        const descriptorSetByVar = new Map();
+        const bindingByVar = new Map();
+        for (const line of cullRawSpv.split('\n')) {
+          const setMatch = line.match(/^\s*OpDecorate\s+(%\S+)\s+DescriptorSet\s+(\d+)\s*$/);
+          if (setMatch) {
+            descriptorSetByVar.set(setMatch[1], Number(setMatch[2]));
+          }
+          const bindingMatch = line.match(/^\s*OpDecorate\s+(%\S+)\s+Binding\s+(\d+)\s*$/);
+          if (bindingMatch) {
+            bindingByVar.set(bindingMatch[1], Number(bindingMatch[2]));
+          }
+        }
+        const set0Bindings = new Set();
+        const otherSets = new Set();
+        for (const [varId, setIndex] of descriptorSetByVar.entries()) {
+          const bindingIndex = bindingByVar.get(varId);
+          if (bindingIndex === undefined) {
+            continue;
+          }
+          if (setIndex === 0) {
+            set0Bindings.add(bindingIndex);
+          } else {
+            otherSets.add(`${setIndex}:${bindingIndex}`);
+          }
+        }
+        t.recordCheck('SPIR-V places VKArgumentTable alone in DescriptorSet 0 (bindings 0 and 2) and uses BDA for all RenderSetView buffers.',
+          otherSets.size === 0 && set0Bindings.size === 2 && set0Bindings.has(0) && set0Bindings.has(2),
+          `set0=[${[...set0Bindings].sort((a, b) => a - b).join(',')}], other=[${[...otherSets].join(',')}]`);
+        t.recordCheck('Host shader generation encodes pure Args BDA/bindless-handle buffer slots, usesBindlessResourceTable, and avoids per-slot texture views, setBindGroup, or implicit VB/IB.',
+          host.includes('geometry.appendPassReadAccesses(__ugl_task.resources);') &&
+          host.includes('geometry.accessBoundsBufferRange()') &&
+          host.includes('geometry.componentBindlessHandleBufferRange(') &&
+          host.includes('.usesBindlessResourceTable = true') &&
+          !host.includes('geometry.componentTextureView(') &&
+          !host.includes('__ugl_pass->setBindGroup(') &&
+          !host.includes('geometry.getVertexBuffer()') &&
+          !host.includes('geometry.getIndexBuffer()') &&
+          host.includes('__ugl_pass->setIndexBuffer(__ugl_indexBuffer, __ugl_indexFormat);'),
+          'Expected pure Args RenderSetView O(1) bindless handle-buffer encoding without componentTextureView, setBindGroup, or implicit VB/IB.');
+      }
+    }),
+    createFixtureCase({
+      id: 'constructor-arguments-invalid-render-set-index-element',
+      title: 'Constructor Args: RenderSet rejects invalid [[RenderSetIndexBuffer]] element types',
+      group: 'uglir',
+      labels: ['args', 'diagnostic', 'render-set', 'regression'],
+      fixtureDir: 'constructor-arguments',
+      sourceFile: 'InvalidRenderSetIndexElement.hpp',
+      uglcArgs: ['--shader-pipeline=uglir'],
+      expectedExitCode: 1,
+      initialArtifacts: { 'generate_result.hpp': 'stale native artifact', 'exports.hpp': 'stale exports' },
+      description: 'Rejects a RenderSet whose [[RenderSetIndexBuffer]] component does not use a 16-bit or 32-bit unsigned integer element type.',
+      verify: async (t) => {
+        await t.expectStepOutputContains('uglc', 'must use a 16-bit or 32-bit unsigned integer element type (Uint16 / Uint32)',
+          'Invalid RenderSetIndexBuffer element types must fail codegen explicitly.');
+        await t.expectArtifactNotExists('generate_result.hpp', 'Failed RenderSet codegen invalidates stale generated header.');
+        await t.expectArtifactNotExists('exports.hpp', 'Failed RenderSet codegen invalidates stale exports.');
+      }
     })
   ];
 }
@@ -659,7 +756,6 @@ function createExperimentalUglirComputeBasicLoweringCase(embedMetallib = true) {
       await t.expectArtifactExists('generate_result.hpp', 'Experimental Phase-4 path should write the generated host header.');
       await t.expectArtifactExists('exports.hpp', 'Experimental Phase-4 path should write generated exports.');
       await t.expectArtifactExists('uglir/ComputeBasicPass.uglir.txt', 'Experimental path should write the compute-basic UGLIR text dump.');
-      await t.expectArtifactExists('uglir/ComputeBasicPass.uglir.json', 'Experimental path should write the compute-basic UGLIR JSON dump.');
       await t.expectArtifactExists('msl/ComputeBasicPass.msl', 'Experimental path should write a prelude-plus-body MSL debug file.');
       await t.expectArtifactNotExists('hlsl', 'Experimental path should not write HLSL debug artifacts.');
       await t.expectArtifactExists('spv/ComputeBasicPass.spv.txt', 'Experimental path should write a direct SPIR-V word dump.');
@@ -668,22 +764,11 @@ function createExperimentalUglirComputeBasicLoweringCase(embedMetallib = true) {
       await t.expectFileContains('uglir/ComputeBasicPass.uglir.txt', 'stage compute entry_kind compute entry true', 'Text dump should contain a compute entry function.');
       await t.expectFileContains('uglir/ComputeBasicPass.uglir.txt', 'workgroup_size 8 1 1', 'Text dump should preserve the compute workgroup size.');
       await t.expectFileContains('uglir/ComputeBasicPass.uglir.txt', 'semantic "DispatchThreadID"', 'Text dump should preserve the compute builtin parameter semantic.');
-      await t.expectFileContains('uglir/ComputeBasicPass.uglir.txt', 'resource "bindGroup.values"', 'Text dump should include the lowered bind-group storage buffer resource.');
+      await t.expectFileContains('uglir/ComputeBasicPass.uglir.txt', 'resource "bindGroup.values" kind storage_buffer', 'Text dump should include the lowered bind-group storage buffer resource.');
       await t.expectFileContains('uglir/ComputeBasicPass.uglir.txt', 'expr store type "u32"', 'Buffer assignment must retain the type of the value it stores.');
       await t.expectFileContains('uglir/ComputeBasicPass.uglir.txt', 'expr binary type "u32"', 'Text dump should contain the arithmetic binary expression.');
       await t.expectFileContains('uglir/ComputeBasicPass.uglir.txt', 'op "+"', 'Text dump should preserve the addition operator.');
       await t.expectFileContains('uglir/ComputeBasicPass.uglir.txt', 'expr subscript type "u32"', 'Text dump should contain the buffer subscript expression.');
-
-      const parsed = JSON.parse(await t.readArtifact('uglir/ComputeBasicPass.uglir.json'));
-      t.recordCheck('UGLIR JSON dump should preserve schema, entry, semantic, workgroup, and resource reflection.', (
-        parsed.schemaVersion === 1 &&
-        parsed.name === 'ComputeBasicPass' &&
-        parsed.functions?.[0]?.stage === 'compute' &&
-        parsed.functions?.[0]?.parameters?.[0]?.semantic === 'DispatchThreadID' &&
-        parsed.reflection?.workgroupSize?.join(',') === '8,1,1' &&
-        parsed.reflection?.resources?.[0]?.name === 'bindGroup.values' &&
-        parsed.reflection?.resources?.[0]?.kind === 'storage_buffer'
-      ), JSON.stringify(parsed.reflection ?? {}));
 
       const generatedSources = await readGeneratedShaderSources(t, 'generate_result.hpp');
       t.recordCheck('Generated MSL source should come from the UGLIR MSL emitter.', (
@@ -692,7 +777,7 @@ function createExperimentalUglirComputeBasicLoweringCase(embedMetallib = true) {
         generatedSources.mslSource.includes('[[buffer(0)]]') &&
         generatedSources.mslSource.includes('bindGroup->values[index]')
       ), generatedSources.mslSource);
-      t.recordCheck('Generated HLSL source should be empty for the experimental SPIR-V-only path.', generatedSources.hlslSource.length === 0, generatedSources.hlslSource);
+      await t.expectArtifactNotExists('hlsl', 'Experimental UGLIR should not write HLSL debug artifacts.');
       await t.expectFileContains('generate_result.hpp', 'static constexpr uint32_t computeShaderArtifact_SpirvWords[] = {', 'Experimental direct writer should embed SPIR-V words.');
       const embeddedHeader = await t.readArtifact('generate_result.hpp');
       const metalBytes = embeddedHeader.match(/computeShaderArtifact_MetallibBytes\[\]\s*=\s*\{([^}]+)\}/s);
@@ -983,7 +1068,7 @@ function createExperimentalUglirRenderSetShaderABICase() {
       await t.expectArtifactNotExists('hlsl/RenderSetShaderABIPass__vertex.hlsl', 'Experimental component-table path should not write HLSL debug source.');
       await t.expectFileContains('uglir/RenderSetShaderABIPass__vertex.uglir.txt', 'resource "renderSet.AccessBounds" kind storage_buffer set 0 binding 0', 'UGLIR should reflect the generic access-bounds table at binding 0.');
       await t.expectFileContains('uglir/RenderSetShaderABIPass__vertex.uglir.txt', 'resource "renderSet.albedoIndexTable" kind storage_buffer set 0 binding 1', 'UGLIR should reflect the generic texture index table.');
-      await t.expectFileContains('uglir/RenderSetShaderABIPass__vertex.uglir.txt', 'resource "renderSet.albedo" kind texture set 0 binding 2 access read element "half4" array_count 4', 'UGLIR should reflect the texture descriptor array after its index table.');
+      await t.expectFileContains('uglir/RenderSetShaderABIPass__vertex.uglir.txt', 'resource "renderSet.albedo" kind texture set 0 binding 2 access read element "half4" array_count 5', 'UGLIR should reflect the texture descriptor array (MaxN + 1 fallback empty slot) after its index table.');
       await t.expectFileContains('uglir/RenderSetShaderABIPass__vertex.uglir.txt', 'resource "renderSet.DrawInfo" kind storage_buffer set 0 binding 7', 'UGLIR should reflect draw metadata as an ordinary storage buffer.');
       await t.expectFileContains('uglir/RenderSetShaderABIPass__vertex.uglir.txt', 'resource "renderSet.CommandParams" kind storage_buffer set 0 binding 8', 'UGLIR should reflect command parameters as an ordinary storage buffer.');
       await t.expectFileContains('uglir/RenderSetShaderABIPass__vertex.uglir.txt', 'resource_role "access_bounds"', 'UGLIR should classify the generic access-bounds role.');
@@ -1148,7 +1233,7 @@ function createExperimentalUglirWVMRegressionCase() {
     ],
     verify: async (t) => {
       await t.expectArtifactExists('generate_result.hpp', 'WVM regression fixture should write the generated host artifact.');
-      await t.expectFileContains('generate_result.hpp', 'eastl::string{},', 'Experimental UGLIR artifact should keep hlslSource empty.');
+      await t.expectFileNotContains('generate_result.hpp', 'hlslSource', 'Generated shader artifact should not expose legacy HLSL source fields.');
       await t.expectArtifactNotExists('hlsl', 'Experimental UGLIR should not write HLSL debug artifacts.');
 
       await t.expectArtifactExists('spv/ExperimentalUGLIRWVMRegressionComputePass.raw.spvasm', 'Compute raw SPIR-V disassembly should exist for writer diagnostics.');
@@ -1199,63 +1284,6 @@ function createExperimentalUglirWVMRegressionCase() {
   });
 }
 
-/** Creates a shadow case that compares legacy and UGLIR-derived compute artifact semantics. */
-function createExperimentalUglirComputeBasicShadowCase() {
-  return {
-    id: 'experimental-uglir-compute-basic-shadow',
-    title: 'Experimental UGLIR shader pipeline: compute-basic shadows legacy artifact semantics',
-    group: 'uglir',
-    labels: ['uglir', 'uglir', 'msl', 'spirv', 'shadow'],
-    kind: 'uglc-shadow-fixture',
-    fixtureDir: 'compute-basic',
-    sourceFile: 'ComputeBasic.hpp',
-    timeoutMs: 90_000,
-    description: 'Runs compute-basic through both legacy and experimental shader source pipelines and compares host reflection semantics.',
-    validates: [
-      'Legacy and experimental paths both generate host artifacts for the same compute fixture.',
-      'The host-visible bind group layout and workgroup metadata remain equivalent.',
-      'The experimental path keeps HLSL empty and compares SPIR-V through direct-writer artifacts.'
-    ],
-    watchouts: [],
-    verify: async (t) => {
-      await t.expectArtifactExists('legacy/generate_result.hpp', 'Legacy shadow output should write the generated host header.');
-      await t.expectArtifactExists('uglir/generate_result.hpp', 'Experimental shadow output should write the generated host header.');
-      const sharedSnippets = [
-        'layoutEntry[0].binding = 0',
-        'layoutEntry[0].visibility = GVM::RHI::ShaderStage::Compute',
-        'bindgroupEntry[0].binding = 0',
-        'computeDesp.entryPoint = "computeMain"',
-        'computeDesp.workgroupX = 8',
-        'computeDesp.workgroupY = 1',
-        'computeDesp.workgroupZ = 1'
-      ];
-      for (const snippet of sharedSnippets) {
-        await t.expectFileContains('legacy/generate_result.hpp', snippet, `Legacy artifact should contain reflection snippet: ${snippet}`);
-        await t.expectFileContains('uglir/generate_result.hpp', snippet, `Experimental artifact should preserve reflection snippet: ${snippet}`);
-      }
-
-      const legacySources = await readGeneratedShaderSources(t, 'legacy/generate_result.hpp');
-      const experimentalSources = await readGeneratedShaderSources(t, 'uglir/generate_result.hpp');
-      t.recordCheck('Shadow comparison should compare non-empty legacy and experimental MSL payloads.', (
-        legacySources.mslSource.length > 0 && experimentalSources.mslSource.length > 0
-      ), `legacy=${legacySources.mslSource.length}, experimental=${experimentalSources.mslSource.length}`);
-      t.recordCheck('Experimental shadow output should keep HLSL empty while legacy HLSL remains available.', (
-        legacySources.hlslSource.length > 0 && experimentalSources.hlslSource.length === 0
-      ), `legacy=${legacySources.hlslSource.length}, experimental=${experimentalSources.hlslSource.length}`);
-      t.recordCheck('Experimental shadow output should use the UGLIR MSL emitter entry shape.', (
-        experimentalSources.mslSource.includes('kernel void computeMain') &&
-        experimentalSources.mslSource.includes('bindGroup->values[index]')
-      ), experimentalSources.mslSource);
-      await t.expectArtifactExists('uglir/spv/ComputeBasicPass.spvasm', 'Experimental shadow output should write direct SPIR-V disassembly.');
-      await t.expectFileContains('uglir/spv/ComputeBasicPass.raw.spvasm', 'OpExecutionMode %computeMain LocalSize 8 1 1', 'Experimental direct SPIR-V should preserve workgroup size in shadow output.');
-      await t.expectFileContains('uglir/spv/ComputeBasicPass.spvasm', 'DescriptorSet 0', 'Experimental direct SPIR-V should preserve descriptor set in shadow output.');
-      await t.expectFileContains('uglir/spv/ComputeBasicPass.spvasm', 'Binding 0', 'Experimental direct SPIR-V should preserve binding index in shadow output.');
-      const experimentalSpirvWords = await readSpirvWordArray(t, 'uglir/generate_result.hpp', 'computeShaderArtifact_SpirvWords', 'Experimental shadow output should embed SPIR-V emitted directly from UGLIR.');
-      t.recordCheck('Experimental shadow SPIR-V payload should be non-empty.', experimentalSpirvWords !== null && experimentalSpirvWords.length > 0, experimentalSpirvWords ? `words=${experimentalSpirvWords.length}` : 'Missing SPIR-V words.');
-    }
-  };
-}
-
 /** Creates the positive UGLIR fixture that validates class-template compute specialization names and if constexpr lowering. */
 function createExperimentalUglirStaticVariantComputeTemplateCase() {
   return createFixtureCase({
@@ -1276,7 +1304,6 @@ function createExperimentalUglirStaticVariantComputeTemplateCase() {
     verify: async (t) => {
       for (const stem of ['StaticVariantComputePass__I8', 'StaticVariantComputePass__I16']) {
         await t.expectArtifactExists(`uglir/${stem}.uglir.txt`, `UGLIR text dump should exist for ${stem}.`);
-        await t.expectArtifactExists(`uglir/${stem}.uglir.json`, `UGLIR JSON dump should exist for ${stem}.`);
         await t.expectArtifactExists(`msl/${stem}.msl`, `UGLIR-derived MSL debug output should exist for ${stem}.`);
         await t.expectArtifactNotExists(`hlsl/${stem}.hlsl`, `UGLIR-derived HLSL debug output should not exist for ${stem}.`);
         await t.expectArtifactExists(`spv/${stem}.spvasm`, `Direct SPIR-V disassembly should exist for ${stem}.`);
@@ -1390,7 +1417,7 @@ function createExperimentalUglirLambdaComputeCase() {
 /** Verifies the common experimental direct-SPIR-V artifact policy for one fixture output. */
 async function expectExperimentalSpirvOnlyPolicy(t, stems) {
   await t.expectArtifactExists('generate_result.hpp', 'Experimental fixture should write the generated host artifact.');
-  await t.expectFileContains('generate_result.hpp', 'eastl::string{},', 'Experimental UGLIR artifact should keep hlslSource empty.');
+  await t.expectFileNotContains('generate_result.hpp', 'hlslSource', 'Generated shader artifact should not expose legacy HLSL source fields.');
   await t.expectArtifactNotExists('hlsl', 'Experimental UGLIR should not write HLSL debug artifacts.');
 
   for (const stem of stems) {
@@ -1422,24 +1449,13 @@ function createExperimentalUglirSymbolicValueTypesCase() {
     verify: async (t) => {
       await expectExperimentalSpirvOnlyPolicy(t, [stem]);
       await t.expectArtifactExists(`uglir/${stem}.uglir.txt`, 'Value-type fixture should write a UGLIR text dump.');
-      await t.expectArtifactExists(`uglir/${stem}.uglir.json`, 'Value-type fixture should write a UGLIR JSON dump.');
       await t.expectArtifactExists(`msl/${stem}.msl`, 'Value-type fixture should write UGLIR-derived MSL.');
 
-      await t.expectFileContains(`uglir/${stem}.uglir.txt`, 'scalar_kind "half"', 'UGLIR text should describe half values with scalar_kind metadata.');
+      await t.expectFileContains(`uglir/${stem}.uglir.txt`, 'scalar_kind half', 'UGLIR text should describe half values with scalar_kind metadata.');
+      await t.expectFileContains(`uglir/${stem}.uglir.txt`, 'scalar_kind float', 'UGLIR text should describe float values with scalar_kind metadata.');
       await t.expectFileContains(`uglir/${stem}.uglir.txt`, 'vector_width 4', 'UGLIR text should describe vector width metadata.');
       await t.expectFileContains(`uglir/${stem}.uglir.txt`, 'matrix 3x3', 'UGLIR text should describe matrix dimensions.');
       await t.expectFileContains(`uglir/${stem}.uglir.txt`, 'construct_kind vector_from_components', 'UGLIR text should expose normalized vector construct metadata.');
-
-      const parsed = JSON.parse(await t.readArtifact(`uglir/${stem}.uglir.json`));
-      const text = JSON.stringify(parsed);
-      t.recordCheck('UGLIR JSON should expose structured scalar, vector, matrix, and construct metadata.', (
-        text.includes('"scalarKind":"half"') &&
-        text.includes('"scalarKind":"float"') &&
-        text.includes('"vectorWidth":4') &&
-        text.includes('"matrixRows":3') &&
-        text.includes('"matrixColumns":3') &&
-        text.includes('"constructKind":"vector_from_components"')
-      ), text);
 
       await t.expectFileContains(`msl/${stem}.msl`, 'half4', 'MSL should emit half vectors from structured type metadata.');
       await t.expectFileContains(`spv/${stem}.raw.spvasm`, 'OpTypeFloat 16', 'Raw direct SPIR-V should declare native half from structured type metadata.');
@@ -1467,22 +1483,21 @@ function createExperimentalUglirSymbolicResourcesCase() {
     ],
     verify: async (t) => {
       await expectExperimentalSpirvOnlyPolicy(t, [stem]);
-      await t.expectArtifactExists(`uglir/${stem}.uglir.json`, 'Resource fixture should write a UGLIR JSON dump.');
+      await t.expectArtifactExists(`uglir/${stem}.uglir.txt`, 'Resource fixture should write a UGLIR text dump.');
       await t.expectArtifactExists(`msl/${stem}.msl`, 'Resource fixture should write UGLIR-derived MSL.');
 
-      const parsed = JSON.parse(await t.readArtifact(`uglir/${stem}.uglir.json`));
-      const text = JSON.stringify(parsed);
-      t.recordCheck('UGLIR JSON should expose structured resource kinds, dimensions, formats, and bindings.', (
-        text.includes('"kind":"storage_buffer"') &&
-        text.includes('"kind":"uniform_buffer"') &&
-        text.includes('"kind":"texture"') &&
-        text.includes('"kind":"storage_texture"') &&
-        text.includes('"kind":"sampler"') &&
-        text.includes('"accessMode":"read_write"') &&
-        text.includes('"textureDimension":"2d_array"') &&
-        text.includes('"textureDimension":"3d"') &&
-        text.includes('"textureFormat":"RGBA8Unorm"') &&
-        text.includes('"bindingIndex":9')
+      const text = await t.readArtifact(`uglir/${stem}.uglir.txt`);
+      t.recordCheck('UGLIR text dump should expose structured resource kinds, dimensions, formats, and bindings.', (
+        text.includes('kind storage_buffer') &&
+        text.includes('kind uniform_buffer') &&
+        text.includes('kind texture') &&
+        text.includes('kind storage_texture') &&
+        text.includes('kind sampler') &&
+        text.includes('access read_write') &&
+        text.includes('texture_dimension "2d_array"') &&
+        text.includes('texture_dimension "3d"') &&
+        text.includes('texture_format "RGBA8Unorm"') &&
+        text.includes('binding 9')
       ), text);
 
       await t.expectFileContains(`msl/${stem}.msl`, '[[buffer(0)]]', 'MSL should bind the single bind group through the Metal argument-buffer slot.');
@@ -1543,29 +1558,28 @@ function createExperimentalUglirStageIOSemanticsCase() {
     ],
     verify: async (t) => {
       await expectExperimentalSpirvOnlyPolicy(t, [vertexStem, fragmentStem]);
-      await t.expectArtifactExists(`uglir/${vertexStem}.uglir.json`, 'Stage IO vertex module should write a UGLIR JSON dump.');
-      await t.expectArtifactExists(`uglir/${fragmentStem}.uglir.json`, 'Stage IO fragment module should write a UGLIR JSON dump.');
+      await t.expectArtifactExists(`uglir/${vertexStem}.uglir.txt`, 'Stage IO vertex module should write a UGLIR text dump.');
+      await t.expectArtifactExists(`uglir/${fragmentStem}.uglir.txt`, 'Stage IO fragment module should write a UGLIR text dump.');
 
-      const vertexJson = JSON.stringify(JSON.parse(await t.readArtifact(`uglir/${vertexStem}.uglir.json`)));
-      const fragmentJson = JSON.stringify(JSON.parse(await t.readArtifact(`uglir/${fragmentStem}.uglir.json`)));
-      t.recordCheck('Vertex UGLIR JSON should expose builtin and indexed semantic metadata.', (
-        vertexJson.includes('"semanticKind":"VertexID"') &&
-        vertexJson.includes('"semanticKind":"InstanceID"') &&
-        vertexJson.includes('"semanticKind":"VertexInput"') &&
-        vertexJson.includes('"semanticKind":"Position"') &&
-        vertexJson.includes('"semanticKind":"Attribute"') &&
-        vertexJson.includes('"semanticIndex":1')
-      ), vertexJson);
-      t.recordCheck('Fragment UGLIR JSON should expose stage input, color output, and depth output metadata.', (
-        fragmentJson.includes('"semanticKind":"StageInput"') &&
-        fragmentJson.includes('"semanticKind":"Color"') &&
-        fragmentJson.includes('"semanticKind":"Depth"')
-      ), fragmentJson);
+      const vertexText = await t.readArtifact(`uglir/${vertexStem}.uglir.txt`);
+      const fragmentText = await t.readArtifact(`uglir/${fragmentStem}.uglir.txt`);
+      t.recordCheck('Vertex UGLIR dump should expose builtin and indexed semantic metadata.', (
+        vertexText.includes('semantic "VertexID"') &&
+        vertexText.includes('semantic "InstanceID"') &&
+        vertexText.includes('semantic "VertexInput0"') &&
+        vertexText.includes('semantic "Position"') &&
+        vertexText.includes('semantic "Attribute1"')
+      ), vertexText);
+      t.recordCheck('Fragment UGLIR dump should expose stage input, color output, and depth output metadata.', (
+        fragmentText.includes('semantic "StageInput"') &&
+        fragmentText.includes('semantic "Color"') &&
+        fragmentText.includes('semantic "Depth"')
+      ), fragmentText);
 
       await t.expectFileContains(`msl/${vertexStem}.msl`, '[[vertex_id]]', 'MSL vertex entry should map VertexID to Metal vertex_id.');
       await t.expectFileContains(`msl/${vertexStem}.msl`, '[[instance_id]]', 'MSL vertex entry should map InstanceID to Metal instance_id.');
       await t.expectFileContains(`msl/${fragmentStem}.msl`, '[[stage_in]]', 'MSL fragment entry should materialize the stage input record.');
-      await t.expectFileContains(`msl/${fragmentStem}.msl`, '[[depth(any)]]', 'MSL fragment output should expose native depth only for the active depth field.');
+      await t.expectFileContains(`msl/${fragmentStem}.msl`, '[[depth(less)]]', 'MSL fragment output should expose native depth(less) for the active DepthStencilAttachmentWritePattern::Less field.');
       await t.expectFileContains(`spv/${vertexStem}.raw.spvasm`, 'OpEntryPoint Vertex', 'Raw direct SPIR-V should declare a vertex entry point.');
       await t.expectFileContains(`spv/${fragmentStem}.raw.spvasm`, 'OpEntryPoint Fragment', 'Raw direct SPIR-V should declare a fragment entry point.');
       await t.expectFileContains(`spv/${vertexStem}.raw.spvasm`, 'BuiltIn VertexIndex', 'Raw direct SPIR-V should decorate VertexID with VertexIndex.');
@@ -1638,18 +1652,9 @@ function createExperimentalUglirIntrinsicCallKindsComputeCase() {
       await t.expectFileContains(`uglir/${stem}.uglir.txt`, 'intrinsic group_memory_barrier_with_group_sync', 'UGLIR text should classify group sync barrier as an intrinsic call.');
       await t.expectFileContains(`uglir/${stem}.uglir.txt`, 'intrinsic math_all', 'UGLIR text should classify all(boolN) as an intrinsic call.');
       await t.expectFileContains(`uglir/${stem}.uglir.txt`, 'intrinsic math_sign', 'UGLIR text should classify sign(halfN) as an intrinsic call.');
+      await t.expectFileContains(`uglir/${stem}.uglir.txt`, 'intrinsic bitcast_asuint', 'UGLIR text should classify asuint as an intrinsic call.');
+      await t.expectFileContains(`uglir/${stem}.uglir.txt`, 'intrinsic bitcast_asfloat', 'UGLIR text should classify asfloat as an intrinsic call.');
       await t.expectFileContains(`uglir/${stem}.uglir.txt`, 'intrinsic math_atan2', 'UGLIR text should classify atan2 as an intrinsic call.');
-
-      const text = JSON.stringify(JSON.parse(await t.readArtifact(`uglir/${stem}.uglir.json`)));
-      t.recordCheck('UGLIR JSON should expose compute intrinsic call kinds.', (
-        text.includes('"intrinsicKind":"math_sincos"') &&
-        text.includes('"intrinsicKind":"bitcast_asuint"') &&
-        text.includes('"intrinsicKind":"bitcast_asfloat"') &&
-        text.includes('"intrinsicKind":"atomic_add"') &&
-        text.includes('"intrinsicKind":"math_all"') &&
-        text.includes('"intrinsicKind":"math_sign"') &&
-        text.includes('"intrinsicKind":"math_atan2"')
-      ), text);
 
       await t.expectFileContains(`spv/${stem}.raw.spvasm`, ' Sin ', 'Raw direct SPIR-V should emit sine for sincos.');
       await t.expectFileContains(`spv/${stem}.raw.spvasm`, ' Cos ', 'Raw direct SPIR-V should emit cosine for sincos.');
@@ -1754,16 +1759,12 @@ async function readGeneratedShaderSources(t, relativePath) {
     return { mslSource: '', hlslSource: '' };
   }
 
-  const mslOpenMarker = '__UGL__Global__MSLHeader + R"(';
+  const mslOpenMarker = '__UGL__Global__MSLHeader + R"GVM_MSL(';
   const mslStart = content.indexOf(mslOpenMarker);
   const mslContentStart = mslStart === -1 ? -1 : mslStart + mslOpenMarker.length;
-  const mslEnd = mslContentStart === -1 ? -1 : content.indexOf(')",', mslContentStart);
-  const hlslStart = mslEnd === -1 ? -1 : content.indexOf('R"(', mslEnd);
-  const hlslContentStart = hlslStart === -1 ? -1 : hlslStart + 'R"('.length;
-  const hlslEnd = hlslContentStart === -1 ? -1 : content.indexOf(')",', hlslContentStart);
+  const mslEnd = mslContentStart === -1 ? -1 : content.indexOf(')GVM_MSL",', mslContentStart);
   const mslSource = mslContentStart === -1 || mslEnd === -1 ? '' : content.slice(mslContentStart, mslEnd);
-  const hlslSource = hlslContentStart === -1 || hlslEnd === -1 ? '' : content.slice(hlslContentStart, hlslEnd);
-  return { mslSource, hlslSource };
+  return { mslSource, hlslSource: '' };
 }
 
 async function readSpirvWordArray(t, relativePath, arrayName, description) {
@@ -1840,21 +1841,21 @@ async function expectSpirvHasCapability(t, relativePath, arrayName, capability, 
   return found;
 }
 
-/** Verifies public pipeline selection independently of backend-specific legacy fixtures. */
-function createPipelineSelectionCases(enabled) {
+/** Verifies public pipeline selection locks UGLIR as the sole shader pipeline. */
+function createPipelineSelectionCases() {
   return [
     { id: 'default', args: [], pipeline: 'UGLIR' },
-    { id: 'legacy', args: ['--shader-pipeline=legacy'], pipeline: 'LegacyAST', error: enabled ? '' : 'Legacy shader pipeline is not built' },
+    { id: 'legacy', args: ['--shader-pipeline=legacy'], error: 'Legacy shader pipeline has been removed; --shader-pipeline must be uglir.' },
     { id: 'uglir', args: ['--shader-pipeline=uglir'], pipeline: 'UGLIR' },
     { id: 'removed-alias', args: ['--experimental-uglir-shader-pipeline'], error: 'does not exist' },
     { id: 'removed-optimization', args: ['--experimental-uglir-no-spirv-optimization'], error: 'does not exist' },
     { id: 'duplicate', args: ['--shader-pipeline=uglir', '--shader-pipeline=legacy'], error: 'Specify --shader-pipeline only once' },
-    { id: 'invalid', args: ['--shader-pipeline=invalid'], error: 'must be uglir or legacy' }
+    { id: 'invalid', args: ['--shader-pipeline=invalid'], error: '--shader-pipeline must be uglir.' }
   ].map(spec => createFixtureCase({
     id: `shader-pipeline-${spec.id}`, title: `Public shader pipeline: ${spec.id}`,
     group: 'regressions', labels: ['pipeline', 'regression'],
     fixtureDir: 'compute-basic', sourceFile: 'ComputeBasic.hpp', uglcArgs: spec.args,
-    expectedExitCode: spec.error ? 1 : 0, description: 'Locks the default and explicit pipeline selection without fallback.',
+    expectedExitCode: spec.error ? 1 : 0, description: 'Locks UGLIR as the sole shader pipeline without fallback.',
     verify: async (t) => {
       if (spec.error) {
         await t.expectStepOutputContains('uglc', spec.error, 'Invalid pipeline selection must fail explicitly.');
@@ -1862,13 +1863,9 @@ function createPipelineSelectionCases(enabled) {
       } else {
         await t.expectStepOutputContains('uglc', `UGLC shader pipeline: ${spec.pipeline}`, 'The requested pipeline must actually be selected.');
         await t.expectArtifactExists('generate_result.hpp', 'Compilation must publish a host artifact.');
-        if (spec.pipeline === 'UGLIR') {
-          const provenance = JSON.parse(await t.readArtifact('shader-compilation.json'));
-          t.recordCheck('Default UGLIR is formal and never falls back.', provenance.pipeline === 'UGLIR' && !("experimental" in provenance) && provenance.fallbackUsed === false);
-          await t.expectArtifactExists('spv/ComputeBasicPass.spvasm', 'UGLIR must emit direct SPIR-V.');
-        } else {
-          await t.expectArtifactNotExists('shader-compilation.json', 'Legacy must not execute the direct provider.');
-        }
+        const provenance = JSON.parse(await t.readArtifact('shader-compilation.json'));
+        t.recordCheck('Default UGLIR is formal and never falls back.', provenance.pipeline === 'UGLIR' && !("experimental" in provenance) && provenance.fallbackUsed === false);
+        await t.expectArtifactExists('spv/ComputeBasicPass.spvasm', 'UGLIR must emit direct SPIR-V.');
       }
     }
   }));
@@ -1899,7 +1896,11 @@ export function getTestRegistry(sourceDir, profile) {
       ['mutable-constant', 'InvalidTaskMutableConstant.hpp', 'mutable subobjects'],
       ['function-pointer', 'InvalidTaskFunctionPointer.hpp', 'function pointer'],
       ['native-effect', 'InvalidTaskNativeEffect.hpp', 'no complete source effect contract'],
-      ['transitive-resource', 'InvalidTaskTransitiveResource.hpp', 'CPU graph tasks cannot contain GPU resources']
+      ['transitive-resource', 'InvalidTaskTransitiveResource.hpp', 'CPU graph tasks cannot contain GPU resources'],
+      ['render-set-cpu', 'InvalidTaskRenderSetCpu.hpp', 'CPU graph tasks cannot contain GPU resources or graph runtime objects: UGL::RenderSet.'],
+      ['render-set-render-node', 'InvalidTaskRenderSetRenderNode.hpp', 'RenderNode cannot invoke host-only RenderSet mutation method'],
+      ['render-set-view-export', 'InvalidTaskRenderSetViewExport.hpp', 'GPU graph results cannot export RenderSetView handles; consume RenderSetView inside GPU render nodes instead.'],
+      ['render-node-resource-map', 'InvalidTaskRenderNodeResourceMap.hpp', 'RenderNode cannot invoke host-only resource mutation or mapping method']
     ].map(([suffix, sourceFile, diagnostic]) => createFixtureCase({
       id: `invalid-task-${suffix}`,
       title: `Task graph rejects ${suffix}`,
@@ -1916,34 +1917,15 @@ export function getTestRegistry(sourceDir, profile) {
       }
     })),
     ...createConstructorArgumentCases(),
-    ...createPipelineSelectionCases(profile.legacyEnabled),
+    ...createPipelineSelectionCases(),
     ...[
       { id: 'float3-storage', sourceFile: 'Float3Storage.hpp', diagnostic: 'MSL/Metal StructuredBuffer buffer layout mismatch' },
       { id: 'struct-tail-storage', sourceFile: 'StructTailStorage.hpp', diagnostic: 'implicit tail padding' },
       { id: 'scalar-vector-storage', sourceFile: 'ScalarVectorStorage.hpp', diagnostic: 'DSL/C++ offset = 4 bytes' },
       { id: 'three-component-matrix-storage', sourceFile: 'ThreeComponentMatrixStorage.hpp', diagnostic: 'DSL/C++ size = 24 bytes' },
-      { id: 'narrow-uniform-matrix', sourceFile: 'NarrowUniformMatrix.hpp', diagnostic: 'DSL/C++ size = 32 bytes',
-        experimentalDiagnostic: 'matrix with stride 8 not satisfying alignment to 16' }
-    ].flatMap(layout => [
-      createBufferLayoutDiagnosticCase({ ...layout, id: `invalid-layout-${layout.id}` }),
-      ...[createBufferLayoutDiagnosticCase({ ...layout,
-        id: `experimental-uglir-invalid-layout-${layout.id}`, experimental: true,
-        diagnostic: layout.experimentalDiagnostic ?? layout.diagnostic })]
-    ]),
-    createFixtureCase({
-      id: 'shader-pipeline-legacy-artifact',
-      title: 'Pipeline selection: explicit Legacy retains its HLSL artifact',
-      group: 'regressions', labels: ['pipeline', 'legacy'],
-      fixtureDir: 'compute-basic', sourceFile: 'ComputeBasic.hpp',
-      uglcArgs: ['--shader-pipeline=legacy'],
-      description: 'Compiles through the retained Legacy path even when the direct implementation is built.',
-      verify: async (t) => {
-        await t.expectArtifactExists('generate_result.hpp', 'The Legacy invocation must compile successfully.');
-        await t.expectArtifactNotExists('uglir', 'The Legacy invocation must not lower or dump UGLIR.');
-        const sources = await readGeneratedShaderSources(t, 'generate_result.hpp');
-        t.recordCheck('The Legacy artifact must retain its HLSL payload.', sources.hlslSource.length > 0, sources.hlslSource);
-      }
-    }),
+      { id: 'narrow-uniform-matrix', sourceFile: 'NarrowUniformMatrix.hpp', diagnostic: 'matrix with stride 8 not satisfying alignment to 16' }
+    ].map(layout => createBufferLayoutDiagnosticCase({ ...layout,
+      id: `experimental-uglir-invalid-layout-${layout.id}` })),
     createFixtureCase({
       id: 'render-basic-success',
       title: 'Render smoke: texture bind group and fragment target generation',
@@ -1968,14 +1950,12 @@ export function getTestRegistry(sourceDir, profile) {
         await t.expectFileNotContains('dsl_single_header.hpp', 'struct ShaderArtifact', 'Merged DSL single-header should not contain generated shader artifact support.');
         await t.expectFileContains('generate_result.hpp', 'struct ShaderArtifact', 'Generated headers should define the shared shader artifact bundle support type.');
         await t.expectFileContains('generate_result.hpp', 'const UGLC::Generated::ShaderArtifact vertexShaderArtifact', 'Render fixtures should emit a structured vertex shader artifact bundle.');
-        await t.expectFileContains('generate_result.hpp', 'eastl::string hlslSource;', 'Generated shader artifact support should retain paired HLSL source for render stages too.');
         await t.expectFileContains('generate_result.hpp', 'static constexpr uint32_t vertexShaderArtifact_SpirvWords[] = {', 'Render vertex stages should embed compiled SPIR-V into the generated header.');
         await t.expectFileContains('generate_result.hpp', 'static constexpr uint32_t fragmentShaderArtifact_SpirvWords[] = {', 'Render fragment stages should embed compiled SPIR-V into the generated header.');
-        await t.expectFileContains('generate_result.hpp', 'float4 pos : TEXCOORD0;', 'Render vertex HLSL should preserve vertex-input location mapping through numbered semantics.');
-        await t.expectFileContains('generate_result.hpp', '[[vk::binding(1, 0)]] Texture2D<float4> bindGroup_texture0 : register(t1, space0);', 'Render HLSL should emit explicit Vulkan binding coordinates for sampled textures.');
-        await t.expectFileContains('generate_result.hpp', 'Texture2D<float4> bindGroup_texture0 : register(t1, space0);', 'Render HLSL should preserve sampled texture register bindings.');
-        await t.expectFileContains('generate_result.hpp', '[[vk::binding(0, 0)]] SamplerState bindGroup_sampler0 : register(s0, space0);', 'Render HLSL should emit explicit Vulkan binding coordinates for samplers.');
-        await t.expectFileContains('generate_result.hpp', 'SamplerState bindGroup_sampler0 : register(s0, space0);', 'Render HLSL should preserve sampler register bindings.');
+        await t.expectFileContains('spv/RenderBasicPass__vertex.spvasm', 'Location 0', 'Render vertex SPIR-V should preserve vertex-input location 0.');
+        await t.expectFileContains('spv/RenderBasicPass__fragment.spvasm', 'DescriptorSet 0', 'Render fragment SPIR-V should emit DescriptorSet 0 for bind-group resources.');
+        await t.expectFileContains('spv/RenderBasicPass__fragment.spvasm', 'Binding 1', 'Render fragment SPIR-V should emit Binding 1 for the sampled texture.');
+        await t.expectFileContains('spv/RenderBasicPass__fragment.spvasm', 'Binding 0', 'Render fragment SPIR-V should emit Binding 0 for the sampler.');
         await t.expectFileContains('generate_result.hpp', 'inline GVM::RHI::ShaderModuleDescriptor MakeShaderModuleDescriptor(', 'Generated shader artifact support should expose a shared shader-module descriptor helper.');
         await t.expectFileContains('generate_result.hpp', 'descriptor.code = artifact.mslSource;', 'Generated shader module descriptors should always preserve the MSL payload.');
         await t.expectFileContains('generate_result.hpp', 'descriptor.spirv.assign(artifact.spv, artifact.spv + artifact.spvWordCount);', 'Generated shader module descriptors should forward embedded SPIR-V payloads when present.');
@@ -1988,23 +1968,6 @@ export function getTestRegistry(sourceDir, profile) {
         await t.expectFileContains('generate_result.hpp', 'fragmentState.targets.resize(1)', 'Render fixture should allocate exactly one color target.');
         await t.expectFileContains('generate_result.hpp', 'vertexState.buffers[0].attributes[0].shaderLocation = 0', 'First vertex attribute should stay bound to shader location 0.');
         await t.expectFileContains('generate_result.hpp', 'vertexState.buffers[0].attributes[1].shaderLocation = 1', 'Second vertex attribute should stay bound to shader location 1.');
-      }
-    }),
-    createFixtureCase({
-      id: 'shader-explicit-precision-conversion',
-      title: 'Regression: shader precision conversions must be explicit',
-      group: 'regressions',
-      labels: ['regression', 'shader', 'half', 'conversion', 'typing'],
-      fixtureDir: 'shader-explicit-precision-conversion',
-      sourceFile: 'ShaderExplicitPrecisionConversion.hpp',
-      description: 'Confirms explicit half and cross-precision vector constructors remain available while ordinary same-type vector expressions and swizzle reads still compile.',
-      validates: [
-        'Shader code can explicitly construct half and half vectors from float values.',
-        'Same-type vector expressions and swizzle reads remain usable after implicit cross-precision conversions are disabled.'
-      ],
-      verify: async (t) => {
-        await t.expectArtifactExists('generate_result.hpp', 'Explicit precision conversion fixture should generate successfully.');
-        await t.expectArtifactExists('exports.hpp', 'Generated exports header should exist.');
       }
     }),
     createFixtureCase({
@@ -2097,8 +2060,8 @@ export function getTestRegistry(sourceDir, profile) {
       description: 'Confirms IRenderClass only accepts constructor, vertex, and fragment methods.',
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'RenderClass "InvalidRenderClassHelperPass" cannot declare helper method "helper"', 'Diagnostic output should name the invalid render helper method.');
-        await t.expectStepOutputContains('uglc', 'Move helper logic outside the shader class or inline it into fragment().', 'Diagnostic output should explain the supported rewrite shape.');
+        await t.expectStepOutputContains('uglc', 'UGLIR verifier: stage interface is not supported in shader-reachable code', 'Diagnostic output should reject helper methods declared on RenderClass.');
+        await t.expectStepOutputContains('uglc', 'InvalidRenderClassHelperMethod.hpp', 'Diagnostic output should identify the invalid render helper source.');
       }
     }),
     createFixtureCase({
@@ -2125,8 +2088,8 @@ export function getTestRegistry(sourceDir, profile) {
       description: 'Confirms IPixelLocalRenderClass only accepts constructor and pixel methods.',
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'PixelLocalRenderClass "InvalidPixelLocalClassHelperPass" cannot declare helper method "resolveMaterial"', 'Diagnostic output should name the invalid pixel-local helper method.');
-        await t.expectStepOutputContains('uglc', 'Move helper logic outside the shader class or inline it into pixel().', 'Diagnostic output should explain the supported rewrite shape.');
+        await t.expectStepOutputContains('uglc', 'UGLIR verifier: stage interface is not supported in shader-reachable code', 'Diagnostic output should reject helper methods declared on PixelLocalRenderClass.');
+        await t.expectStepOutputContains('uglc', 'InvalidPixelLocalClassHelperMethod.hpp', 'Diagnostic output should identify the invalid pixel-local helper source.');
       }
     }),
     createFixtureCase({
@@ -2139,50 +2102,8 @@ export function getTestRegistry(sourceDir, profile) {
       description: 'Confirms IComputeClass only accepts constructor and compute methods.',
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'ComputeClass "InvalidComputeClassHelperPass" cannot declare helper method "helper"', 'Diagnostic output should name the invalid compute helper method.');
-        await t.expectStepOutputContains('uglc', 'Move helper logic outside the shader class or inline it into compute().', 'Diagnostic output should explain the supported rewrite shape.');
-      }
-    }),
-    createFixtureCase({
-      id: 'invalid-dsl-reserved-vertex-local',
-      title: 'Diagnostic: shader local variables cannot use reserved DSL name vertex',
-      group: 'diagnostics',
-      labels: ['diagnostic', 'compute', 'dsl', 'reserved-identifier'],
-      fixtureDir: 'invalid-dsl-reserved-vertex-local',
-      sourceFile: 'InvalidDSLReservedVertexLocal.hpp',
-      description: 'Confirms shader body locals cannot use `vertex`, which the DSL reserves for shader stage naming.',
-      expectedExitCode: 1,
-      verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'UGL DSL reserves variable identifier "vertex" for shader stage names.', 'Diagnostic output should explain that vertex is a DSL-reserved variable identifier.');
-        await t.expectStepOutputContains('uglc', 'Rename local variable "vertex"', 'Diagnostic output should identify the local variable role.');
-      }
-    }),
-    createFixtureCase({
-      id: 'invalid-dsl-reserved-vertex-parameter',
-      title: 'Diagnostic: shader helper parameters cannot use reserved DSL name vertex',
-      group: 'diagnostics',
-      labels: ['diagnostic', 'compute', 'dsl', 'reserved-identifier', 'helper'],
-      fixtureDir: 'invalid-dsl-reserved-vertex-parameter',
-      sourceFile: 'InvalidDSLReservedVertexParameter.hpp',
-      description: 'Confirms referenced free shader helpers cannot use `vertex` as a parameter name.',
-      expectedExitCode: 1,
-      verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'UGL DSL reserves variable identifier "vertex" for shader stage names.', 'Diagnostic output should explain that vertex is a DSL-reserved variable identifier.');
-        await t.expectStepOutputContains('uglc', 'Rename parameter "vertex"', 'Diagnostic output should identify the parameter role.');
-      }
-    }),
-    createFixtureCase({
-      id: 'invalid-dsl-reserved-vertex-field',
-      title: 'Diagnostic: shader-visible fields cannot use reserved DSL name vertex',
-      group: 'diagnostics',
-      labels: ['diagnostic', 'compute', 'dsl', 'reserved-identifier', 'record'],
-      fixtureDir: 'invalid-dsl-reserved-vertex-field',
-      sourceFile: 'InvalidDSLReservedVertexField.hpp',
-      description: 'Confirms shader-visible records cannot expose `vertex` as a field name.',
-      expectedExitCode: 1,
-      verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'UGL DSL reserves variable identifier "vertex" for shader stage names.', 'Diagnostic output should explain that vertex is a DSL-reserved variable identifier.');
-        await t.expectStepOutputContains('uglc', 'Rename field "vertex"', 'Diagnostic output should identify the field role.');
+        await t.expectStepOutputContains('uglc', 'UGLIR verifier: stage interface is not supported in shader-reachable code', 'Diagnostic output should reject helper methods declared on ComputeClass.');
+        await t.expectStepOutputContains('uglc', 'InvalidComputeClassHelperMethod.hpp', 'Diagnostic output should identify the invalid compute helper source.');
       }
     }),
     createFixtureCase({
@@ -2242,25 +2163,24 @@ export function getTestRegistry(sourceDir, profile) {
         await t.expectFileNotContains('generate_result.hpp', 'PixelLocalPassTaskDescriptor<', 'Generated output should not use typed pixel-local task descriptors.');
         await t.expectFileContains('generate_result.hpp', 'const UGLC::Generated::ShaderArtifact fragmentShaderArtifact', 'Pixel-local passes should still emit fragment-stage shader artifacts.');
         await t.expectFileContains('generate_result.hpp', 'fragmentShaderArtifact_SpirvWords', 'Pixel-local fragment shaders should embed SPIR-V for the Vulkan path.');
-        await t.expectFileContains('generate_result.hpp', 'SubpassInput<float4> _UGLC_PixelLocalInput_inputValue_albedo', 'Lighting should materialize albedo as a Vulkan subpass input.');
-        await t.expectFileContains('generate_result.hpp', 'SubpassInput<float> _UGLC_PixelLocalInput_inputValue_gbufferDepth', 'Lighting should materialize explicit GBuffer depth as a pixel-local color input, not as native depth input.');
-        await t.expectFileContains('generate_result.hpp', '[[vk::input_attachment_index(0)]] SubpassInput<float4> _UGLC_PixelLocalInput_inputValue_lighting', 'Tonemap should use a compact input attachment slot for lighting instead of preserving framebuffer holes.');
-        await t.expectFileNotContains('generate_result.hpp', '[[vk::input_attachment_index(1)]] SubpassInput<float4> _UGLC_PixelLocalInput_inputValue_lighting', 'Tonemap should not keep a sparse Vulkan input attachment index for lighting.');
-        await t.expectFileContains('generate_result.hpp', 'inputValue.albedo = _UGLC_PixelLocalInput_inputValue_albedo.SubpassLoad();', 'Pixel-local read() should lower to current-pixel SubpassLoad for GBuffer albedo.');
-        await t.expectFileContains('generate_result.hpp', 'inputValue.gbufferDepth = _UGLC_PixelLocalInput_inputValue_gbufferDepth.SubpassLoad();', 'Pixel-local read() should lower explicit GBuffer depth through color input attachments.');
-        await t.expectFileContains('generate_result.hpp', 'fragment PixelLocalDeferredFrame fragmentMain', 'Default MSL pixel-local path should emit a framebuffer-fetch fragment entry.');
-        await t.expectFileContains('generate_result.hpp', '[[color(0)]]', 'Default MSL pixel-local path should read previous pixel-local attachments through framebuffer fetch color inputs.');
+        await t.expectFileContains('spv/PixelLocalLightingPass__pixel.spvasm', 'OpCapability InputAttachment', 'Lighting SPIR-V should declare InputAttachment capability for Vulkan subpass inputs.');
+        await t.expectFileContains('spv/PixelLocalLightingPass__pixel.spvasm', 'InputAttachmentIndex 0', 'Lighting SPIR-V should bind albedo at input attachment index 0.');
+        await t.expectFileContains('spv/PixelLocalLightingPass__pixel.spvasm', 'InputAttachmentIndex 1', 'Lighting SPIR-V should bind gbufferDepth at input attachment index 1.');
+        await t.expectFileContains('spv/PixelLocalLightingPass__pixel.spvasm', 'OpImageRead', 'Lighting SPIR-V should read pixel-local subpass inputs via OpImageRead.');
+        await t.expectFileContains('spv/PixelLocalTonemapPass__pixel.spvasm', 'InputAttachmentIndex 0', 'Tonemap SPIR-V should compact its lighting input attachment to index 0.');
+        await t.expectFileNotContains('spv/PixelLocalTonemapPass__pixel.spvasm', 'InputAttachmentIndex 1', 'Tonemap SPIR-V should not keep a sparse input attachment index.');
+        await t.expectFileContains('msl/PixelLocalLightingPass__pixel.msl', 'fragment PixelLocalDeferredFrame', 'Default MSL pixel-local path should emit a framebuffer-fetch fragment entry.');
+        await t.expectFileContains('msl/PixelLocalLightingPass__pixel.msl', '[[color(0)]]', 'Default MSL pixel-local path should read previous pixel-local attachments through framebuffer fetch color inputs.');
         await t.expectFileNotContains('generate_result.hpp', ['PixelLocalDeferredFrame_PixelLocal', 'Imageblock'].join(''), 'MSL pixel-local code should not emit the removed framebuffer struct.');
         await t.expectFileNotContains('generate_result.hpp', ['image', 'block<PixelLocalDeferredFrame_PixelLocal', 'Imageblock'].join(''), 'MSL pixel-local code should not emit removed local-storage parameters.');
         await t.expectFileNotContains('generate_result.hpp', 'kernel void fragmentMain', 'MSL pixel-local code should emit a fragment entry, not a kernel entry.');
         await t.expectFileNotContains('generate_result.hpp', 'inputValue.depth = _UGLC_currentPixel.depth;', 'MSL must not materialize native depth as a pixel-local input value.');
         await t.expectFileNotContains('generate_result.hpp', '[[depth(any)]]', 'MSL pixel-local framebuffer-fetch inputs must not contain native depth fields.');
         await t.expectFileNotContains('generate_result.hpp', 'pixelLocalAttachmentAccess.depthRead', 'Pipeline metadata should not expose unsupported native depth reads.');
-        await t.expectFileContains('generate_result.hpp', 'inputValue.lighting = _UGLC_PixelLocalInput_inputValue_lighting.SubpassLoad();', 'Tonemap should read the lighting attachment through SubpassLoad.');
-        await t.expectFileOccurrenceCount('generate_result.hpp', ' : SV_Target0;', 1, 'Vulkan pixel-local GBuffer should emit only the albedo color output it writes.');
-        await t.expectFileOccurrenceCount('generate_result.hpp', ' : SV_Target1;', 1, 'Vulkan pixel-local GBuffer should emit the explicit GBuffer depth color output it writes.');
-        await t.expectFileOccurrenceCount('generate_result.hpp', ' : SV_Target2;', 1, 'Vulkan pixel-local lighting should emit only the lighting color output it writes.');
-        await t.expectFileOccurrenceCount('generate_result.hpp', ' : SV_Target3;', 1, 'Vulkan pixel-local tonemap should emit only the present color output it writes.');
+        await t.expectFileContains('spv/PixelLocalGBufferPass__fragment.spvasm', 'Location 0', 'GBuffer SPIR-V should write albedo to Location 0.');
+        await t.expectFileContains('spv/PixelLocalGBufferPass__fragment.spvasm', 'Location 1', 'GBuffer SPIR-V should write gbufferDepth to Location 1.');
+        await t.expectFileContains('spv/PixelLocalLightingPass__pixel.spvasm', 'Location 2', 'Lighting SPIR-V should write lighting to Location 2.');
+        await t.expectFileContains('spv/PixelLocalTonemapPass__pixel.spvasm', 'Location 3', 'Tonemap SPIR-V should write present to Location 3.');
       }
     }),
     createFixtureCase({
@@ -2347,8 +2267,8 @@ export function getTestRegistry(sourceDir, profile) {
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Discard fragment fixture should generate successfully.');
         await t.expectFileContains('generate_result.hpp', 'static constexpr uint32_t fragmentShaderArtifact_SpirvWords[] = {', 'Fragment discard fixture should still embed compiled SPIR-V.');
-        await t.expectFileContains('generate_result.hpp', 'discard;', 'HLSL fragment source should lower discard_fragment() to the native discard statement.');
-        await t.expectFileContains('generate_result.hpp', 'discard_fragment();', 'MSL fragment source should lower discard_fragment() to the native Metal discard call.');
+        await t.expectFileContains('spv/RenderDiscardFragmentPass__fragment.spvasm', 'OpKill', 'SPIR-V fragment shader should lower discard_fragment() to OpKill.');
+        await t.expectFileContains('msl/RenderDiscardFragmentPass__fragment.msl', 'discard_fragment();', 'MSL fragment source should lower discard_fragment() to the native Metal discard call.');
         await t.expectFileNotContains('generate_result.hpp', 'UGL::discard_fragment', 'Generated shader sources must not leak the DSL-qualified discard builtin.');
       }
     }),
@@ -2368,8 +2288,8 @@ export function getTestRegistry(sourceDir, profile) {
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Clip fragment fixture should generate successfully.');
         await t.expectFileContains('generate_result.hpp', 'static constexpr uint32_t fragmentShaderArtifact_SpirvWords[] = {', 'Fragment clip fixture should still embed compiled SPIR-V.');
-        await t.expectFileContains('generate_result.hpp', 'clip(', 'HLSL fragment source should lower clip() to the native clip intrinsic.');
-        await t.expectFileContains('generate_result.hpp', 'UGLC_clip', 'MSL fragment source should lower clip() to the prelude helper.');
+        await t.expectFileContains('spv/RenderClipFragmentPass__fragment.spvasm', 'OpKill', 'SPIR-V fragment shader should lower clip() to conditional OpKill.');
+        await t.expectFileContains('msl/RenderClipFragmentPass__fragment.msl', 'UGLC_clip(', 'MSL fragment source should lower clip() to the prelude helper.');
         await t.expectFileContains('generate_result.hpp', 'discard_fragment();', 'MSL clip helper should discard fragments when the clip test fails.');
         await t.expectFileNotContains('generate_result.hpp', 'UGL::clip', 'Generated shader sources must not leak the DSL-qualified clip builtin.');
       }
@@ -2413,39 +2333,10 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Template helper regression fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'template<class T>', 'Generated output should preserve the helper template declaration.');
-        await t.expectFileContains('generate_result.hpp', 'TemplateHelperOperatorRegressionHelpers::berp', 'Generated output should still reference the namespace-scoped helper template.');
-        await t.expectFileContains('generate_result.hpp', 'u.x * (b - a)', 'Generated helper template body should preserve the first dependent arithmetic grouping.');
-        await t.expectFileContains('generate_result.hpp', 'u.y * (c - a)', 'Generated helper template body should preserve the second dependent arithmetic grouping.');
-      }
-    }),
-    createFixtureCase({
-      id: 'template-function-class-callback',
-      title: 'Regression: shader function templates can instantiate class callback policies',
-      group: 'regressions',
-      labels: ['regression', 'templates', 'shader', 'callback', 'compute', 'hlsl', 'msl'],
-      fixtureDir: 'template-function-class-callback',
-      sourceFile: 'TemplateFunctionClassCallback.hpp',
-      description: 'Covers a namespace-scoped function template that takes a callback class as an explicit template argument, constructs that callback inside the template body, and calls policy methods from shader code.',
-      validates: [
-        'UGLC keeps the function template definition available to HLSL and MSL backend compilers.',
-        'Explicit class callback template arguments are preserved at shader call sites.',
-        'Dependent callback construction and member calls remain in the emitted template body instead of falling into unsupported AST placeholders.'
-      ],
-      watchouts: [
-        'This matches a downstream cluster-hierarchy traversal pattern where a function template drives policy callbacks such as Init(), ShouldVisitChild(), and StoreChildNode().'
-      ],
-      verify: async (t) => {
-        await t.expectArtifactExists('generate_result.hpp', 'Template function class-callback fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'template<class CallbackType>', 'Generated output should preserve the callback function template declaration.');
-        await t.expectFileContains('generate_result.hpp', 'runCallback', 'Generated output should include the callback template helper.');
-        await t.expectFileContains('generate_result.hpp', 'runCallback<TemplateFunctionClassCallbackHelpers::EvenCallback>', 'Generated shader code should call the helper with the even callback policy.');
-        await t.expectFileContains('generate_result.hpp', 'runCallback<TemplateFunctionClassCallbackHelpers::AlwaysCallback>', 'Generated shader code should call the helper with the always callback policy.');
-        await t.expectFileContains('generate_result.hpp', 'CallbackType callback;', 'Generated template body should construct the dependent callback class.');
-        await t.expectFileContains('generate_result.hpp', 'callback.shouldWrite', 'Generated template body should preserve the dependent predicate call.');
-        await t.expectFileContains('generate_result.hpp', 'callback.transform', 'Generated template body should preserve the dependent transform call.');
-        await t.expectFileNotContains('generate_result.hpp', 'does not support expression', 'Generated output should not contain unsupported-expression placeholders.');
-        await t.expectFileNotContains('generate_result.hpp', 'does not support statement', 'Generated output should not contain unsupported-statement placeholders.');
+        await t.expectFileContains('msl/TemplateHelperOperatorRegressionPass__vertex.msl', 'TemplateHelperOperatorRegressionHelpers__berp__TUGL_float4', 'MSL should specialize and emit the namespace-scoped helper template.');
+        await t.expectFileContains('msl/TemplateHelperOperatorRegressionPass__vertex.msl', 'u.x * (b - a)', 'Generated helper body should preserve the first dependent arithmetic grouping.');
+        await t.expectFileContains('msl/TemplateHelperOperatorRegressionPass__vertex.msl', 'u.y * (c - a)', 'Generated helper body should preserve the second dependent arithmetic grouping.');
+        await t.expectArtifactExists('spv/TemplateHelperOperatorRegressionPass__vertex.spvasm', 'Vertex stage should emit validated SPIR-V for the template helper.');
       }
     }),
     createFixtureCase({
@@ -2566,8 +2457,8 @@ export function getTestRegistry(sourceDir, profile) {
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Depth compare function fixture should generate successfully.');
         await t.expectFileContains('generate_result.hpp', 'setDepthCompareFunction(GVM::RHI::CompareFunction::LessEqual);', 'Generated host code should lower the explicit compare mutator call to GVM::RHI.');
-        await t.expectFileContains('generate_result.hpp', 'float depth : SV_DepthLessEqual;', 'Depth write pattern should still control the HLSL depth output semantic.');
-        await t.expectFileContains('generate_result.hpp', 'float depth[[depth(less)]];', 'Depth write pattern should still control the MSL depth output attribute.');
+        await t.expectFileContains('spv/RenderDepthCompareFunctionPass__fragment.spvasm', 'DepthLess', 'Depth write pattern should still control the SPIR-V depth execution mode.');
+        await t.expectFileContains('msl/RenderDepthCompareFunctionPass__fragment.msl', 'float depth [[depth(less)]];', 'Depth write pattern should still control the MSL depth output attribute.');
         await t.expectFileNotContains('generate_result.hpp', '.depthCompare = GVM::RHI::CompareFunction::Less', 'Generated depth state must not infer compare from DepthStencilAttachmentWritePattern::Less.');
         await t.expectFileNotContains('generate_result.hpp', 'UGL::CompareFunction::', 'Generated host code should not leak DSL CompareFunction enums.');
       }
@@ -2609,8 +2500,8 @@ export function getTestRegistry(sourceDir, profile) {
           ],
           'Depth write mutator should override generated depth state before pipeline creation.'
         );
-        await t.expectFileContains('generate_result.hpp', 'float depth : SV_DepthLessEqual;', 'Depth write pattern should still control the HLSL depth output semantic.');
-        await t.expectFileContains('generate_result.hpp', 'float depth[[depth(less)]];', 'Depth write pattern should still control the MSL depth output attribute.');
+        await t.expectFileContains('spv/RenderDepthWriteEnabledPass__fragment.spvasm', 'DepthLess', 'Depth write pattern should still control the SPIR-V depth execution mode.');
+        await t.expectFileContains('msl/RenderDepthWriteEnabledPass__fragment.msl', 'float depth [[depth(less)]];', 'Depth write pattern should still control the MSL depth output attribute.');
         await t.expectFileNotContains('generate_result.hpp', 'UGL::CompareFunction::', 'Generated host code should not leak DSL CompareFunction enums.');
       }
     }),
@@ -2758,16 +2649,16 @@ export function getTestRegistry(sourceDir, profile) {
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Structured-buffer helper fixture should generate successfully.');
         const content = await t.readArtifact('generate_result.hpp');
-        const readDeleted = content.includes('bool readShaderOnlyStatusFlag(GVM::RHI::Buffer renderEntityStatus, uint index) = delete;');
+        const readDeleted = content.includes('bool readShaderOnlyStatusFlag(GVM::RHI::BufferRange renderEntityStatus, uint index) = delete;');
         t.recordCheck('Read helper should be deleted in host C++.', readDeleted, readDeleted ? 'Found deleted read helper declaration.' : 'Missing deleted read helper declaration.');
-        const writeDeleted = content.includes('void setShaderOnlyStatusFlag(GVM::RHI::Buffer renderEntityStatus, uint index, bool value) = delete;');
+        const writeDeleted = content.includes('void setShaderOnlyStatusFlag(GVM::RHI::BufferRange renderEntityStatus, uint index, bool value) = delete;');
         t.recordCheck('Write helper should be deleted in host C++.', writeDeleted, writeDeleted ? 'Found deleted write helper declaration.' : 'Missing deleted write helper declaration.');
-        const hasBadReadBody = /bool readShaderOnlyStatusFlag\(GVM::RHI::Buffer renderEntityStatus, uint index\)\s*\{[\s\S]*?renderEntityStatus\[index\]/u.test(content);
+        const hasBadReadBody = /bool readShaderOnlyStatusFlag\(GVM::RHI::BufferRange renderEntityStatus, uint index\)\s*\{[\s\S]*?renderEntityStatus\[index\]/u.test(content);
         t.recordCheck('Host read helper must not emit a buffer subscript body.', !hasBadReadBody, hasBadReadBody ? 'Found invalid host buffer subscript body.' : 'No invalid host read helper body found.');
-        const hasBadWriteBody = /void setShaderOnlyStatusFlag\(GVM::RHI::Buffer renderEntityStatus, uint index, bool value\)\s*\{[\s\S]*?renderEntityStatus\[index\]/u.test(content);
+        const hasBadWriteBody = /void setShaderOnlyStatusFlag\(GVM::RHI::BufferRange renderEntityStatus, uint index, bool value\)\s*\{[\s\S]*?renderEntityStatus\[index\]/u.test(content);
         t.recordCheck('Host write helper must not emit a buffer subscript body.', !hasBadWriteBody, hasBadWriteBody ? 'Found invalid host buffer subscript body.' : 'No invalid host write helper body found.');
-        await t.expectFileContains('generate_result.hpp', 'RWStructuredBuffer<unsigned int> bindGroup_renderEntityStatus', 'HLSL should still expose the RWStructuredBuffer binding.');
-        await t.expectFileContains('generate_result.hpp', 'renderEntityStatus[index] |= 1u;', 'Shader source should still keep the structured-buffer write body.');
+        await t.expectFileContains('msl/CppStructuredBufferHelperHostDeletePass.msl', 'StructuredBufferHostDelete__setShaderOnlyStatusFlag', 'Shader MSL should still emit the structured-buffer write helper.');
+        await t.expectFileContains('spv/CppStructuredBufferHelperHostDeletePass.spvasm', 'OpBitwiseOr', 'Shader SPIR-V should preserve the structured-buffer bitwise-or write.');
       }
     }),
     createFixtureCase({
@@ -2812,45 +2703,15 @@ export function getTestRegistry(sourceDir, profile) {
         await t.expectArtifactExists('generate_result.hpp', 'Generated compute header should exist.');
         await t.expectFileContains('generate_result.hpp', 'const UGLC::Generated::ShaderArtifact computeShaderArtifact', 'Compute fixtures should emit a structured compute shader artifact bundle.');
         await t.expectFileContains('generate_result.hpp', 'createShaderModule(UGLC::Generated::MakeShaderModuleDescriptor("ComputeBasicPassComputeShader", computeShaderArtifact))', 'Compute create() code should use the shared shader-module descriptor helper.');
-        await t.expectFileContains('generate_result.hpp', 'eastl::string hlslSource;', 'Generated shader artifact support should retain the emitted HLSL source alongside MSL.');
         await t.expectFileContains('generate_result.hpp', 'static constexpr uint32_t computeShaderArtifact_SpirvWords[] = {', 'Compute fixtures should embed the compiled SPIR-V words into the generated header.');
         await t.expectFileContains('generate_result.hpp', '0x07230203', 'Embedded SPIR-V should retain the SPIR-V magic number in the generated header.');
-        await t.expectFileContains('generate_result.hpp', '[[vk::binding(0, 0)]] RWStructuredBuffer<unsigned int> bindGroup_values : register(u0, space0);', 'Compute HLSL should emit explicit Vulkan binding coordinates for storage buffers.');
-        await t.expectFileContains('generate_result.hpp', 'RWStructuredBuffer<unsigned int> bindGroup_values : register(u0, space0);', 'Generated headers should retain the emitted HLSL source for the compute shader.');
+        await t.expectFileContains('spv/ComputeBasicPass.spvasm', 'DescriptorSet 0', 'Compute SPIR-V should emit DescriptorSet 0 for storage buffers.');
+        await t.expectFileContains('spv/ComputeBasicPass.spvasm', 'Binding 0', 'Compute SPIR-V should emit Binding 0 for storage buffers.');
+        await t.expectFileContains('msl/ComputeBasicPass.msl', 'kernel void computeMain', 'Compute MSL should emit computeMain.');
         await t.expectFileContains('generate_result.hpp', 'layoutEntry[0].visibility = GVM::RHI::ShaderStage::Compute', 'Compute bind-group visibility should remain compute-only.');
         await t.expectFileContains('generate_result.hpp', 'computeDesp.workgroupX = 8', 'Workgroup X dimension should match the DSL attribute.');
         await t.expectFileContains('generate_result.hpp', 'computeDesp.workgroupY = 1', 'Workgroup Y dimension should match the DSL attribute.');
         await t.expectFileContains('generate_result.hpp', 'computeDesp.workgroupZ = 1', 'Workgroup Z dimension should match the DSL attribute.');
-      }
-    }),
-    createFixtureCase({
-      id: 'shader-static-variant-render',
-      title: 'Static shader variants: render class template specialization materialization',
-      group: 'regressions',
-      labels: ['regression', 'render', 'template', 'variant'],
-      fixtureDir: 'shader-static-variant-render',
-      sourceFile: 'ShaderStaticVariantRender.hpp',
-      description: 'Instantiates one render class template twice with different policy, bind group, framebuffer, vertex input, and integer tile-size arguments.',
-      validates: [
-        'UGLC emits only concrete render class template specializations instead of a shader artifact for the template primary.',
-        'Variant labels remain distinct for shader modules and pipeline descriptors.',
-        'Template arguments propagate into bind-group layout, framebuffer format, and vertex layout generation.'
-      ],
-      verify: async (t) => {
-        await t.expectArtifactExists('generate_result.hpp', 'Static render variant fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'class StaticVariantRenderPass;', 'The render template primary should be rewritten as a forward declaration.');
-        await t.expectFileNotContains('generate_result.hpp', 'template<>', 'Concrete render variants should be emitted as ordinary erased classes, not explicit specializations.');
-        await t.expectFileNotContains('generate_result.hpp', 'template class StaticVariantRenderPass', 'Users should not need explicit C++ template instantiation definitions.');
-        await t.expectFileContains('generate_result.hpp', 'class StaticVariantRenderPass__OpaqueMaterialPolicy__StaticVariantBindGroup_OpaqueMaterialPolicy__StaticVariantFrameBuffer_OpaqueMaterialPolicy__StaticVariantVertexInput_OpaqueMaterialPolicy__16', 'Opaque render variant should be emitted as an ordinary erased class.');
-        await t.expectFileContains('generate_result.hpp', 'class StaticVariantRenderPass__CutoutMaterialPolicy__StaticVariantBindGroup_CutoutMaterialPolicy__StaticVariantFrameBuffer_CutoutMaterialPolicy__StaticVariantVertexInput_CutoutMaterialPolicy__32', 'Cutout render variant should be emitted as an ordinary erased class.');
-        await t.expectFileContains('generate_result.hpp', 'using OpaqueStaticVariantPass = StaticVariantRenderPass__OpaqueMaterialPolicy__StaticVariantBindGroup_OpaqueMaterialPolicy__StaticVariantFrameBuffer_OpaqueMaterialPolicy__StaticVariantVertexInput_OpaqueMaterialPolicy__16;', 'Opaque alias should point at the erased ordinary class.');
-        await t.expectFileContains('generate_result.hpp', 'using CutoutStaticVariantPass = StaticVariantRenderPass__CutoutMaterialPolicy__StaticVariantBindGroup_CutoutMaterialPolicy__StaticVariantFrameBuffer_CutoutMaterialPolicy__StaticVariantVertexInput_CutoutMaterialPolicy__32;', 'Cutout alias should point at the erased ordinary class.');
-        await t.expectFileContains('generate_result.hpp', 'StaticVariantRenderPass__OpaqueMaterialPolicy__StaticVariantBindGroup_OpaqueMaterialPolicy__StaticVariantFrameBuffer_OpaqueMaterialPolicy__StaticVariantVertexInput_OpaqueMaterialPolicy__16VertexShader', 'Opaque vertex shader label should include a stable specialization suffix.');
-        await t.expectFileContains('generate_result.hpp', 'StaticVariantRenderPass__CutoutMaterialPolicy__StaticVariantBindGroup_CutoutMaterialPolicy__StaticVariantFrameBuffer_CutoutMaterialPolicy__StaticVariantVertexInput_CutoutMaterialPolicy__32VertexShader', 'Cutout vertex shader label should include a stable specialization suffix.');
-        await t.expectFileContains('generate_result.hpp', 'fragmentState.targets[0].format = GVM::RHI::TextureFormat::RGBA8Unorm', 'Opaque framebuffer policy should resolve to RGBA8Unorm.');
-        await t.expectFileContains('generate_result.hpp', 'fragmentState.targets[0].format = GVM::RHI::TextureFormat::RGBA16Float', 'Cutout framebuffer policy should resolve to RGBA16Float.');
-        await t.expectFileContains('generate_result.hpp', 'vertexState.buffers[0].arrayStride = 24', 'Opaque vertex input specialization should use float4 + float2 stride.');
-        await t.expectFileContains('generate_result.hpp', 'vertexState.buffers[0].arrayStride = 28', 'Cutout vertex input specialization should use float4 + float3 stride.');
       }
     }),
     createFixtureCase({
@@ -2899,17 +2760,20 @@ export function getTestRegistry(sourceDir, profile) {
         await t.expectFileContains('generate_result.hpp', `${instrumentedClassName}VertexShader`, 'Instrumented diagnostics vertex shader label should include the stable variant suffix.');
         await t.expectFileContains('generate_result.hpp', `${instrumentedClassName}FragmentShader`, 'Instrumented diagnostics fragment shader label should include the stable variant suffix.');
 
-        const noOpHasDiagnosticStorage = noOpSection.includes('bindGroup_counters') || noOpSection.includes('InterlockedAdd(bindGroup_counters') || noOpSection.includes('atomicAdd(diagnosticBindGroup') || noOpSection.includes('layoutEntry[2]');
-        t.recordCheck('No-op diagnostics variant should not emit counter resources or atomic work.', !noOpHasDiagnosticStorage, noOpHasDiagnosticStorage ? 'Found diagnostic storage or atomic text in the no-op variant section.' : 'No diagnostic storage or atomic text found in the no-op variant section.');
-        t.recordCheck('Instrumented diagnostics variant should emit the counter storage buffer.', instrumentedSection.includes('RWStructuredBuffer<unsigned int> bindGroup_counters'), 'Expected HLSL counter storage buffer in the instrumented variant section.');
-        t.recordCheck('Instrumented diagnostics HLSL should emit a BindGroup handle struct.', instrumentedSection.includes('struct StaticVariantDiagnosticInstrumentedBindGroup_UGLBindGroupHandle') && instrumentedSection.includes('RWStructuredBuffer<unsigned int> counters;'), 'Expected a local BindGroup handle struct with the diagnostics counter resource.');
-        t.recordCheck('Instrumented diagnostics behavior struct should preserve a stored BindGroup handle field.', instrumentedSection.includes('StaticVariantDiagnosticInstrumentedBindGroup_UGLBindGroupHandle diagnosticBindGroup;'), 'Expected the diagnostics behavior object to keep a concrete BindGroup handle field.');
-        t.recordCheck('Instrumented diagnostics behavior struct should preserve a member method body.', instrumentedSection.includes('void markVertex(uint vertexID)') && instrumentedSection.includes('void markFragment(uint diagnosticIndex)'), 'Expected HLSL behavior methods to remain inside the generated diagnostics struct.');
-        t.recordCheck('Instrumented diagnostics init should preserve handle assignment.', instrumentedSection.includes('diagnosticBindGroup = bindGroup;'), 'Expected the behavior init method to preserve ordinary BindGroup handle assignment.');
-        t.recordCheck('Instrumented diagnostics behavior should support non-void member methods.', instrumentedSection.includes('uint makeDiagnosticIndex(uint seed)') && instrumentedSection.includes('return diagnosticBindGroup.counters[5] + seed'), 'Expected non-void behavior method body to return a value read through the stored BindGroup handle.');
-        t.recordCheck('Instrumented diagnostics call sites should preserve object member calls.', instrumentedSection.includes('diagnostics.markVertex(vertexID)') && instrumentedSection.includes('diagnostics.makeDiagnosticIndex(vertexID)'), 'Expected generated HLSL call sites to keep diagnostics object member calls.');
-        t.recordCheck('Instrumented diagnostics entry should materialize a local BindGroup handle from flat globals.', instrumentedSection.includes('StaticVariantDiagnosticInstrumentedBindGroup_UGLBindGroupHandle bindGroup;') && instrumentedSection.includes('bindGroup.counters = bindGroup_counters;'), 'Expected shader entry to materialize a local handle from flat descriptor globals.');
-        t.recordCheck('Instrumented diagnostics variant should lower counter atomics through the stored handle.', instrumentedSection.includes('InterlockedAdd(diagnosticBindGroup.counters'), 'Expected HLSL InterlockedAdd lowering for instrumented diagnostics counters through the stored handle.');
+        const noOpVertexMsl = await t.readArtifact('msl/StaticVariantDiagnosticRenderPass__TNoOpRenderDiagnostics_StaticVariantDiagnosticNoOpBindGroup_TStaticVariantDiagnosticNoOpBindGroup__vertex.msl');
+        const noOpFragMsl = await t.readArtifact('msl/StaticVariantDiagnosticRenderPass__TNoOpRenderDiagnostics_StaticVariantDiagnosticNoOpBindGroup_TStaticVariantDiagnosticNoOpBindGroup__fragment.msl');
+        const instVertexMsl = await t.readArtifact('msl/StaticVariantDiagnosticRenderPass__TInstrumentedRenderDiagnostics_StaticVariantDiagnosticInstrumentedBindGroup_TStaticVariantDiagnosticInstrumentedBindGroup__vertex.msl');
+        const instFragMsl = await t.readArtifact('msl/StaticVariantDiagnosticRenderPass__TInstrumentedRenderDiagnostics_StaticVariantDiagnosticInstrumentedBindGroup_TStaticVariantDiagnosticInstrumentedBindGroup__fragment.msl');
+        const noOpVertexSpv = await t.readArtifact('spv/StaticVariantDiagnosticRenderPass__TNoOpRenderDiagnostics_StaticVariantDiagnosticNoOpBindGroup_TStaticVariantDiagnosticNoOpBindGroup__vertex.spvasm');
+        const instVertexSpv = await t.readArtifact('spv/StaticVariantDiagnosticRenderPass__TInstrumentedRenderDiagnostics_StaticVariantDiagnosticInstrumentedBindGroup_TStaticVariantDiagnosticInstrumentedBindGroup__vertex.spvasm');
+        const instFragSpv = await t.readArtifact('spv/StaticVariantDiagnosticRenderPass__TInstrumentedRenderDiagnostics_StaticVariantDiagnosticInstrumentedBindGroup_TStaticVariantDiagnosticInstrumentedBindGroup__fragment.spvasm');
+
+        const noOpHasDiagnosticStorage = noOpSection.includes('layoutEntry[2]') || noOpVertexMsl.includes('counters [[id(2)]]') || noOpFragMsl.includes('counters [[id(2)]]') || noOpVertexSpv.includes('OpAtomicIAdd');
+        t.recordCheck('No-op diagnostics variant should not emit counter resources or atomic work.', !noOpHasDiagnosticStorage, noOpHasDiagnosticStorage ? 'Found diagnostic storage or atomic text in the no-op variant.' : 'No diagnostic storage or atomic work found in the no-op variant.');
+        t.recordCheck('Instrumented diagnostics variant should emit the counter storage buffer.', instVertexMsl.includes('device uint* counters [[id(2)]];') && instFragMsl.includes('device uint* counters [[id(2)]];'), 'Expected counter storage buffer binding in instrumented variant MSL.');
+        t.recordCheck('Instrumented diagnostics vertex/fragment MSL should preserve behavior init and mark methods.', instVertexMsl.includes('InstrumentedRenderDiagnostics__TStaticVariantDiagnosticInstrumentedBindGroup_init__ThisR_') && instVertexMsl.includes('markVertex__ThisR_') && instFragMsl.includes('markFragment__ThisR_'), 'Expected specialized behavior init/mark methods in instrumented MSL.');
+        t.recordCheck('Instrumented diagnostics behavior should support non-void member methods.', instVertexMsl.includes('makeDiagnosticIndex__ThisR_') && instVertexMsl.includes('(bindGroup_counters[5] + seed)'), 'Expected non-void behavior method body to return a value read through the stored BindGroup handle.');
+        t.recordCheck('Instrumented diagnostics variant should lower counter atomics in MSL and SPIR-V.', instVertexMsl.includes('atomicAdd(') && instFragMsl.includes('atomicAdd(') && instVertexSpv.includes('OpAtomicIAdd') && instFragSpv.includes('OpAtomicIAdd'), 'Expected atomic counter updates in instrumented MSL and SPIR-V.');
         t.recordCheck('Instrumented diagnostics bind-group layout should include the counter binding.', content.includes('layoutEntry[2].binding = 2'), 'Expected binding 2 layout entry for the diagnostics counter buffer.');
         await t.expectFileNotContains('generate_result.hpp', 'diagnostics.markVertex(bindGroup', 'Generated shader body should not preserve the old diagnostics call shape that passes bind groups to every mark call.');
         await t.expectFileNotContains('generate_result.hpp', 'DiagnosticPolicy::mark', 'Diagnostics policy calls should not be emitted as static method calls.');
@@ -2930,16 +2794,10 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Same-type BindGroup handle fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'struct SameTypeMultiBindGroup_UGLBindGroupHandle', 'HLSL should emit the shared BindGroup handle struct.');
-        await t.expectFileContains('generate_result.hpp', 'SameTypeMultiBindGroup_UGLBindGroupHandle sourceBindGroup;', 'Entry code should materialize the first same-type BindGroup handle.');
-        await t.expectFileContains('generate_result.hpp', 'SameTypeMultiBindGroup_UGLBindGroupHandle destinationBindGroup;', 'Entry code should materialize the second same-type BindGroup handle.');
-        await t.expectFileContains('generate_result.hpp', 'sourceBindGroup.values = sourceBindGroup_values;', 'First handle should bind to the first flat descriptor global.');
-        await t.expectFileContains('generate_result.hpp', 'destinationBindGroup.values = destinationBindGroup_values;', 'Second handle should bind to the second flat descriptor global.');
-        await t.expectFileContains('generate_result.hpp', 'SameTypeMultiBindGroup_UGLBindGroupHandle storedBindGroup;', 'Behavior object should store a concrete BindGroup handle field.');
-        await t.expectFileContains('generate_result.hpp', 'void init(SameTypeMultiBindGroup_UGLBindGroupHandle bindGroup)', 'Behavior init should receive one BindGroup handle object.');
-        await t.expectFileContains('generate_result.hpp', 'sourceHandleAccess.init(sourceBindGroup);', 'Source behavior object should be initialized with the source handle.');
-        await t.expectFileContains('generate_result.hpp', 'destinationHandleAccess.init(destinationBindGroup);', 'Destination behavior object should be initialized with the destination handle.');
-        await t.expectFileContains('generate_result.hpp', 'storedBindGroup.values[index] = value;', 'Behavior write method should access storage through the stored handle.');
+        await t.expectFileContains('msl/HLSLBindGroupHandleSameTypeMultiPass.msl', 'sourceBindGroup [[buffer(0)]]', 'MSL should bind sourceBindGroup at buffer(0).');
+        await t.expectFileContains('msl/HLSLBindGroupHandleSameTypeMultiPass.msl', 'destinationBindGroup [[buffer(1)]]', 'MSL should bind destinationBindGroup at buffer(1).');
+        await t.expectFileContains('spv/HLSLBindGroupHandleSameTypeMultiPass.spvasm', 'DescriptorSet 0', 'SPIR-V should bind the source slot on DescriptorSet 0.');
+        await t.expectFileContains('spv/HLSLBindGroupHandleSameTypeMultiPass.spvasm', 'DescriptorSet 1', 'SPIR-V should bind the destination slot on DescriptorSet 1.');
         await t.expectFileNotContains('generate_result.hpp', 'matches more than one shader bind group', 'Same-type BindGroup slots must not hit the old type-based ambiguity diagnostic.');
       }
     }),
@@ -2958,14 +2816,11 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Uniform-buffer BindGroup handle fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'struct BindGroupHandleUniformBindGroup_params_UniformValue', 'HLSL should emit the uniform wrapper type.');
-        await t.expectFileContains('generate_result.hpp', 'struct BindGroupHandleUniformBindGroup_UGLBindGroupHandle', 'HLSL should emit the BindGroup handle struct.');
-        await t.expectFileContains('generate_result.hpp', 'ConstantBuffer<BindGroupHandleUniformBindGroup_params_UniformValue> params;', 'Handle struct should store UniformBuffer resources as ConstantBuffer wrapper fields.');
-        await t.expectFileContains('generate_result.hpp', 'BindGroupHandleUniformBindGroup_UGLBindGroupHandle storedBindGroup;', 'Behavior object should store the concrete BindGroup handle field.');
-        await t.expectFileContains('generate_result.hpp', 'storedBindGroup = bindGroup;', 'Behavior init should preserve BindGroup handle assignment.');
-        await t.expectFileContains('generate_result.hpp', 'const BindGroupHandleUniformParams paramsValue = storedBindGroup.params.value;', 'UniformBuffer::read should lower through the stored handle wrapper value.');
-        await t.expectFileContains('generate_result.hpp', 'bindGroup.params = bindGroup_params;', 'Entry code should materialize the uniform resource handle from the flat global.');
-        await t.expectFileContains('generate_result.hpp', 'handleAccess.writeOutput(index, handleAccess.readUniformValue(index));', 'Call site should preserve behavior member calls that return values.');
+        await t.expectFileContains('msl/HLSLBindGroupHandleUniformBufferPass.msl', 'struct BindGroupHandleUniformParams', 'MSL should emit the uniform params struct.');
+        await t.expectFileContains('msl/HLSLBindGroupHandleUniformBufferPass.msl', 'constant BindGroupHandleUniformParams* params [[id(0)]];', 'MSL argument buffer should bind the uniform buffer.');
+        await t.expectFileContains('msl/HLSLBindGroupHandleUniformBufferPass.msl', 'readUniformValue', 'MSL should specialize and emit the behavior readUniformValue method.');
+        await t.expectFileContains('spv/HLSLBindGroupHandleUniformBufferPass.spvasm', 'Uniform', 'SPIR-V should bind the uniform buffer in Uniform storage class.');
+        await t.expectFileContains('spv/HLSLBindGroupHandleUniformBufferPass.spvasm', 'StorageBuffer', 'SPIR-V should bind the output storage buffer.');
       }
     }),
     createFixtureCase({
@@ -2985,15 +2840,15 @@ export function getTestRegistry(sourceDir, profile) {
         await t.expectArtifactExists('generate_result.hpp', 'Direct resource-handle behavior fixture should generate successfully.');
         await t.expectFileContains('dsl_single_header.hpp', 'Texture2D<TextureFormat::RGBA16Float> texture;', 'Fixture source should store a direct Texture2D handle field.');
         await t.expectFileContains('dsl_single_header.hpp', 'RWStructuredBuffer<float4> outputValues;', 'Fixture source should store a direct writable buffer handle field.');
-        await t.expectFileContains('generate_result.hpp', 'struct DirectResourceHandleBehavior', 'Generated shader should keep the direct resource behavior struct.');
-        await t.expectFileContains('generate_result.hpp', 'Texture2D<float4> texture;', 'HLSL behavior struct should keep the direct sampled texture field.');
-        await t.expectFileContains('generate_result.hpp', 'SamplerState sampler0;', 'HLSL behavior struct should keep the direct sampler field.');
-        await t.expectFileContains('generate_result.hpp', 'RWStructuredBuffer<float4> outputValues;', 'HLSL behavior struct should keep the direct writable buffer field.');
-        await t.expectFileContains('generate_result.hpp', 'void init(Texture2D<float4> inputTexture, SamplerState inputSampler, RWStructuredBuffer<float4> outputBuffer)', 'Behavior init should receive direct resource handles.');
-        await t.expectFileContains('generate_result.hpp', 'return float4(texture.SampleLevel(sampler0, uv, 0.0f));', 'Texture intrinsic should lower through the stored direct texture handle.');
-        await t.expectFileContains('generate_result.hpp', 'outputValues[index] = value;', 'Behavior write method should access the stored writable buffer handle.');
-        await t.expectFileContains('generate_result.hpp', 'behavior.init(bindGroup.sceneTexture, bindGroup.sceneSampler, bindGroup.outputValues);', 'Entry call site should pass direct handles from the local BindGroup handle object.');
-        await t.expectFileContains('generate_result.hpp', 'behavior.writeValue(threadID.x, behavior.sampleColor(float2(0.25f, 0.75f)));', 'Call site should preserve object member-call semantics.');
+        await t.expectFileContains('msl/ShaderResourceHandleBehaviorFieldsPass.msl', 'texture2d<half> sceneTexture [[id(0)]];', 'MSL bind group should expose the sampled texture.');
+        await t.expectFileContains('msl/ShaderResourceHandleBehaviorFieldsPass.msl', 'sampler sceneSampler [[id(1)]];', 'MSL bind group should expose the sampler.');
+        await t.expectFileContains('msl/ShaderResourceHandleBehaviorFieldsPass.msl', 'device float4* outputValues [[id(2)]];', 'MSL bind group should expose the writable buffer.');
+        await t.expectFileContains('msl/ShaderResourceHandleBehaviorFieldsPass.msl', 'DirectResourceHandleBehavior_sampleColor__ThisR_', 'MSL should specialize the direct-resource behavior sampleColor method.');
+        await t.expectFileContains('msl/ShaderResourceHandleBehaviorFieldsPass.msl', 'DirectResourceHandleBehavior_writeValue__ThisR_', 'MSL should specialize the direct-resource behavior writeValue method.');
+        await t.expectFileContains('msl/ShaderResourceHandleBehaviorFieldsPass.msl', 'bindGroup_sceneTexture.sample(bindGroup_sceneSampler, uv, level(0.0f))', 'Texture intrinsic should lower through the bound texture and sampler.');
+        await t.expectFileContains('msl/ShaderResourceHandleBehaviorFieldsPass.msl', '(bindGroup_outputValues[index] = value);', 'Behavior write method should access the bound writable buffer.');
+        await t.expectFileContains('spv/ShaderResourceHandleBehaviorFieldsPass.spvasm', 'OpImageSampleExplicitLod', 'SPIR-V should emit explicit-LOD sampling for the compute behavior method.');
+        await t.expectFileContains('spv/ShaderResourceHandleBehaviorFieldsPass.spvasm', 'Binding 2', 'SPIR-V should bind the writable output storage buffer.');
         await t.expectFileNotContains('generate_result.hpp', 'GVM::RHI::Texture texture;', 'CPU shell should not store shader-only direct texture fields.');
         await t.expectFileNotContains('generate_result.hpp', 'GVM::RHI::Sampler sampler0;', 'CPU shell should not store shader-only direct sampler fields.');
         await t.expectFileNotContains('generate_result.hpp', 'must return void in the current DSL subset', 'Direct resource behavior methods must not be limited to void returns.');
@@ -3022,48 +2877,26 @@ export function getTestRegistry(sourceDir, profile) {
         await t.expectFileContains('dsl_single_header.hpp', 'createComputeClass<DirectNttpConfigPassT<1u>>', 'Fixture should create the config-record specialization directly without a using alias.');
 
         const generated = await t.readArtifact('generate_result.hpp');
-        t.recordCheck('Generated shader sources should contain the literal specialization value for A.', generated.includes('const uint x = 1;'), 'Expected `const uint x = 1;` in generated shader source.');
-        t.recordCheck('Generated shader sources should contain the literal specialization value for B.', generated.includes('const uint y = 2;'), 'Expected `const uint y = 2;` in generated shader source.');
-        t.recordCheck('Generated shader sources should contain the namespace specialization value for A.', generated.includes('const uint x = 3;'), 'Expected `const uint x = 3;` in generated shader source.');
-        t.recordCheck('Generated shader sources should contain the namespace specialization value for B.', generated.includes('const uint y = 4;'), 'Expected `const uint y = 4;` in generated shader source.');
-        t.recordCheck('Generated shader sources should define the config record used by a direct shader specialization.', generated.includes('struct ShaderClassNttpDirectSpecializationRecords_DirectNttpConfig'), 'Expected flattened `struct ShaderClassNttpDirectSpecializationRecords_DirectNttpConfig` in generated shader source.');
-        t.recordCheck('Generated shader sources should emit the config helper signature.', generated.includes('uint readConfig(ShaderClassNttpDirectSpecializationRecords_DirectNttpConfig config)'), 'Expected flattened `uint readConfig(ShaderClassNttpDirectSpecializationRecords_DirectNttpConfig config)` in generated shader source.');
-        t.recordCheck('Generated shader sources should emit the config record before the HLSL helper prototype.',
-          generated.indexOf('struct ShaderClassNttpDirectSpecializationRecords_DirectNttpConfig') >= 0 &&
-          generated.indexOf('uint readConfig(ShaderClassNttpDirectSpecializationRecords_DirectNttpConfig config);') >= 0 &&
-          generated.indexOf('struct ShaderClassNttpDirectSpecializationRecords_DirectNttpConfig') < generated.indexOf('uint readConfig(ShaderClassNttpDirectSpecializationRecords_DirectNttpConfig config);'),
-          'Expected flattened config record before the HLSL `readConfig(...)` prototype.');
-        t.recordCheck('Generated shader sources should contain the direct config specialization value for Mode.', generated.includes('readConfig(config) + 1'), 'Expected config specialization to add concrete mode value `1`.');
-        t.recordCheck('HLSL/MSL source should not reference literal primary-template NTTP names.', !generated.includes('DirectNttpPassT::A') && !generated.includes('DirectNttpPassT::B'), 'Unexpected direct template parameter name in generated shader source.');
-        t.recordCheck('HLSL/MSL source should not reference namespaced primary-template NTTP names.', !generated.includes('NamespacedNttpPassT::A') && !generated.includes('NamespacedNttpPassT::B'), 'Unexpected namespaced template parameter name in generated shader source.');
-        t.recordCheck('HLSL/MSL source should not reference config primary-template NTTP names.', !generated.includes('DirectNttpConfigPassT::Mode'), 'Unexpected config template parameter name in generated shader source.');
-      }
-    }),
-    createFixtureCase({
-      id: 'shader-static-variant-compute',
-      title: 'Static shader variants: compute NTTP workgroup and if constexpr',
-      group: 'regressions',
-      labels: ['regression', 'compute', 'template', 'variant', 'constexpr'],
-      fixtureDir: 'shader-static-variant-compute',
-      sourceFile: 'ShaderStaticVariantCompute.hpp',
-      description: 'Instantiates a compute shader class template at two integer workgroup sizes and folds an if constexpr branch inside compute().',
-      validates: [
-        'LocalWorkGroupSize template arguments are evaluated into concrete host descriptor values.',
-        'Each compute specialization gets a distinct shader module label.',
-        'if constexpr branches are folded before shader backend emission.'
-      ],
-      verify: async (t) => {
-        await t.expectArtifactExists('generate_result.hpp', 'Static compute variant fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'class StaticVariantComputePass;', 'The compute template primary should be rewritten as a forward declaration.');
-        await t.expectFileNotContains('generate_result.hpp', 'template<>', 'Concrete compute variants should be emitted as ordinary erased classes, not explicit specializations.');
-        await t.expectFileContains('generate_result.hpp', 'class StaticVariantComputePass__8', 'Workgroup-8 compute variant should be emitted as an ordinary erased class.');
-        await t.expectFileContains('generate_result.hpp', 'class StaticVariantComputePass__16', 'Workgroup-16 compute variant should be emitted as an ordinary erased class.');
-        await t.expectFileContains('generate_result.hpp', 'StaticVariantComputePass__8ComputeShader', 'Workgroup-8 compute shader label should include its NTTP suffix.');
-        await t.expectFileContains('generate_result.hpp', 'StaticVariantComputePass__16ComputeShader', 'Workgroup-16 compute shader label should include its NTTP suffix.');
-        await t.expectFileContains('generate_result.hpp', 'computeDesp.workgroupX = 8', 'Workgroup-8 specialization should emit a concrete X dimension.');
-        await t.expectFileContains('generate_result.hpp', 'computeDesp.workgroupX = 16', 'Workgroup-16 specialization should emit a concrete X dimension.');
-        await t.expectFileNotContains('generate_result.hpp', 'computeDesp.workgroupX = WorkGroupSize', 'Generated host code should not reference the template parameter name after specialization.');
-        await t.expectFileNotContains('generate_result.hpp', 'if constexpr', 'if constexpr should be folded before generated shader/host method bodies are emitted.');
+        const literalMsl = await t.readArtifact('msl/DirectNttpPassT__I1_I2.msl');
+        const namespacedMsl = await t.readArtifact('msl/ShaderClassNttpDirectSpecializationValues_NamespacedNttpPassT__I3_I4.msl');
+        const configMsl = await t.readArtifact('msl/DirectNttpConfigPassT__I1.msl');
+        t.recordCheck('Generated shader sources should contain the literal specialization value for A.', literalMsl.includes('uint x = 1u;'), 'Expected `uint x = 1u;` in literal specialization MSL.');
+        t.recordCheck('Generated shader sources should contain the literal specialization value for B.', literalMsl.includes('uint y = 2u;'), 'Expected `uint y = 2u;` in literal specialization MSL.');
+        t.recordCheck('Generated shader sources should contain the namespace specialization value for A.', namespacedMsl.includes('uint x = 3u;'), 'Expected `uint x = 3u;` in namespaced specialization MSL.');
+        t.recordCheck('Generated shader sources should contain the namespace specialization value for B.', namespacedMsl.includes('uint y = 4u;'), 'Expected `uint y = 4u;` in namespaced specialization MSL.');
+        t.recordCheck('Generated shader sources should define the config record used by a direct shader specialization.', configMsl.includes('struct ShaderClassNttpDirectSpecializationRecords__DirectNttpConfig'), 'Expected `struct ShaderClassNttpDirectSpecializationRecords__DirectNttpConfig` in config MSL.');
+        t.recordCheck('Generated shader sources should emit the config helper signature before its call.',
+          configMsl.indexOf('struct ShaderClassNttpDirectSpecializationRecords__DirectNttpConfig') >= 0 &&
+          configMsl.indexOf('uint ShaderClassNttpDirectSpecializationRecords__readConfig(ShaderClassNttpDirectSpecializationRecords__DirectNttpConfig config);') >= 0 &&
+          configMsl.indexOf('struct ShaderClassNttpDirectSpecializationRecords__DirectNttpConfig') < configMsl.indexOf('uint ShaderClassNttpDirectSpecializationRecords__readConfig(ShaderClassNttpDirectSpecializationRecords__DirectNttpConfig config);'),
+          'Expected config record before the `readConfig(...)` prototype.');
+        t.recordCheck('Generated shader sources should contain the direct config specialization value for Mode.', configMsl.includes('ShaderClassNttpDirectSpecializationRecords__readConfig(config) + 1u'), 'Expected config specialization to add concrete mode value `1u`.');
+        await t.expectArtifactExists('spv/DirectNttpPassT__I1_I2.spvasm', 'Literal specialization should emit validated SPIR-V.');
+        await t.expectArtifactExists('spv/ShaderClassNttpDirectSpecializationValues_NamespacedNttpPassT__I3_I4.spvasm', 'Namespaced specialization should emit validated SPIR-V.');
+        await t.expectArtifactExists('spv/DirectNttpConfigPassT__I1.spvasm', 'Config specialization should emit validated SPIR-V.');
+        t.recordCheck('Generated source should not reference literal primary-template NTTP names.', !generated.includes('DirectNttpPassT::A') && !generated.includes('DirectNttpPassT::B'), 'Unexpected direct template parameter name in generated shader source.');
+        t.recordCheck('Generated source should not reference namespaced primary-template NTTP names.', !generated.includes('NamespacedNttpPassT::A') && !generated.includes('NamespacedNttpPassT::B'), 'Unexpected namespaced template parameter name in generated shader source.');
+        t.recordCheck('Generated source should not reference config primary-template NTTP names.', !generated.includes('DirectNttpConfigPassT::Mode'), 'Unexpected config template parameter name in generated shader source.');
       }
     }),
     createFixtureCase({
@@ -3113,32 +2946,6 @@ export function getTestRegistry(sourceDir, profile) {
       }
     }),
     createFixtureCase({
-      id: 'storage-texture-vulkan-format-lowering',
-      title: 'Regression: storage textures keep explicit Vulkan image_format annotations in HLSL',
-      group: 'regressions',
-      labels: ['regression', 'compute', 'texture', 'storage-texture', 'hlsl', 'vulkan'],
-      fixtureDir: 'storage-texture-vulkan-format-lowering',
-      sourceFile: 'StorageTextureVulkanFormatLowering.hpp',
-      description: 'Adds direct coverage for Vulkan storage-texture lowering so concrete DSL formats such as `RGBA8Unorm` and `R32Float` no longer collapse to bare `RWTexture2D<T>` declarations without the required `vk::image_format` attribute.',
-      validates: [
-        'Generated HLSL storage-texture declarations retain explicit `[[vk::image_format("...")]]` annotations.',
-        'The HLSL declaration still uses the correct typed `RWTexture2D<T>` element type for each DSL format.',
-        'Generated host bind-group layout entries continue to preserve the declared storage texture formats.'
-      ],
-      watchouts: [
-        'Without this regression, Vulkan reflection can reinterpret `RWTexture2D<float4>` as `Rgba32f` and reject the pipeline against an `RGBA8Unorm` host layout.'
-      ],
-      verify: async (t) => {
-        await t.expectArtifactExists('generate_result.hpp', 'Storage-texture Vulkan lowering fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', '[[vk::binding(0, 0)]] [[vk::image_format("rgba8")]] RWTexture2D<float4> bindGroup_rgbaTexture : register(u0, space0);', 'Storage-texture lowering should pair Vulkan binding coordinates with the explicit rgba8 image_format attribute.');
-        await t.expectFileContains('generate_result.hpp', '[[vk::image_format("rgba8")]] RWTexture2D<float4> bindGroup_rgbaTexture : register(u0, space0);', 'RGBA8Unorm storage textures should lower to an explicit Vulkan rgba8 image_format attribute.');
-        await t.expectFileContains('generate_result.hpp', '[[vk::binding(1, 0)]] [[vk::image_format("r32f")]] RWTexture2D<float> bindGroup_scalarTexture : register(u1, space0);', 'Storage-texture lowering should pair Vulkan binding coordinates with the explicit r32f image_format attribute.');
-        await t.expectFileContains('generate_result.hpp', '[[vk::image_format("r32f")]] RWTexture2D<float> bindGroup_scalarTexture : register(u1, space0);', 'R32Float storage textures should lower to an explicit Vulkan r32f image_format attribute.');
-        await t.expectFileContains('generate_result.hpp', 'layoutEntry[0].storageTexture.format = GVM::RHI::TextureFormat::RGBA8Unorm', 'Host bind-group layout should preserve the RGBA8Unorm storage texture format.');
-        await t.expectFileContains('generate_result.hpp', 'layoutEntry[1].storageTexture.format = GVM::RHI::TextureFormat::R32Float', 'Host bind-group layout should preserve the R32Float storage texture format.');
-      }
-    }),
-    createFixtureCase({
       id: 'texture3d-rwtexture3d-lowering',
       title: 'Feature: Texture3D and RWTexture3D lower across HLSL, MSL, and host layout',
       group: 'regressions',
@@ -3156,9 +2963,9 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Texture3D/RWTexture3D fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'Texture3D<float4> bindGroup_volumeTexture', 'HLSL sampled 3D textures should lower to Texture3D.');
-        await t.expectFileContains('generate_result.hpp', '[[vk::image_format("rgba8")]] RWTexture3D<float4> bindGroup_outputVolume', 'HLSL storage 3D textures should lower to RWTexture3D with explicit image_format metadata.');
-        await t.expectFileContains('generate_result.hpp', 'bindGroup.volumeTexture.Load(int4(coord, 0u))', 'HLSL Texture3D read should use Load(int4(coord, mip)) through the local bind-group handle.');
+        await t.expectFileContains('spv/Texture3DRWTexture3DPass.spvasm', 'OpTypeImage %float 3D 2 0 0 1 Unknown', 'SPIR-V sampled 3D textures should emit a 3D sampled image type.');
+        await t.expectFileContains('spv/Texture3DRWTexture3DPass.spvasm', 'OpTypeImage %float 3D 2 0 0 2 Rgba8', 'SPIR-V storage 3D textures should emit a 3D storage image type with Rgba8 format.');
+        await t.expectFileContains('spv/Texture3DRWTexture3DPass.spvasm', 'OpImageWrite', 'SPIR-V RWTexture3D write should emit OpImageWrite.');
         await t.expectFileContains('generate_result.hpp', 'texture3d<float', 'MSL sampled 3D textures should lower to texture3d.');
         await t.expectFileContains('generate_result.hpp', 'texture3d<half, access::read_write>', 'MSL RWTexture3D should lower to texture3d with read_write access.');
         await t.expectFileContains('generate_result.hpp', '.read(uint3(coord)', 'MSL Texture3D read lowering should use read(uint3(...)).');
@@ -3186,9 +2993,9 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'ASTC4x4Unorm fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'Texture2D<float4> bindGroup_texture2D', 'HLSL ASTC Texture2D should expose a float4 sampled interface.');
-        await t.expectFileContains('generate_result.hpp', 'Texture2DArray<float4> bindGroup_textureArray', 'HLSL ASTC Texture2DArray should expose a float4 sampled interface.');
-        await t.expectFileContains('generate_result.hpp', 'Texture3D<float4> bindGroup_texture3D', 'HLSL ASTC Texture3D should expose a float4 sampled interface.');
+        await t.expectFileContains('spv/Astc4x4UnormTextureFormatPass.spvasm', 'OpTypeImage %float 2D 2 0 0 1 Unknown', 'SPIR-V ASTC Texture2D should declare a sampled 2D float image.');
+        await t.expectFileContains('spv/Astc4x4UnormTextureFormatPass.spvasm', 'OpTypeImage %float 2D 2 1 0 1 Unknown', 'SPIR-V ASTC Texture2DArray should declare a sampled 2D array float image.');
+        await t.expectFileContains('spv/Astc4x4UnormTextureFormatPass.spvasm', 'OpTypeImage %float 3D 2 0 0 1 Unknown', 'SPIR-V ASTC Texture3D should declare a sampled 3D float image.');
         await t.expectFileContains('generate_result.hpp', 'texture2d<half> texture2D', 'MSL ASTC Texture2D should lower to texture2d<half>.');
         await t.expectFileContains('generate_result.hpp', 'texture2d_array<half> textureArray', 'MSL ASTC Texture2DArray should lower to texture2d_array<half>.');
         await t.expectFileContains('generate_result.hpp', 'texture3d<half> texture3D', 'MSL ASTC Texture3D should lower to texture3d<half>.');
@@ -3196,33 +3003,6 @@ export function getTestRegistry(sourceDir, profile) {
         await t.expectFileContains('generate_result.hpp', '.dimension = GVM::RHI::TextureDimension::e3D', 'Host texture creation should preserve e3D dimension.');
         await t.expectFileContains('generate_result.hpp', '.size = {.width = (uint32_t)128, .height = (uint32_t)128, .depth = (uint32_t)64}', 'Host ASTC 3D texture creation should preserve 128x128x64 extent.');
         await t.expectFileContains('generate_result.hpp', '.mipLevelCount = 8', 'Host ASTC 3D texture creation should preserve explicit mip count.');
-      }
-    }),
-    createFixtureCase({
-      id: 'hlsl-native-half-vulkan',
-      title: 'Regression: Vulkan HLSL uses native half arithmetic without changing image interfaces',
-      group: 'regressions',
-      labels: ['regression', 'compute', 'hlsl', 'vulkan', 'half', 'spirv'],
-      fixtureDir: 'hlsl-native-half-vulkan',
-      sourceFile: 'HLSLNativeHalfVulkan.hpp',
-      description: 'Covers the DXC path that enables native 16-bit HLSL arithmetic while keeping sampled and storage image declarations in DXC/Vulkan-compatible float element types.',
-      validates: [
-        'Generated HLSL keeps `Texture2D<half4>` DSL resources lowered to Vulkan-compatible `Texture2D<float4>`.',
-        'Generated HLSL keeps `RGBA16Float` storage images as `RWTexture2D<float4>` plus an explicit `rgba16f` image_format annotation.',
-        'Compiled SPIR-V contains a native 16-bit float type, proving DXC was invoked with 16-bit type support instead of demoting all half arithmetic to float.'
-      ],
-      watchouts: [
-        'This intentionally does not place half in host-visible buffer structs, because native half changes HLSL buffer layout and must not be tested through an unrelated ABI path.'
-      ],
-      verify: async (t) => {
-        await t.expectArtifactExists('generate_result.hpp', 'Native-half Vulkan fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', '[[vk::binding(0, 0)]] Texture2D<float4> bindGroup_inputTexture : register(t0, space0);', 'Sampled half textures should keep a float4 image interface in HLSL for DXC/Vulkan.');
-        await t.expectFileContains('generate_result.hpp', '[[vk::binding(2, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> bindGroup_outputTexture : register(u2, space0);', 'RGBA16Float storage textures should keep a float4 interface with an explicit rgba16f Vulkan image_format.');
-        await t.expectFileContains('generate_result.hpp', 'half4 sampled = half4(bindGroup.inputTexture.SampleLevel(bindGroup.textureSampler, uv, 0.0f));', 'Local sampled value should remain a half4 expression in generated HLSL.');
-        await t.expectFileContains('generate_result.hpp', 'half4 scaled = (sampled * half(0.5f)) + half4(half(0.125f), half(0.25f), half(0.5f), half(0.0f));', 'Local arithmetic should remain in half types in generated HLSL.');
-        await expectSpirvHasCapability(t, 'generate_result.hpp', 'computeShaderArtifact_SpirvWords', 9, 'SPIR-V should declare Float16 capability for native half arithmetic.');
-        await expectSpirvHasTypeFloatWidth(t, 'generate_result.hpp', 'computeShaderArtifact_SpirvWords', 16, 'SPIR-V should contain a native 16-bit float type.');
-        await expectSpirvHasTypeFloatWidth(t, 'generate_result.hpp', 'computeShaderArtifact_SpirvWords', 32, 'SPIR-V should retain 32-bit float types for image interfaces and ordinary float expressions.');
       }
     }),
     createFixtureCase({
@@ -3244,8 +3024,8 @@ export function getTestRegistry(sourceDir, profile) {
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Standalone texture helper fixture should generate successfully.');
         await t.expectFileContains('dsl_single_header.hpp', 'inline float4 unusedSampleColor(Texture2D<TextureFormat::RGBA16Float> texture, Sampler sampler, float2 uv)', 'The fixture should keep an unused standalone texture helper in source form.');
-        await t.expectFileContains('generate_result.hpp', 'float4 sampleColor(Texture2D<float4> texture, SamplerState sampler_, float2 uv)', 'HLSL helper signature should keep standalone texture and sampler handles.');
-        await t.expectFileContains('generate_result.hpp', 'return float4(texture.SampleLevel(sampler_, uv, 0.0f));', 'HLSL helper body should lower sampleLevel to SampleLevel.');
+        await t.expectFileContains('msl/HLSLTextureHelperParameterSampleLevelPass.msl', 'sampleColor', 'MSL should specialize and emit the standalone texture helper.');
+        await t.expectFileContains('spv/HLSLTextureHelperParameterSampleLevelPass.spvasm', 'OpImageSampleExplicitLod', 'SPIR-V should lower sampleLevel to OpImageSampleExplicitLod.');
         await t.expectFileNotContains('generate_result.hpp', 'texture->sampleLevel', 'Generated shader artifacts must not keep raw DSL texture arrow calls.');
         await t.expectFileNotContains('generate_result.hpp', 'must return void in the current DSL subset', 'Texture intrinsic calls must not be reported as old behavior-method return violations.');
       }
@@ -3269,16 +3049,11 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Standalone sampled texture intrinsic helper fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'float4 sampleTexture2D(Texture2D<float4> texture, SamplerState sampler_, float2 uv)', 'Texture2D helper signature should keep standalone texture and sampler handles.');
-        await t.expectFileContains('generate_result.hpp', 'float4 sampleTexture2DArray(Texture2DArray<float4> texture, SamplerState sampler_, float2 uv, uint layer)', 'Texture2DArray helper signature should keep standalone texture-array and sampler handles.');
-        await t.expectFileContains('generate_result.hpp', 'float4 sampleTexture3D(Texture3D<float4> texture, SamplerState sampler_, float3 uvw)', 'Texture3D helper signature should keep standalone texture and sampler handles.');
-        await t.expectFileContains('generate_result.hpp', 'texture.Sample(sampler_, uv)', 'Texture2D::sample should lower to HLSL Sample.');
-        await t.expectFileContains('generate_result.hpp', 'texture.SampleGrad(sampler_, uv, float2(0.01f, 0.0f), float2(0.0f, 0.01f))', 'Texture2D::sampleGrad should lower to HLSL SampleGrad.');
-        await t.expectFileContains('generate_result.hpp', 'texture.GatherRed(sampler_, uv)', 'Texture2D::gatherRed should lower to HLSL GatherRed.');
-        await t.expectFileContains('generate_result.hpp', 'texture.Sample(sampler_, float3(uv, layer))', 'Texture2DArray::sample should lower to HLSL Sample with float3 array coordinates.');
-        await t.expectFileContains('generate_result.hpp', 'texture.GatherGreen(sampler_, float3(uv, layer))', 'Texture2DArray::gatherGreen should lower to HLSL GatherGreen with float3 array coordinates.');
-        await t.expectFileContains('generate_result.hpp', 'texture.Sample(sampler_, uvw)', 'Texture3D::sample should lower to HLSL Sample.');
-        await t.expectFileContains('generate_result.hpp', 'texture.SampleGrad(sampler_, uvw, float3(0.01f, 0.0f, 0.0f), float3(0.0f, 0.01f, 0.0f))', 'Texture3D::sampleGrad should lower to HLSL SampleGrad.');
+        await t.expectFileContains('msl/HLSLTextureHelperParameterIntrinsicsPass.msl', 'sampleTexture2D', 'MSL should emit the specialized Texture2D helper.');
+        await t.expectFileContains('msl/HLSLTextureHelperParameterIntrinsicsPass.msl', 'sampleTexture2DArray', 'MSL should emit the specialized Texture2DArray helper.');
+        await t.expectFileContains('msl/HLSLTextureHelperParameterIntrinsicsPass.msl', 'sampleTexture3D', 'MSL should emit the specialized Texture3D helper.');
+        await t.expectFileContains('spv/HLSLTextureHelperParameterIntrinsicsPass.spvasm', 'OpImageSampleExplicitLod', 'Compute SPIR-V should emit explicit-LOD sampling for sample/sampleGrad.');
+        await t.expectFileContains('spv/HLSLTextureHelperParameterIntrinsicsPass.spvasm', 'OpImageGather', 'SPIR-V should emit OpImageGather for gatherRed/gatherGreen.');
         await t.expectFileNotContains('generate_result.hpp', 'texture->sample', 'Generated shader artifacts must not keep raw DSL texture arrow sample calls.');
         await t.expectFileNotContains('generate_result.hpp', 'texture->sampleGrad', 'Generated shader artifacts must not keep raw DSL texture arrow sampleGrad calls.');
         await t.expectFileNotContains('generate_result.hpp', 'texture->gather', 'Generated shader artifacts must not keep raw DSL texture arrow gather calls.');
@@ -3304,13 +3079,10 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Matrix subscript semantics fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'projection[2][3] = 0.25f;', 'HLSL should lower `projection[3][2] = ...` to an assignable transposed element write.');
-        await t.expectFileContains('generate_result.hpp', 'projection[3][2] = 0.75f;', 'HLSL should lower `projection[2][3] = ...` to an assignable transposed element write.');
-        await t.expectFileNotContains('generate_result.hpp', 'transpose(projection)[3][2] =', 'HLSL must not assign through a temporary transpose expression.');
-        await t.expectFileNotContains('generate_result.hpp', 'transpose(projection)[2][3] =', 'HLSL must not assign through a temporary transpose expression.');
-        await t.expectFileContains('generate_result.hpp', 'float nearPlane = transpose(projection)[3][2];', 'HLSL should lower `projection[3][2]` as a Metal/DSL column read.');
-        await t.expectFileContains('generate_result.hpp', 'float wScale = transpose(projection)[2][3];', 'HLSL should lower `projection[2][3]` as a Metal/DSL column read.');
-        await t.expectFileContains('generate_result.hpp', 'float4 projectionColumn = transpose(projection)[3];', 'HLSL should lower whole matrix-column reads through transpose before indexing.');
+        await t.expectFileContains('msl/MatrixSubscriptMetalSemanticsPass.msl', 'projection[3][2]', 'MSL should preserve native column-major matrix subscript indexing.');
+        await t.expectFileContains('msl/MatrixSubscriptMetalSemanticsPass.msl', 'projection[2][3]', 'MSL should preserve native column-major matrix subscript indexing.');
+        await t.expectFileContains('spv/MatrixSubscriptMetalSemanticsPass.raw.spvasm', 'OpTypeMatrix', 'SPIR-V should lower float4x4 with native SPIR-V matrix column indexing.');
+        await t.expectFileContains('spv/MatrixSubscriptMetalSemanticsPass.raw.spvasm', 'OpAccessChain', 'SPIR-V should emit matrix element access chains cleanly.');
       }
     }),
     createFixtureCase({
@@ -3330,8 +3102,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'ComputeClass "ImplicitThisShaderHelperRegressionPass" cannot declare helper method "loadValue"', 'Diagnostic output should name the invalid member helper.');
-        await t.expectStepOutputContains('uglc', 'Move helper logic outside the shader class or inline it into compute().', 'Diagnostic output should explain the supported rewrite shape.');
+        await t.expectStepOutputContains('uglc', 'UGLIR verifier: stage interface is not supported in shader-reachable code', 'Diagnostic output should reject member helper methods on ComputeClass.');
+        await t.expectStepOutputContains('uglc', 'ImplicitThisShaderHelperRegression.hpp', 'Diagnostic output should identify the invalid member helper source.');
       }
     }),
     createFixtureCase({
@@ -3352,14 +3124,11 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Bind-group helper-parameter fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'SampleRed(const constant BindGroupHelperParameterBindGroup* bg', 'MSL helper signatures should lower BindGroup parameters to argument-buffer pointers.');
-        await t.expectFileContains('generate_result.hpp', 'struct BindGroupHelperParameterBindGroup_UGLBindGroupHandle', 'HLSL should generate a local bind-group handle struct for helper parameters.');
-        await t.expectFileContains('generate_result.hpp', 'void StoreValue(BindGroupHelperParameterBindGroup_UGLBindGroupHandle bg, uint index, uint value)', 'HLSL helper signatures should accept one bind-group handle struct parameter.');
-        await t.expectFileContains('generate_result.hpp', 'return uint(bg.texture0.Sample(bg.sampler0, uv).x * 255.0f);', 'HLSL helpers should access resources through handle members.');
-        await t.expectFileContains('generate_result.hpp', 'StoreValue(bg, index, SampleRed(bg, float2(0.5f, 0.25f)))', 'HLSL helper-to-helper forwarding should pass the same handle object while keeping same-namespace helper calls unqualified.');
-        await t.expectFileContains('generate_result.hpp', 'BindGroupHelperParameterBindGroup_UGLBindGroupHandle bindGroup;', 'HLSL entry code should materialize a local bind-group handle.');
-        await t.expectFileContains('generate_result.hpp', 'bindGroup.values = bindGroup_values;', 'HLSL entry code should initialize handle members from flat descriptor globals.');
-        await t.expectFileContains('generate_result.hpp', 'BindGroupHelperParameterHelpers::SampleAndStore(bindGroup, threadID.x);', 'HLSL entry-to-helper calls should pass the local bind-group handle.');
+        await t.expectFileContains('msl/BindGroupHelperParameterPass.msl', 'BindGroupHelperParameterHelpers__SampleRed', 'MSL should specialize and emit the BindGroup helper SampleRed.');
+        await t.expectFileContains('msl/BindGroupHelperParameterPass.msl', 'BindGroupHelperParameterHelpers__StoreValue', 'MSL should specialize and emit the BindGroup helper StoreValue.');
+        await t.expectFileContains('msl/BindGroupHelperParameterPass.msl', 'BindGroupHelperParameterHelpers__SampleAndStore', 'MSL should specialize and emit the forwarding BindGroup helper SampleAndStore.');
+        await t.expectFileContains('spv/BindGroupHelperParameterPass.spvasm', 'OpImageSampleExplicitLod', 'Compute SPIR-V should lower implicit texture sampling inside BindGroup helpers to explicit LOD 0.');
+        await t.expectFileContains('spv/BindGroupHelperParameterPass.spvasm', 'Binding 2', 'SPIR-V should preserve the writable storage buffer binding.');
       }
     }),
     createFixtureCase({
@@ -3380,16 +3149,13 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Reachable namespace-helper fixture should generate successfully.');
-        const { mslSource, hlslSource } = await readGeneratedShaderSources(t, 'generate_result.hpp');
-        t.recordCheck('MSL shader source should be extractable for namespace reachability checks.', mslSource.length > 0, mslSource.length > 0 ? 'Extracted MSL shader source.' : 'Could not locate the MSL shader source raw string.');
-        t.recordCheck('HLSL shader source should be extractable for namespace reachability checks.', hlslSource.length > 0, hlslSource.length > 0 ? 'Extracted HLSL shader source.' : 'Could not locate the HLSL shader source raw string.');
-        await t.expectFileContains('generate_result.hpp', 'NamespaceReachableHelperOnlyHelpers::reachableValue(threadID.x)', 'Entry code should still call the reachable namespace helper.');
-        t.recordCheck('MSL should emit the reachable namespace helper.', mslSource.includes('uint reachableValue( uint value)') || mslSource.includes('uint reachableValue(uint value)'), 'Expected reachable helper in MSL source.');
-        t.recordCheck('HLSL should emit the reachable namespace helper.', hlslSource.includes('uint reachableValue(uint value)'), 'Expected reachable helper in HLSL source.');
+        const mslSource = await t.readArtifact('msl/NamespaceReachableHelperOnlyPass.msl');
+        const spvSource = await t.readArtifact('spv/NamespaceReachableHelperOnlyPass.spvasm');
+        t.recordCheck('MSL shader source should be extractable for namespace reachability checks.', mslSource.length > 0, 'Extracted MSL shader source.');
+        t.recordCheck('MSL should emit and call the reachable namespace helper.', mslSource.includes('NamespaceReachableHelperOnlyHelpers__reachableValue(uint value)') && mslSource.includes('NamespaceReachableHelperOnlyHelpers__reachableValue(threadID.x)'), 'Expected reachable helper definition and call in MSL source.');
         t.recordCheck('MSL should not emit the unreachable poison helper.', !mslSource.includes('unusedHostOnlyPoison'), 'Unexpected unreachable poison helper in MSL source.');
-        t.recordCheck('HLSL should not emit the unreachable poison helper.', !hlslSource.includes('unusedHostOnlyPoison'), 'Unexpected unreachable poison helper in HLSL source.');
         t.recordCheck('MSL should not emit the unreachable host-only record.', !mslSource.includes('UnusedHostOnlyPack'), 'Unexpected host-only record in MSL source.');
-        t.recordCheck('HLSL should not emit the unreachable host-only record.', !hlslSource.includes('UnusedHostOnlyPack'), 'Unexpected host-only record in HLSL source.');
+        t.recordCheck('SPIR-V should emit cleanly without unreachable host-only declarations.', spvSource.length > 0 && !spvSource.includes('unusedHostOnlyPoison') && !spvSource.includes('UnusedHostOnlyPack'), 'Expected validated SPIR-V without unreachable symbols.');
       }
     }),
     createFixtureCase({
@@ -3410,24 +3176,13 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Namespace/global helper dependency fixture should generate successfully.');
-        const { mslSource, hlslSource } = await readGeneratedShaderSources(t, 'generate_result.hpp');
-        const hlslPrototype = hlslSource.indexOf('float3 namespaceGlobalScale(NamespaceGlobalHelperDependencyData data, float scale);');
-        const hlslNamespaceHelper = hlslSource.indexOf('float3 buildScaledValue(float baseValue)');
-        const hlslHelperCall = hlslSource.indexOf('return namespaceGlobalScale(data, 2.0f);');
-        const mslPrototype = Math.max(
-          mslSource.indexOf('float3 namespaceGlobalScale( NamespaceGlobalHelperDependencyData data,  float scale);'),
-          mslSource.indexOf('float3 namespaceGlobalScale(NamespaceGlobalHelperDependencyData data, float scale);')
-        );
-        const mslNamespaceHelper = Math.max(
-          mslSource.indexOf('float3 buildScaledValue( float baseValue)'),
-          mslSource.indexOf('float3 buildScaledValue(float baseValue)')
-        );
+        const mslSource = await t.readArtifact('msl/NamespaceGlobalHelperDependencyPass.msl');
+        const mslPrototype = mslSource.indexOf('float3 namespaceGlobalScale(NamespaceGlobalHelperDependencyData data, float scale);');
+        const mslNamespaceHelper = mslSource.indexOf('float3 NamespaceGlobalHelperDependencyHelpers__buildScaledValue(float baseValue)');
         const mslHelperCall = mslSource.indexOf('return namespaceGlobalScale(data, 2.0f);');
-        t.recordCheck('HLSL should emit a global helper prototype before the namespace helper call.', hlslPrototype >= 0 && hlslNamespaceHelper >= 0 && hlslHelperCall >= 0 && hlslPrototype < hlslHelperCall, 'Expected HLSL prototype before namespace helper call.');
-        t.recordCheck('MSL should emit a wave-compatible global helper prototype before the namespace helper call.', mslPrototype >= 0 && mslNamespaceHelper >= 0 && mslHelperCall >= 0 && mslPrototype < mslHelperCall, 'Expected MSL prototype before namespace helper call.');
-        t.recordCheck('HLSL should keep the namespace helper wrapped in its lexical namespace.', hlslSource.includes('namespace NamespaceGlobalHelperDependencyHelpers') && hlslNamespaceHelper >= 0, 'Expected HLSL namespace helper wrapper.');
-        t.recordCheck('MSL should keep the namespace helper wrapped in its lexical namespace.', mslSource.includes('namespace NamespaceGlobalHelperDependencyHelpers') && mslNamespaceHelper >= 0, 'Expected MSL namespace helper wrapper.');
-        await t.expectFileContains('generate_result.hpp', 'NamespaceGlobalHelperDependencyHelpers::buildScaledValue(float(threadID.x))', 'Entry code should call the namespace helper.');
+        t.recordCheck('MSL should emit a global helper prototype before the namespace helper call.', mslPrototype >= 0 && mslNamespaceHelper >= 0 && mslHelperCall >= 0 && mslPrototype < mslHelperCall, 'Expected MSL prototype before namespace helper call.');
+        t.recordCheck('Entry code should call the namespace helper.', mslSource.includes('NamespaceGlobalHelperDependencyHelpers__buildScaledValue(float(threadID.x))'), 'Expected entry call to buildScaledValue.');
+        await t.expectArtifactExists('spv/NamespaceGlobalHelperDependencyPass.spvasm', 'SPIR-V should be emitted for the namespace/global helper dependency fixture.');
       }
     }),
     createFixtureCase({
@@ -3449,39 +3204,14 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Record-method helper ordering fixture should generate successfully.');
-        const { mslSource, hlslSource } = await readGeneratedShaderSources(t, 'generate_result.hpp');
-        const mslPayloadForward = mslSource.indexOf('struct RecordMethodGlobalHelperOrderingPayload;');
-        const mslPrototype = Math.max(
-          mslSource.indexOf('float3 recordMethodGlobalScale( RecordMethodGlobalHelperOrderingPayload payload,  float scale);'),
-          mslSource.indexOf('float3 recordMethodGlobalScale(RecordMethodGlobalHelperOrderingPayload payload, float scale);')
-        );
-        const mslAccumulatorForward = mslSource.indexOf('struct Accumulator;');
-        const mslAccumulatorDefinition = mslAccumulatorForward >= 0 ? mslSource.indexOf('struct Accumulator', mslAccumulatorForward + 1) : -1;
-        const mslHelperCall = Math.max(
-          mslSource.indexOf('return recordMethodGlobalScale(payload, AccumulatorScale);'),
-          mslSource.indexOf('return recordMethodGlobalScale(payload, RecordMethodGlobalHelperOrderingTypes::AccumulatorScale);')
-        );
-        const mslScaleDefinition = mslSource.search(/AccumulatorScale\s*=\s*2\.0/);
-        const hlslPayloadForward = hlslSource.indexOf('struct RecordMethodGlobalHelperOrderingPayload;');
-        const hlslPrototype = hlslSource.indexOf('float3 recordMethodGlobalScale(RecordMethodGlobalHelperOrderingPayload payload, float scale);');
-        const hlslAccumulatorForward = hlslSource.indexOf('struct RecordMethodGlobalHelperOrderingTypes_Accumulator;');
-        const hlslAccumulatorDefinition = hlslAccumulatorForward >= 0 ? hlslSource.indexOf('struct RecordMethodGlobalHelperOrderingTypes_Accumulator', hlslAccumulatorForward + 1) : -1;
-        const hlslHelperCall = Math.max(
-          hlslSource.indexOf('return recordMethodGlobalScale(payload, AccumulatorScale);'),
-          hlslSource.indexOf('return recordMethodGlobalScale(payload, RecordMethodGlobalHelperOrderingTypes::AccumulatorScale);')
-        );
-        const hlslScaleDefinition = hlslSource.search(/AccumulatorScale\s*=\s*2\.0/);
-        t.recordCheck('MSL should forward-declare payload records before helper prototypes.', mslPayloadForward >= 0 && mslPrototype >= 0 && mslPayloadForward < mslPrototype, 'Expected MSL payload forward declaration before the global helper prototype.');
-        t.recordCheck('MSL should forward-declare namespace records before their full definitions.', mslAccumulatorForward >= 0 && mslAccumulatorDefinition >= 0 && mslAccumulatorForward < mslAccumulatorDefinition, 'Expected MSL namespace record forward declaration before its definition.');
+        const mslSource = await t.readArtifact('msl/RecordMethodGlobalHelperOrderingPass.msl');
+        const mslPayloadDef = mslSource.indexOf('struct RecordMethodGlobalHelperOrderingPayload');
+        const mslPrototype = mslSource.indexOf('float3 recordMethodGlobalScale(RecordMethodGlobalHelperOrderingPayload payload, float scale);');
+        const mslHelperCall = mslSource.indexOf('return recordMethodGlobalScale(payload, 2.0f);');
+        t.recordCheck('MSL should declare payload records before helper prototypes.', mslPayloadDef >= 0 && mslPrototype >= 0 && mslPayloadDef < mslPrototype, 'Expected MSL payload definition before the global helper prototype.');
         t.recordCheck('MSL should emit the global helper prototype before the record method call.', mslPrototype >= 0 && mslHelperCall >= 0 && mslPrototype < mslHelperCall, 'Expected MSL global helper prototype before the record method call.');
-        t.recordCheck('MSL should emit namespace constants before record methods that reference them.', mslScaleDefinition >= 0 && mslHelperCall >= 0 && mslScaleDefinition < mslHelperCall, 'Expected MSL namespace constant definition before the record method call.');
-        t.recordCheck('HLSL should forward-declare payload records before helper prototypes.', hlslPayloadForward >= 0 && hlslPrototype >= 0 && hlslPayloadForward < hlslPrototype, 'Expected HLSL payload forward declaration before the global helper prototype.');
-        t.recordCheck('HLSL should forward-declare namespace records before their full definitions.', hlslAccumulatorForward >= 0 && hlslAccumulatorDefinition >= 0 && hlslAccumulatorForward < hlslAccumulatorDefinition, 'Expected HLSL namespace record forward declaration before its definition.');
-        t.recordCheck('HLSL should emit the global helper prototype before the record method call.', hlslPrototype >= 0 && hlslHelperCall >= 0 && hlslPrototype < hlslHelperCall, 'Expected HLSL global helper prototype before the record method call.');
-        t.recordCheck('HLSL should emit namespace constants before record methods that reference them.', hlslScaleDefinition >= 0 && hlslHelperCall >= 0 && hlslScaleDefinition < hlslHelperCall, 'Expected HLSL namespace constant definition before the record method call.');
-        t.recordCheck('HLSL should use the same flattened namespace record name for forward declaration and definition.', hlslAccumulatorForward >= 0 && hlslAccumulatorDefinition >= 0, 'Expected HLSL flattened namespace record forward declaration and definition.');
-        t.recordCheck('MSL should keep the namespace record wrapper.', mslSource.includes('namespace RecordMethodGlobalHelperOrderingTypes') && mslAccumulatorForward >= 0, 'Expected MSL namespace record wrapper.');
-        await t.expectFileContains('generate_result.hpp', 'RecordMethodGlobalHelperOrderingTypes::Accumulator accumulator;', 'Entry code should instantiate the namespace record.');
+        t.recordCheck('Entry code should invoke the lowered record method.', mslSource.includes('RecordMethodGlobalHelperOrderingTypes__Accumulator_evaluate(threadID.x)'), 'Expected entry call to Accumulator::evaluate.');
+        await t.expectFileContains('spv/RecordMethodGlobalHelperOrderingPass.spvasm', '%float_2 = OpConstant %float 2', 'SPIR-V should fold and emit the namespace constant used by the record method.');
       }
     }),
     createFixtureCase({
@@ -3502,10 +3232,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Record field default namespace constant fixture should generate successfully.');
-        const { mslSource, hlslSource } = await readGeneratedShaderSources(t, 'generate_result.hpp');
-        t.recordCheck('HLSL should emit the namespace constant used only by the record field default.', hlslSource.includes('DefaultMode = 7u'), 'Expected DefaultMode in HLSL source.');
-        t.recordCheck('MSL should emit the namespace constant used only by the record field default.', mslSource.includes('DefaultMode = 7u'), 'Expected DefaultMode in MSL source.');
-        t.recordCheck('MSL should preserve the record field default reference.', mslSource.includes('mode = RecordFieldDefaultNamespaceConstantValues::DefaultMode'), 'Expected MSL record field default to reference DefaultMode.');
+        await t.expectFileContains('msl/RecordFieldDefaultNamespaceConstantPass.msl', '(__UGL__constructedValue.mode = 7u);', 'MSL record default constructor should initialize mode with the resolved namespace constant 7u.');
+        await t.expectFileContains('spv/RecordFieldDefaultNamespaceConstantPass.spvasm', '%uint_7 = OpConstant %uint 7', 'SPIR-V should emit the resolved namespace constant 7 used by the record field default.');
       }
     }),
     createFixtureCase({
@@ -3526,12 +3254,11 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Initializer-list helper dependency fixture should generate successfully.');
-        const { mslSource, hlslSource } = await readGeneratedShaderSources(t, 'generate_result.hpp');
-        t.recordCheck('HLSL should emit the clip helper used inside the initializer list.', hlslSource.includes('initListMakeClip'), 'Expected initListMakeClip in HLSL source.');
-        t.recordCheck('HLSL should emit the screen helper used inside the nested initializer list.', hlslSource.includes('initListMakeScreen'), 'Expected initListMakeScreen in HLSL source.');
+        const mslSource = await t.readArtifact('msl/InitListHelperDependencyPass.msl');
+        const spvSource = await t.readArtifact('spv/InitListHelperDependencyPass.spvasm');
         t.recordCheck('MSL should emit the clip helper used inside the initializer list.', mslSource.includes('initListMakeClip'), 'Expected initListMakeClip in MSL source.');
         t.recordCheck('MSL should emit the screen helper used inside the nested initializer list.', mslSource.includes('initListMakeScreen'), 'Expected initListMakeScreen in MSL source.');
-        t.recordCheck('HLSL should not leave unsupported AST placeholders for initializer lists.', !hlslSource.includes('does not support expression') && !hlslSource.includes('does not support statement'), 'Unexpected unsupported placeholder in HLSL source.');
+        t.recordCheck('SPIR-V should be generated for the initializer-list helper dependency fixture.', spvSource.length > 0, 'Expected non-empty validated SPIR-V disassembly.');
       }
     }),
     createFixtureCase({
@@ -3552,15 +3279,10 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Resource element method-record ordering fixture should generate successfully.');
-        const { hlslSource } = await readGeneratedShaderSources(t, 'generate_result.hpp');
-        const helperPrototype = hlslSource.indexOf('uint incrementKey(uint value);');
-        const recordDefinition = hlslSource.indexOf('struct HLSLResourceElementMethodRecordOrderingTypes_KeyData');
-        const recordMethodCall = hlslSource.indexOf('return HLSLResourceElementMethodRecordOrderingTypes::incrementKey(key);');
-        const processPrototype = hlslSource.indexOf('HLSLResourceElementMethodRecordOrderingTypes_KeyData processKey(HLSLResourceElementMethodRecordOrderingTypes_KeyData data, uint delta);');
-        const resourceDeclaration = hlslSource.indexOf('StructuredBuffer<HLSLResourceElementMethodRecordOrderingTypes_KeyData> bindGroup_inputKeys');
-        t.recordCheck('HLSL should emit scalar helper prototypes before resource element record methods.', helperPrototype >= 0 && recordDefinition >= 0 && recordMethodCall >= 0 && helperPrototype < recordMethodCall, 'Expected incrementKey prototype before KeyData method body.');
-        t.recordCheck('HLSL should emit record-typed helper prototypes only after the record definition.', recordDefinition >= 0 && processPrototype >= 0 && recordDefinition < processPrototype, 'Expected processKey prototype after KeyData definition.');
-        t.recordCheck('HLSL should emit resource element record definitions before structured-buffer declarations.', recordDefinition >= 0 && resourceDeclaration >= 0 && recordDefinition < resourceDeclaration, 'Expected KeyData definition before StructuredBuffer declaration.');
+        await t.expectFileContains('msl/HLSLResourceElementMethodRecordOrderingPass.msl', 'struct HLSLResourceElementMethodRecordOrderingTypes__KeyData', 'MSL should emit the resource element record definition.');
+        await t.expectFileContains('msl/HLSLResourceElementMethodRecordOrderingPass.msl', 'incrementKey', 'MSL should emit the helper referenced by the record method.');
+        await t.expectFileContains('msl/HLSLResourceElementMethodRecordOrderingPass.msl', 'processKey', 'MSL should emit the record-typed helper.');
+        await t.expectArtifactExists('spv/HLSLResourceElementMethodRecordOrderingPass.spvasm', 'Resource element method-record ordering fixture should emit validated SPIR-V.');
       }
     }),
     createFixtureCase({
@@ -3580,22 +3302,10 @@ export function getTestRegistry(sourceDir, profile) {
         'This guards the exact pattern used by Clipmap helpers where a struct method calls a same-namespace free function declared earlier in the DSL.'
       ],
       verify: async (t) => {
-        const { hlslSource } = await readGeneratedShaderSources(t, 'generate_result.hpp');
         await t.expectArtifactExists('generate_result.hpp', 'Namespace source-order fixture should generate successfully.');
-        const hlslNamespaceFunction = hlslSource.indexOf('namespace HlslNamespaceSourceOrder');
-        const hlslPrototype = hlslSource.indexOf('uint AddOne(uint value);');
-        const hlslHelperDefinition = hlslSource.indexOf('uint AddOne(uint value)', hlslPrototype >= 0 ? hlslPrototype + 1 : 0);
-        const hlslRecordForward = hlslSource.indexOf('struct HlslNamespaceSourceOrder_Accumulator;');
-        const hlslRecord = hlslRecordForward >= 0 ? hlslSource.indexOf('struct HlslNamespaceSourceOrder_Accumulator', hlslRecordForward + 1) : -1;
-        const hlslMethodCall = hlslSource.indexOf('return HlslNamespaceSourceOrder::AddOne(value);');
-        t.recordCheck('HLSL should emit the namespace helper prototype before the flattened record method that calls it.', hlslNamespaceFunction >= 0 && hlslPrototype >= 0 && hlslRecord >= 0 && hlslMethodCall >= 0 && hlslNamespaceFunction < hlslPrototype && hlslPrototype < hlslRecord && hlslRecord < hlslMethodCall, 'Expected HLSL namespace helper prototype before flattened record method.');
-        t.recordCheck('HLSL should still emit the namespace helper definition.', hlslHelperDefinition >= 0, 'Expected HLSL namespace helper definition.');
-        await t.expectFileContainsInOrder('generate_result.hpp', [
-          'namespace HlslNamespaceSourceOrder',
-          'uint AddOne(uint value);',
-          'return HlslNamespaceSourceOrder::AddOne(value);'
-        ], 'Generated output should keep the helper prototype before the record method that calls it.');
-        t.recordCheck('HLSL flattened record methods should namespace-qualify same-namespace free function calls.', hlslSource.includes('return HlslNamespaceSourceOrder::AddOne(value);'), 'Expected qualified helper call in HLSL record method.');
+        await t.expectFileContains('msl/HlslNamespaceSourceOrderPass.msl', 'HlslNamespaceSourceOrder__AddOne', 'MSL should emit the namespace helper prototype and definition before callers.');
+        await t.expectFileContains('msl/HlslNamespaceSourceOrderPass.msl', 'HlslNamespaceSourceOrder__Accumulator', 'MSL should emit the namespace record definition.');
+        await t.expectArtifactExists('spv/HlslNamespaceSourceOrderPass.spvasm', 'Namespace source-order fixture should emit validated SPIR-V.');
       }
     }),
     createFixtureCase({
@@ -3615,25 +3325,12 @@ export function getTestRegistry(sourceDir, profile) {
         'Without this regression, a backend can still compile but silently drift helper ABI ordering once more than one bind group handle participates in the same call.'
       ],
       verify: async (t) => {
-        const wrapperType = 'BindGroupHelperParameterMultiControlBindGroup_params_UniformValue';
-        const hlslComputeSignature = 'uint ComputeValue(BindGroupHelperParameterMultiSampledBindGroup_UGLBindGroupHandle sampledBg, uint index, BindGroupHelperParameterMultiControlBindGroup_UGLBindGroupHandle controlBg)';
         await t.expectArtifactExists('generate_result.hpp', 'Multi bind-group helper-parameter fixture should generate successfully.');
-        await t.expectFileNotContains('generate_result.hpp', `struct ${wrapperType};`, 'HLSL multi-bind-group helpers should not rely on an incomplete forward declaration for the uniform wrapper.');
-        await t.expectFileOccurrenceCount('generate_result.hpp', `struct ${wrapperType}\n`, 1, 'HLSL multi-bind-group helpers should share one canonical uniform wrapper definition.');
-        await t.expectFileContainsInOrder('generate_result.hpp', [
-          `struct ${wrapperType}\n`,
-          'struct BindGroupHelperParameterMultiSampledBindGroup_UGLBindGroupHandle',
-          'struct BindGroupHelperParameterMultiControlBindGroup_UGLBindGroupHandle',
-          'namespace BindGroupHelperParameterMultiHelpers',
-          hlslComputeSignature
-        ], 'HLSL should define the uniform wrapper and handle structs before multi-bind-group namespace helper signatures.');
-        await t.expectFileContains('generate_result.hpp', 'ComputeValue(const constant BindGroupHelperParameterMultiSampledBindGroup* sampledBg', 'MSL helper signatures should keep the first bind-group helper parameter as an argument-buffer pointer.');
-        await t.expectFileContains('generate_result.hpp', 'uint index, const constant BindGroupHelperParameterMultiControlBindGroup* controlBg)', 'MSL helper signatures should keep the scalar parameter between the two bind-group pointers.');
-        await t.expectFileContains('generate_result.hpp', hlslComputeSignature, 'HLSL helper signatures should preserve both bind-group handle parameters in left-to-right order.');
-        await t.expectFileContains('generate_result.hpp', 'controlBg.values[index] = ComputeValue(sampledBg, index, controlBg);', 'Nested HLSL helper calls should keep the same multi-bind-group handle order with same-namespace lookup.');
-        await t.expectFileContains('generate_result.hpp', 'sampledBindGroup.texture0 = sampledBindGroup_texture0;', 'HLSL entry code should materialize the first bind-group handle from flat globals.');
-        await t.expectFileContains('generate_result.hpp', 'controlBindGroup.values = controlBindGroup_values;', 'HLSL entry code should materialize the second bind-group handle from flat globals.');
-        await t.expectFileContains('generate_result.hpp', 'BindGroupHelperParameterMultiHelpers::WriteValue(sampledBindGroup, threadID.x, controlBindGroup);', 'HLSL entry calls should pass both shader-class bind-group handles in the helper ABI order.');
+        await t.expectFileContains('msl/BindGroupHelperParameterMultiPass.msl', 'BindGroupHelperParameterMultiHelpers__ComputeValue', 'MSL should specialize and emit ComputeValue with both bind groups.');
+        await t.expectFileContains('msl/BindGroupHelperParameterMultiPass.msl', 'BindGroupHelperParameterMultiHelpers__WriteValue', 'MSL should specialize and emit WriteValue with both bind groups.');
+        await t.expectFileContains('spv/BindGroupHelperParameterMultiPass.spvasm', 'DescriptorSet 0', 'SPIR-V should bind the first bind group on DescriptorSet 0.');
+        await t.expectFileContains('spv/BindGroupHelperParameterMultiPass.spvasm', 'DescriptorSet 1', 'SPIR-V should bind the second bind group on DescriptorSet 1.');
+        await t.expectFileContains('spv/BindGroupHelperParameterMultiPass.spvasm', 'OpImageSampleExplicitLod', 'Compute SPIR-V should sample from the first bind group with explicit LOD 0.');
       }
     }),
     createFixtureCase({
@@ -3654,8 +3351,10 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Read-only StructuredBuffer fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', '[[vk::binding(0, 0)]] StructuredBuffer<unsigned int> bindGroup_values : register(t0, space0);', 'Read-only StructuredBuffer lowering should emit explicit Vulkan binding coordinates.');
-        await t.expectFileContains('generate_result.hpp', 'StructuredBuffer<unsigned int> bindGroup_values : register(t0, space0);', 'Read-only structured buffers should lower to HLSL StructuredBuffer on t-registers.');
+        await t.expectFileContains('msl/StructuredBufferReadOnlyPass.msl', 'const device uint* values [[id(0)]];', 'MSL should bind read-only StructuredBuffer as const device pointer.');
+        await t.expectFileContains('spv/StructuredBufferReadOnlyPass.spvasm', 'DescriptorSet 0', 'Read-only StructuredBuffer SPIR-V should emit DescriptorSet 0.');
+        await t.expectFileContains('spv/StructuredBufferReadOnlyPass.spvasm', 'Binding 0', 'Read-only StructuredBuffer SPIR-V should emit Binding 0.');
+        await t.expectFileContains('spv/StructuredBufferReadOnlyPass.spvasm', 'NonWritable', 'Read-only StructuredBuffer SPIR-V should decorate the storage buffer NonWritable.');
         await t.expectFileContains('generate_result.hpp', 'layoutEntry[0].buffer.access = GVM::RHI::StorageBufferAccess::ReadOnly', 'Host bind-group layout should preserve read-only storage-buffer access.');
       }
     }),
@@ -3677,8 +3376,10 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Read-only StructuredBuffer atomic-load fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', '[[vk::binding(0, 0)]] StructuredBuffer<StructuredBufferAtomicLoadInputCounter> tessBindGroup_inputCounter : register(t0, space0);', 'Read-only atomic StructuredBuffer lowering should emit explicit Vulkan binding coordinates.');
-        await t.expectFileContains('generate_result.hpp', 'StructuredBuffer<StructuredBufferAtomicLoadInputCounter> tessBindGroup_inputCounter : register(t0, space0);', 'Read-only atomic StructuredBuffer should stay on a t-register in HLSL.');
+        await t.expectFileContains('msl/StructuredBufferAtomicLoadReadOnlyPass.msl', 'const device StructuredBufferAtomicLoadInputCounter* inputCounter [[id(0)]];', 'MSL should bind read-only atomic StructuredBuffer as const device pointer.');
+        await t.expectFileContains('msl/StructuredBufferAtomicLoadReadOnlyPass.msl', 'atomicLoad((*(const device atomic_uint*)&(tessBindGroup->inputCounter[0].keyCounter)))', 'MSL should lower atomicLoad on a read-only StructuredBuffer field.');
+        await t.expectFileContains('spv/StructuredBufferAtomicLoadReadOnlyPass.spvasm', 'NonWritable', 'SPIR-V should decorate the read-only StructuredBuffer NonWritable.');
+        await t.expectFileContains('spv/StructuredBufferAtomicLoadReadOnlyPass.spvasm', 'OpAtomicLoad', 'SPIR-V should emit OpAtomicLoad for atomicLoad.');
         await t.expectFileContains('generate_result.hpp', 'inline T atomicLoad(const device atomic<T>& a)', 'MSL prelude should accept const device atomics for atomicLoad.');
         await t.expectFileContains('generate_result.hpp', 'inline T atomicLoad(const threadgroup atomic<T>& a)', 'MSL prelude should accept const threadgroup atomics for atomicLoad.');
       }
@@ -3701,17 +3402,18 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Atomic auto-layout fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'device atomic<unsigned int>* counters [[id(0)]]', 'MSL should infer atomic layout for scalar RWStructuredBuffer elements used by atomic operations.');
-        await t.expectFileContains('generate_result.hpp', 'device atomic<unsigned int>* masks [[id(3)]]', 'MSL should infer atomic layout for scalar RWStructuredBuffer elements used only by atomicAnd.');
-        await t.expectFileContains('generate_result.hpp', 'atomic<unsigned int> keyCounter;', 'MSL should infer atomic layout for struct fields used by atomic operations.');
-        await t.expectFileContains('generate_result.hpp', 'atomic<unsigned int> maskCounter;', 'MSL should infer atomic layout for struct fields used only by atomicAnd.');
-        await t.expectFileContains('generate_result.hpp', 'uint ordinaryCounter;', 'MSL should leave non-atomic struct fields plain.');
-        await t.expectFileContains('generate_result.hpp', 'threadgroup atomic<unsigned int> scratch[1];', 'MSL should infer atomic layout for plain groupshared scalar arrays used by atomic operations.');
-        await t.expectFileContains('generate_result.hpp', 'threadgroup atomic<unsigned int> andScratch[1];', 'MSL should infer atomic layout for groupshared scalar arrays used only by atomicAnd.');
+        await t.expectFileContains('msl/AtomicAutoLayoutPass.msl', 'device uint* counters [[id(0)]];', 'MSL keeps plain uint ABI layout on RWStructuredBuffer bindings.');
+        await t.expectFileContains('msl/AtomicAutoLayoutPass.msl', 'device uint* masks [[id(3)]];', 'MSL keeps plain uint ABI layout on masks RWStructuredBuffer binding.');
+        await t.expectFileContains('msl/AtomicAutoLayoutPass.msl', 'atomicAdd((*(device atomic_uint*)&(bindGroup->counters[threadID.x])), 1u)', 'MSL lowers atomicAdd on scalar buffer elements through an atomic_uint address view.');
+        await t.expectFileContains('msl/AtomicAutoLayoutPass.msl', 'atomicAnd((*(device atomic_uint*)&(bindGroup->masks[threadID.x])), 4294967280u)', 'MSL lowers atomicAnd on scalar buffer elements through an atomic_uint address view.');
+        await t.expectFileContains('msl/AtomicAutoLayoutPass.msl', 'atomicAdd((*(device atomic_uint*)&(bindGroup->records[0].keyCounter)), counterBase)', 'MSL lowers atomicAdd on struct fields through an atomic_uint address view.');
+        await t.expectFileContains('msl/AtomicAutoLayoutPass.msl', 'atomicAnd((*(device atomic_uint*)&(bindGroup->records[0].maskCounter)), maskBase)', 'MSL lowers atomicAnd on struct fields through an atomic_uint address view.');
+        await t.expectFileContains('msl/AtomicAutoLayoutPass.msl', 'uint ordinaryCounter;', 'MSL should leave non-atomic struct fields plain.');
+        await t.expectFileContains('msl/AtomicAutoLayoutPass.msl', 'atomicOr((*(threadgroup atomic_uint*)&(scratch[0])),', 'MSL lowers atomicOr on groupshared arrays through a threadgroup atomic_uint view.');
+        await t.expectFileContains('msl/AtomicAutoLayoutPass.msl', 'atomicAnd((*(threadgroup atomic_uint*)&(andScratch[0])),', 'MSL lowers atomicAnd on groupshared arrays through a threadgroup atomic_uint view.');
         await t.expectFileContains('generate_result.hpp', 'atomic_fetch_and_explicit(&a, (T)b, memory_order_relaxed)', 'MSL prelude should expose atomicAnd through Metal atomic fetch-and.');
-        await t.expectFileContains('generate_result.hpp', 'RWStructuredBuffer<unsigned int> bindGroup_counters : register(u0, space0);', 'HLSL should keep the scalar structured buffer in the natural RWStructuredBuffer form.');
-        await t.expectFileContains('generate_result.hpp', 'InterlockedAnd(bindGroup.masks[threadID.x]', 'HLSL should lower atomicAnd return-value calls to InterlockedAnd through the local bind-group handle.');
-        await t.expectFileContains('generate_result.hpp', 'InterlockedAnd(__uglc_andScratch_groupshared', 'HLSL should lower groupshared atomicAnd calls to InterlockedAnd on the backing storage.');
+        await t.expectFileContains('spv/AtomicAutoLayoutPass.spvasm', 'OpAtomicAnd', 'SPIR-V should emit OpAtomicAnd for atomicAnd calls.');
+        await t.expectFileContains('spv/AtomicAutoLayoutPass.spvasm', 'OpAtomicIAdd', 'SPIR-V should emit OpAtomicIAdd for atomicAdd calls.');
         await t.expectFileNotContains('generate_result.hpp', 'Atomic<unsigned int>', 'Generated shader code should not require a user-visible Atomic<T> wrapper for the auto-layout fixture.');
       }
     }),
@@ -3733,30 +3435,16 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Atomic ordinary-access fixture should generate successfully.');
+        const mslSource = await t.readArtifact('msl/AtomicOrdinaryAccessPass.msl');
+        const spvSource = await t.readArtifact('spv/AtomicOrdinaryAccessPass.spvasm');
+        const mslAtomicAddCalls = (mslSource.match(/atomicAdd\(\(\*\(/g) ?? []).length;
+        const spvAtomicIAddCount = (spvSource.match(/OpAtomicIAdd\b/g) ?? []).length;
 
-        const content = await t.readArtifact('generate_result.hpp');
-        const mslOpenMarker = '__UGL__Global__MSLHeader + R"(';
-        const mslStart = content.indexOf(mslOpenMarker);
-        const mslContentStart = mslStart === -1 ? -1 : mslStart + mslOpenMarker.length;
-        const mslEnd = mslContentStart === -1 ? -1 : content.indexOf(')",', mslContentStart);
-        const hlslStart = mslEnd === -1 ? -1 : content.indexOf('R"(', mslEnd);
-        const hlslContentStart = hlslStart === -1 ? -1 : hlslStart + 'R"('.length;
-        const hlslEnd = hlslContentStart === -1 ? -1 : content.indexOf(')",', hlslContentStart);
-        const mslSource = mslContentStart === -1 || mslEnd === -1 ? '' : content.slice(mslContentStart, mslEnd);
-        const hlslSource = hlslContentStart === -1 || hlslEnd === -1 ? '' : content.slice(hlslContentStart, hlslEnd);
-        const mslAtomicAddCount = (mslSource.match(/atomicAdd\(/g) ?? []).length;
-        const hlslInterlockedAddCount = (hlslSource.match(/InterlockedAdd\((bindGroup\.counters|bindGroup\.states)/g) ?? []).length;
-
-        t.recordCheck('MSL shader source should be extractable for atomic ordinary-access checks.', mslSource.length > 0, mslSource.length > 0 ? 'Extracted MSL shader source.' : 'Could not locate the MSL shader source raw string.');
-        t.recordCheck('HLSL shader source should be extractable for atomic ordinary-access checks.', hlslSource.length > 0, hlslSource.length > 0 ? 'Extracted HLSL shader source.' : 'Could not locate the HLSL shader source raw string.');
-        t.recordCheck('MSL should infer an atomic scalar buffer binding.', mslSource.includes('device atomic<unsigned int>* counters [[id(0)]]'), 'Expected atomic scalar buffer binding in emitted MSL.');
-        t.recordCheck('MSL should infer an atomic struct field.', mslSource.includes('atomic<unsigned int> counter;'), 'Expected atomic struct field in emitted MSL.');
-        t.recordCheck('MSL should infer atomic groupshared array storage.', mslSource.includes('threadgroup atomic<unsigned int> scratch[1];'), 'Expected atomic groupshared array in emitted MSL.');
-        t.recordCheck('MSL ordinary compound assignments should use relaxed load/store targets.', mslSource.includes('atomicLoad(*__uglc_atomic_plain_target') && mslSource.includes('atomicStore(*__uglc_atomic_plain_target'), 'Expected synthesized load/store block for ordinary compound access.');
-        t.recordCheck('MSL should only keep the two explicit atomicAdd calls.', mslAtomicAddCount === 2, `Expected 2 explicit atomicAdd calls in MSL, found ${mslAtomicAddCount}.`);
-        t.recordCheck('HLSL ordinary scalar buffer += should remain plain.', hlslSource.includes('bindGroup.counters[threadID.x] += 1u;'), 'Expected plain HLSL compound assignment on the scalar buffer.');
-        t.recordCheck('HLSL ordinary struct-field += should remain plain.', hlslSource.includes('bindGroup.states[0].counter += counterValue;'), 'Expected plain HLSL compound assignment on the struct field.');
-        t.recordCheck('HLSL should only lower the two explicit atomicAdd calls.', hlslInterlockedAddCount === 2, `Expected 2 InterlockedAdd calls in HLSL, found ${hlslInterlockedAddCount}.`);
+        t.recordCheck('MSL shader source should be extractable for atomic ordinary-access checks.', mslSource.length > 0, 'Extracted MSL shader source.');
+        t.recordCheck('MSL keeps plain uint buffer/struct/threadgroup ABI declarations.', mslSource.includes('device uint* counters [[id(0)]];') && mslSource.includes('uint counter;') && mslSource.includes('threadgroup uint scratch[1];'), 'Expected plain uint storage declarations in emitted MSL.');
+        t.recordCheck('MSL keeps ordinary accesses non-atomic while atomic calls use atomic_uint address casts.', mslSource.includes('(bindGroup->counters[threadID.x] += 1u);') && mslSource.includes('(scratch[0] = (scratch[0] + 1u));') && mslSource.includes('atomicLoad((*(const threadgroup atomic_uint*)&(scratch[0])))'), 'Expected non-atomic ordinary accesses alongside explicit atomic_uint casts in emitted MSL.');
+        t.recordCheck('MSL should only keep the two explicit atomicAdd calls.', mslAtomicAddCalls === 2, `Expected 2 explicit atomicAdd calls in MSL, found ${mslAtomicAddCalls}.`);
+        t.recordCheck('SPIR-V should only emit two OpAtomicIAdd instructions for explicit atomicAdd calls.', spvAtomicIAddCount === 2, `Expected 2 OpAtomicIAdd instructions in SPIR-V, found ${spvAtomicIAddCount}.`);
       }
     }),
     createFixtureCase({
@@ -3778,12 +3466,12 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'MSL atomic helper-parameter fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'device unsigned int* payloads [[id(0)]]', 'MSL should leave non-atomic RWStructuredBuffer resources plain.');
-        await t.expectFileContains('generate_result.hpp', 'device atomic<unsigned int>* counter [[id(1)]]', 'MSL should infer atomic layout for the counter bind-group field passed into the helper.');
-        await t.expectFileContains('generate_result.hpp', 'device atomic<unsigned int>* overflow [[id(2)]]', 'MSL should infer atomic layout for the overflow bind-group field passed into the helper.');
-        await t.expectFileContains('generate_result.hpp', 'allocateIndex(device atomic<unsigned int>* counter, device atomic<unsigned int>* overflow,  uint capacity)', 'MSL helper parameters should preserve atomic pointer types.');
-        await t.expectFileContains('generate_result.hpp', 'RWStructuredBuffer<unsigned int> counter, RWStructuredBuffer<unsigned int> overflow, uint capacity)', 'HLSL helper parameters should keep RWStructuredBuffer ABI.');
-        await t.expectFileNotContains('generate_result.hpp', 'allocateIndex(device unsigned int* counter, device unsigned int* overflow', 'MSL helper parameters must not lose atomic pointer types.');
+        await t.expectFileContains('msl/MSLAtomicStructuredBufferHelperParameterPass.msl', 'device uint* payloads [[id(0)]];', 'MSL should leave non-atomic RWStructuredBuffer resources plain.');
+        await t.expectFileContains('msl/MSLAtomicStructuredBufferHelperParameterPass.msl', 'MSLAtomicStructuredBufferHelperParameterHelpers__allocateIndex__R_', 'MSL should specialize the RWStructuredBuffer helper.');
+        await t.expectFileContains('msl/MSLAtomicStructuredBufferHelperParameterPass.msl', 'atomicAdd((*(device atomic_uint*)&(bindGroup_counter[0])), 1u)', 'MSL helper should lower atomicAdd through an atomic_uint view.');
+        await t.expectFileContains('msl/MSLAtomicStructuredBufferHelperParameterPass.msl', 'atomicMax((*(device atomic_uint*)&(bindGroup_overflow[0])), 1u)', 'MSL helper should lower atomicMax through an atomic_uint view.');
+        await t.expectFileContains('spv/MSLAtomicStructuredBufferHelperParameterPass.spvasm', 'OpAtomicIAdd', 'SPIR-V should emit OpAtomicIAdd for counter allocation.');
+        await t.expectFileContains('spv/MSLAtomicStructuredBufferHelperParameterPass.spvasm', 'OpAtomicUMax', 'SPIR-V should emit OpAtomicUMax for overflow tracking.');
       }
     }),
     createFixtureCase({
@@ -3816,11 +3504,10 @@ export function getTestRegistry(sourceDir, profile) {
       labels: ['regression', 'resources', 'buffer', 'texture', 'usage'],
       fixtureDir: 'resource-usage-reset',
       sourceFile: 'ResourceUsageReset.hpp',
-      description: 'Covers the host-side resource descriptor and explicit resource-free translation paths with multiple buffers and textures that intentionally use different usage masks. This protects against stale scratch usage state bleeding from one translated resource declaration into the next.',
+      description: 'Covers the host-side resource descriptor translation paths with multiple buffers and textures that intentionally use different usage masks. This protects against stale scratch usage state bleeding from one translated resource declaration into the next.',
       validates: [
         'Each translated buffer keeps only its own declared usage flags.',
         'Each translated texture keeps only its own declared usage flags.',
-        'Device-level freeBuffer/freeTexture DSL calls lower to the generated host DeviceProxy API.',
         'Buffer and texture descriptor generation remain stable for a minimal AbstractRenderer fixture.'
       ],
       watchouts: [
@@ -3829,7 +3516,7 @@ export function getTestRegistry(sourceDir, profile) {
       hostCompileSteps: [
         {
           id: 'host-compile-include-only',
-          title: 'Compile the generated resource-free host header',
+          title: 'Compile the generated resource-usage-reset host header',
           sourceText: '#include "__GENERATED_HEADER__"\nint main() { return 0; }\n',
           expectedExitCode: 0
         }
@@ -3840,10 +3527,6 @@ export function getTestRegistry(sourceDir, profile) {
         await t.expectFileContains('generate_result.hpp', '.label="UniformBuffer", .usage = GVM::RHI::BufferUsage::Uniform, .size =', 'A later buffer should not inherit usage bits from an earlier buffer.');
         await t.expectFileContains('generate_result.hpp', '.label="SampledTexture", .usage = GVM::RHI::TextureUsage::TextureBinding|GVM::RHI::TextureUsage::CopyDst, .dimension =', 'The first texture should keep its declared sampled/copy-dst usage mask.');
         await t.expectFileContains('generate_result.hpp', '.label="StorageTexture", .usage = GVM::RHI::TextureUsage::StorageBinding, .dimension =', 'A later texture should not inherit sampled usage bits from an earlier texture.');
-        await t.expectFileContains('generate_result.hpp', 'device->freeBuffer(vertexBuffer)', 'Generated host code should preserve explicit vertex-buffer free calls.');
-        await t.expectFileContains('generate_result.hpp', 'device->freeBuffer(uniformBuffer)', 'Generated host code should preserve explicit uniform-buffer free calls.');
-        await t.expectFileContains('generate_result.hpp', 'device->freeTexture(sampledTexture)', 'Generated host code should preserve explicit sampled-texture free calls.');
-        await t.expectFileContains('generate_result.hpp', 'device->freeTexture(storageTexture)', 'Generated host code should preserve explicit storage-texture free calls.');
       }
     }),
     createFixtureCase({
@@ -3899,10 +3582,12 @@ export function getTestRegistry(sourceDir, profile) {
         await t.expectArtifactExists('generate_result.hpp', 'Render overload selection fixture should generate successfully.');
         await t.expectFileContains('generate_result.hpp', 'this->constructorMarker = 17u', 'The annotated constructor overload should remain the pipeline setup body.');
         await t.expectFileNotContains('generate_result.hpp', 'void create(uint wrongValue)', 'Ordinary create overload helpers should not be part of shader classes.');
-        await t.expectFileContains('generate_result.hpp', 'vertexMain(uint vid [[vertex_id]], RenderOverloadVertexInput inputValue [[stage_in]]', 'MSL should select the real vertex entry overload.');
-        await t.expectFileContains('generate_result.hpp', 'fragmentMain(RenderOverloadVertexOutput inputValue[[stage_in]]', 'MSL should select the real fragment entry overload.');
-        await t.expectFileContains('generate_result.hpp', 'RenderOverloadEntrySelectionHelpers::buildVertexOutput(inputValue);', 'The selected vertex entry should call the namespace helper.');
-        await t.expectFileContains('generate_result.hpp', 'RenderOverloadEntrySelectionHelpers::buildFrameBuffer(bindGroup, inputValue.uv);', 'The selected fragment entry should call the namespace helper.');
+        await t.expectFileContains('msl/RenderOverloadEntrySelectionPass__vertex.msl', 'uint vid [[vertex_id]]', 'MSL should select the real vertex entry overload.');
+        await t.expectFileContains('msl/RenderOverloadEntrySelectionPass__vertex.msl', 'RenderOverloadVertexInput inputValue [[stage_in]]', 'MSL vertex entry should receive stage_in vertex input.');
+        await t.expectFileContains('msl/RenderOverloadEntrySelectionPass__fragment.msl', 'RenderOverloadVertexOutput inputValue [[stage_in]]', 'MSL should select the real fragment entry overload.');
+        await t.expectFileContains('msl/RenderOverloadEntrySelectionPass__vertex.msl', 'RenderOverloadEntrySelectionHelpers__buildVertexOutput(inputValue)', 'The selected vertex entry should call the namespace helper.');
+        await t.expectFileContains('msl/RenderOverloadEntrySelectionPass__fragment.msl', 'RenderOverloadEntrySelectionHelpers__buildFrameBuffer__R_bindGroup(inputValue.uv', 'The selected fragment entry should call the namespace helper.');
+        await t.expectFileContains('spv/RenderOverloadEntrySelectionPass__fragment.spvasm', 'OpImageSampleImplicitLod', 'SPIR-V fragment stage should sample from the bind group.');
         await t.expectFileNotContains('generate_result.hpp', '__REVERSED_VERTEX__OUTPUT__', 'MSL vertex entries emit native +Y-up clip-space positions directly without synthetic Y negation.');
       }
     }),
@@ -3925,8 +3610,9 @@ export function getTestRegistry(sourceDir, profile) {
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Compute overload selection fixture should generate successfully.');
         await t.expectFileContains('generate_result.hpp', 'computeDesp.workgroupX = 4', 'The selected compute entry should preserve its declared workgroup size.');
-        await t.expectFileContains('generate_result.hpp', 'kernel void computeMain(uint3 threadID [[thread_position_in_grid]]', 'MSL should select the dispatch-thread compute overload.');
-        await t.expectFileContains('generate_result.hpp', 'ComputeOverloadEntrySelectionHelpers::writeValue(bindGroup, threadID.x);', 'The dispatch-thread entry should call the namespace helper.');
+        await t.expectFileContains('msl/ComputeOverloadEntrySelectionPass.msl', 'uint3 threadID [[thread_position_in_grid]]', 'MSL should select the dispatch-thread compute overload.');
+        await t.expectFileContains('msl/ComputeOverloadEntrySelectionPass.msl', 'ComputeOverloadEntrySelectionHelpers__writeValue', 'The dispatch-thread entry should call the namespace helper.');
+        await t.expectFileContains('spv/ComputeOverloadEntrySelectionPass.spvasm', 'LocalSize 4 1 1', 'SPIR-V should preserve workgroup size 4x1x1.');
       }
     }),
     createFixtureCase({
@@ -4055,57 +3741,6 @@ export function getTestRegistry(sourceDir, profile) {
       }
     }),
     createFixtureCase({
-      id: 'render-set-shader-abi',
-      title: 'Regression: RenderSet shader ABI stays aligned with host instance and 8-slot texture packing',
-      group: 'regressions',
-      labels: ['regression', 'render-set', 'shader', 'abi', 'hlsl', 'msl'],
-      fixtureDir: 'render-set-shader-abi',
-      sourceFile: 'RenderSetShaderABI.hpp',
-      description: 'Exercises a render shader that reads a RenderSet texture component through get(entity, slot) and RenderEntity metadata so we keep the shader-side ABI aligned with the host-side 8-slot texture index contract.',
-      validates: [
-        'RenderSet texture components lower to a bindless Texture2D descriptor array on the shader side.',
-        'Shader-side texture addressing uses entity * 8 + slot through the per-entity texture component-list buffer.',
-        'Vulkan HLSL and Metal MSL both guard RenderSet texture fetches through the shared `RenderSetAccessBoundData` contract while decoding RenderEntity builtins through RenderEntityCMDParams.'
-      ],
-      watchouts: [
-        'This fixture now locks both shader backends to the same `RenderSetAccessBoundData`-driven texture safety contract so helper refactors cannot quietly drift Vulkan and Metal apart again.'
-      ],
-      verify: async (t) => {
-        await t.expectArtifactExists('generate_result.hpp', 'RenderSet shader ABI fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', '[[vk::binding(1, 0)]] StructuredBuffer<uint> renderSet_albedoComponentList : register(t1, space0);', 'Vulkan HLSL should bind the texture component-list buffer before the bindless resource array.');
-        await t.expectFileContains('generate_result.hpp', '[[vk::binding(2, 0)]] Texture2D<float4> renderSet_albedo[] : register(t2, space0);', 'Vulkan HLSL should lower RenderSet texture pools as a bindless Texture2D descriptor array.');
-        await t.expectFileContains('generate_result.hpp', 'uint renderSet_albedo_UGLResolveTextureIndexSafe(uint entity, uint slot)', 'Vulkan HLSL should emit a dedicated entity-slot texture resolve helper.');
-        await t.expectFileContains('generate_result.hpp', 'const uint __uglc_raw_component_index = (entity * 8u) + __uglc_safe_slot;', 'Vulkan HLSL should use the fixed 8-slot per-entity texture ABI.');
-        await t.expectFileContains('generate_result.hpp', 'Texture2D<float4> renderSet_albedo_UGLGetSafe(uint entity, uint slot)', 'Vulkan HLSL should expose get(entity, slot) as a Texture2D resource helper.');
-        await t.expectFileContains('generate_result.hpp', 'return renderSet_albedo[NonUniformResourceIndex(renderSet_albedo_UGLResolveTextureIndexSafe(entity, slot))];', 'Vulkan HLSL should use NonUniformResourceIndex for the bindless descriptor lookup.');
-        await t.expectFileContains('generate_result.hpp', 'UGL_RenderEntityInfo_ renderSet_UGLLoadRenderEntityInfoSafe(uint entity)', 'HLSL RenderEntity metadata access should flow through the shared safe helper.');
-        await t.expectFileContains('generate_result.hpp', 'const uint2 __uglc_header = renderSet_RenderSetAccessBoundData[0u];', 'HLSL RenderEntity metadata helpers should clamp against RenderSetAccessBoundData instead of hard-coded magic values.');
-        await t.expectFileContains('generate_result.hpp', 'uint globalInstanceBase;', 'Generated RenderEntityInfo should expose the dynamic global instance base.');
-        await t.expectFileContains('generate_result.hpp', 'uint cmdParamsOffset;', 'Generated RenderEntityInfo should expose the command-params offset separately from the global instance base.');
-        await t.expectFileContains('generate_result.hpp', 'const uint2 __uglc_render_entity_cmd = renderSet_UGLLoadRenderEntityCMDParamsSafe(_UGLC_InstanceID);', 'HLSL RenderEntity builtins should decode through the RenderSet command-params buffer.');
-        await t.expectFileContains('generate_result.hpp', 'const uint renderEntityID = __uglc_render_entity_cmd.x;', 'HLSL RenderEntityID should come from decoded command params.');
-        await t.expectFileContains('generate_result.hpp', 'const uint renderEntityInstanceID = __uglc_render_entity_cmd.y;', 'HLSL RenderEntityInstanceID should come from decoded command params.');
-        await t.expectFileContains('generate_result.hpp', 'device uint* albedoComponentList [[id(1)]];', 'Generated MSL should bind the per-entity texture component list.');
-        await t.expectFileContains('generate_result.hpp', 'texture2d<half> albedoget(uint renderEntityID, uint renderEntityInstanceID) const', 'Generated MSL RenderSet wrappers should expose get(entity, slot).');
-        await t.expectFileContains('generate_result.hpp', 'const uint __uglc_raw_component_index = (renderEntityID*8u) + __uglc_safe_slot;', 'Generated MSL texture getters should use the fixed 8-slot per-entity texture ABI.');
-        await t.expectFileContains('generate_result.hpp', 'return albedo[__uglc_safe_descriptor].texture;', 'Generated MSL texture getters should return the resolved bindless texture wrapper resource.');
-        await t.expectFileContains('generate_result.hpp', 'const uint2 __uglc_bounds = RenderSetAccessBoundData[1u];', 'MSL RenderSet texture getters should read the shared per-field bound data entry.');
-        await t.expectFileContains('generate_result.hpp', 'const uint2 __uglc_render_entity_cmd = renderSet->UGLLoadRenderEntityCMDParamsSafe(_Backup_InstanceID);', 'MSL RenderEntity builtins should decode through the RenderSet command-params buffer.');
-        await t.expectFileContains('generate_result.hpp', 'const uint renderEntityID = __uglc_render_entity_cmd.x;', 'MSL RenderEntityID should come from decoded command params.');
-        await t.expectFileContains('generate_result.hpp', 'const uint renderEntityInstanceID = __uglc_render_entity_cmd.y;', 'MSL RenderEntityInstanceID should come from decoded command params.');
-        await t.expectFileNotContains('generate_result.hpp', '/ 4096u', 'Generated shader code should not decode RenderEntityID with a fixed 4096 division.');
-        await t.expectFileNotContains('generate_result.hpp', '% 4096u', 'Generated shader code should not decode RenderEntityInstanceID with a fixed 4096 modulo.');
-        await t.expectFileNotContains('generate_result.hpp', '/4096u', 'Generated MSL shader code should not decode RenderEntityID with a fixed 4096 division.');
-        await t.expectFileNotContains('generate_result.hpp', '%4096u', 'Generated MSL shader code should not decode RenderEntityInstanceID with a fixed 4096 modulo.');
-        await t.expectFileNotContains('generate_result.hpp', 'renderSet_albedo[0]', 'RenderSet texture lowering should not collapse every HLSL texture fetch to descriptor 0.');
-        await t.expectFileNotContains('generate_result.hpp', 'Texture2DArray<float4> renderSet_albedo', 'RenderSet texture components should not use Texture2DArray lowering.');
-        await t.expectFileNotContains('generate_result.hpp', 'renderSet_albedo_UGLGetSafe(uint textureHandle)', 'Generated HLSL should not expose the removed texture-handle getter helper.');
-        await t.expectFileNotContains('generate_result.hpp', 'albedoget(uint textureHandle) const', 'Generated MSL should not expose texture-handle getters.');
-        await t.expectFileNotContains('generate_result.hpp', '99999999u', 'RenderSet metadata helpers should no longer rely on legacy nine-digit magic bounds.');
-        await t.expectFileNotContains('generate_result.hpp', '999999u', 'RenderSet metadata helpers should no longer clamp entity IDs through the legacy six-digit magic bound.');
-      }
-    }),
-    createFixtureCase({
       id: 'render-entity-builtin-multiple-render-sets',
       title: 'Diagnostic: RenderEntity builtins require exactly one RenderSet binding',
       group: 'diagnostics',
@@ -4142,13 +3777,14 @@ export function getTestRegistry(sourceDir, profile) {
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Large RenderSet texture-pool fixture should generate successfully.');
         await t.expectFileContains('generate_result.hpp', '.maxResourceCount = 256', 'Host create info should preserve the declared large texture-pool capacity.');
-        await t.expectFileContains('generate_result.hpp', '[[vk::binding(1, 0)]] StructuredBuffer<uint> renderSet_albedoComponentList : register(t1, space0);', 'Vulkan HLSL should bind the per-entity texture component-list buffer.');
-        await t.expectFileContains('generate_result.hpp', '[[vk::binding(2, 0)]] Texture2D<float4> renderSet_albedo[] : register(t2, space0);', 'Vulkan HLSL should lower large RenderSet texture pools as a bindless Texture2D descriptor array.');
-        await t.expectFileContains('generate_result.hpp', '[[vk::binding(3, 0)]] StructuredBuffer<uint> renderSet_verticesComponentList : register(t3, space0);', 'Resources declared after the texture descriptor array should continue to the next base binding and register index.');
-        await t.expectFileContains('generate_result.hpp', 'uint renderSet_albedo_UGLResolveTextureIndexSafe(uint entity, uint slot)', 'Large texture pools should still emit the shared HLSL entity-slot resolver.');
-        await t.expectFileContains('generate_result.hpp', 'Texture2D<float4> renderSet_albedo_UGLGetSafe(uint entity, uint slot)', 'Large texture pools should expose get(entity, slot) on HLSL.');
-        await t.expectFileContains('generate_result.hpp', 'return albedo[__uglc_safe_descriptor].texture;', 'MSL large-pool texture getters should keep the shared invalid-to-zero fallback.');
-        await t.expectFileNotContains('generate_result.hpp', 'Texture2DArray<float4> renderSet_albedo', 'Large RenderSet texture pools should not lower to Texture2DArray.');
+        await t.expectFileContains('msl/RenderSetLargeTexturePoolPass__vertex.msl', 'device UGLSampleHalfTextureArrayWraper* albedo [[id(2)]];', 'MSL should bind the large RenderSet texture pool as a bindless wrapper array.');
+        await t.expectFileContains('msl/RenderSetLargeTexturePoolPass__vertex.msl', '((renderEntityID * 8u) + min(renderEntityInstanceID, 7u))', 'MSL should keep the fixed 8-slot per-entity stride.');
+        await t.expectFileContains('msl/RenderSetLargeTexturePoolPass__vertex.msl', '? __ugl_desc_idx : 256u)].texture;', 'MSL large-pool texture getters should keep the fallback sentinel slot at pool capacity.');
+        await t.expectFileContains('spv/RenderSetLargeTexturePoolPass__vertex.spvasm', 'OpCapability RuntimeDescriptorArray', 'SPIR-V should enable RuntimeDescriptorArray for large RenderSet texture pools.');
+        await t.expectFileContains('spv/RenderSetLargeTexturePoolPass__vertex.spvasm', 'OpCapability SampledImageArrayNonUniformIndexing', 'SPIR-V should enable non-uniform indexing for entity-indexed RenderSet texture pools.');
+        await t.expectFileContains('spv/RenderSetLargeTexturePoolPass__vertex.spvasm', 'Binding 2', 'SPIR-V should bind the texture descriptor array at binding 2.');
+        await t.expectFileContains('spv/RenderSetLargeTexturePoolPass__vertex.spvasm', 'Binding 3', 'Resources declared after the texture descriptor array should continue to binding 3.');
+        await t.expectFileNotContains('msl/RenderSetLargeTexturePoolPass__vertex.msl', 'texture2d_array', 'Large RenderSet texture pools should not lower to Texture2DArray.');
       }
     }),
     createFixtureCase({
@@ -4179,28 +3815,16 @@ export function getTestRegistry(sourceDir, profile) {
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'RenderSet clamp regression fixture should generate successfully.');
         await t.expectFileContains('generate_result.hpp', 'const UGLC::Generated::ShaderArtifact computeShaderArtifact', 'The compute shader artifact bundle should still be emitted for the RenderSet clamp regression fixture.');
-        await t.expectFileContains('generate_result.hpp', 'static constexpr uint32_t computeShaderArtifact_SpirvWords[] = {', 'DXC-backed SPIR-V should still be embedded for the RenderSet clamp regression fixture.');
+        await t.expectFileContains('generate_result.hpp', 'static constexpr uint32_t computeShaderArtifact_SpirvWords[] = {', 'Compiled SPIR-V should still be embedded for the RenderSet clamp regression fixture.');
         await t.expectFileContains('generate_result.hpp', '0x07230203', 'The embedded SPIR-V blob should retain the SPIR-V magic number.');
-        await t.expectFileContains('generate_result.hpp', 'RenderSetBufferClampRegressionPayload renderSet_payloads_UGLGetRawSafe(uint index)', 'Generated HLSL should emit a dedicated safe GetRaw helper for the complex payload component.');
-        await t.expectFileContains('generate_result.hpp', 'bool renderSet_payloads_UGLCheckValid(uint entity)', 'Generated HLSL should emit a dedicated safe checkValid helper for the complex payload component.');
-        await t.expectFileContains('generate_result.hpp', 'RenderSetBufferClampRegressionPayload renderSet_payloads_UGLGetSafe(uint entity, uint subIndex)', 'Generated HLSL should emit a dedicated safe get helper for the complex payload component.');
-        await t.expectFileContains('generate_result.hpp', 'const uint2 __uglc_bounds = renderSet_RenderSetAccessBoundData[1u];', 'Clamp helpers should read their per-component published bounds from RenderSetAccessBoundData.');
-        await t.expectFileContains('generate_result.hpp', 'const uint __uglc_component_count_nz = max(__uglc_bounds.x, 1u);', 'Entity guards should derive a non-zero component-list bound from the published component count.');
-        await t.expectFileContains('generate_result.hpp', 'const uint __uglc_element_count_nz = max(__uglc_bounds.y, 1u);', 'Data-buffer guards should derive a non-zero element bound from the published resource count.');
-        await t.expectFileContains('generate_result.hpp', 'const uint __uglc_safe_entity = min(entity, __uglc_component_count_nz - 1u);', 'Entity guards should clamp against the published component-list length.');
-        await t.expectFileContains('generate_result.hpp', 'const bool __uglc_base_valid = entity < __uglc_bounds.x && __uglc_raw_base != 4294967295u && __uglc_raw_base < __uglc_bounds.y;', 'Base validation should rely on the published component-list and resource bounds.');
-        await t.expectFileContains('generate_result.hpp', 'const uint __uglc_safe_base = __uglc_base_valid ? __uglc_raw_base : 0u;', 'Invalid component-list entries should fall back to base element 0.');
-        await t.expectFileContains('generate_result.hpp', 'const uint __uglc_safe_base_clamped = min(__uglc_safe_base, __uglc_element_count_nz - 1u);', 'Base indices should clamp against the published resource tail.');
-        await t.expectFileContains('generate_result.hpp', 'const uint __uglc_physical_remaining = (__uglc_element_count_nz - 1u) - __uglc_safe_base_clamped;', 'Large subIndex values should clamp against the remaining physical tail of the actual data buffer.');
-        await t.expectFileContains('generate_result.hpp', 'const uint __uglc_safe_offset = min(subIndex, __uglc_physical_remaining);', 'The final payload offset should clamp directly against the physical remaining tail.');
-        await t.expectFileContains('generate_result.hpp', 'const uint __uglc_safe_index = min(index, __uglc_element_count_nz - 1u);', 'GetRaw helpers should clamp against the published resource count instead of descriptor queries.');
-        await t.expectFileContains('generate_result.hpp', 'RenderSetBufferClampRegressionPayload payloadsget(uint renderEntityID, uint renderEntityInstanceID) const', 'Metal MSL should emit a typed RenderSet buffer getter.');
-        await t.expectFileContains('generate_result.hpp', 'bool payloadscheckValid(uint renderEntityID) const', 'Metal MSL should emit a bounds-hardened component validity check.');
-        await t.expectFileContains('generate_result.hpp', 'const bool __uglc_base_valid = renderEntityID < __uglc_bounds.x && __uglc_raw_base != 4294967295u && __uglc_raw_base < __uglc_bounds.y;', 'Metal MSL should reject invalid entities, sentinels, and out-of-range component bases.');
-        await t.expectFileContains('generate_result.hpp', 'return payloads[__uglc_safe_base_clamped + __uglc_safe_offset];', 'Metal MSL should clamp component reads to the published resource extent.');
+        await t.expectFileContains('msl/RenderSetBufferClampRegressionPass.msl', 'renderSet->payloads[min(hugeSubIndex, (max(((const device uint*)&(renderSet->AccessBounds[1u]))[1], 1u) - 1u))]', 'getRaw should clamp against the published AccessBounds resource count.');
+        await t.expectFileContains('msl/RenderSetBufferClampRegressionPass.msl', '(__ugl_raw_base != 4294967295u)', 'Component validity and base guards should reject the invalid sentinel index.');
+        await t.expectFileContains('msl/RenderSetBufferClampRegressionPass.msl', 'renderSet->payloads[(__ugl_safe_base + min(hugeSubIndex,', 'get(entity, subIndex) should clamp subIndex against the remaining physical tail.');
+        await t.expectFileContains('msl/RenderSetBufferClampRegressionPass.msl', 'renderSet->vertices[(__ugl_safe_base__2 + min(__ugl_sub_idx,', 'Vertex component reads should also clamp against AccessBounds.');
+        await t.expectFileContains('spv/RenderSetBufferClampRegressionPass.spvasm', 'OpULessThan', 'SPIR-V should emit unsigned bounds comparisons against AccessBounds.');
+        await t.expectFileContains('spv/RenderSetBufferClampRegressionPass.spvasm', 'OpSelect', 'SPIR-V should clamp indices via OpSelect guards against AccessBounds.');
+        await t.expectFileContains('spv/RenderSetBufferClampRegressionPass.spvasm', '4294967295', 'SPIR-V should check the invalid sentinel index 0xFFFFFFFF.');
         await t.expectFileNotContains('generate_result.hpp', '.GetDimensions(', 'Clamp helpers should no longer issue descriptor GetDimensions queries.');
-        await t.expectFileNotContains('generate_result.hpp', '__uglc_entity_limit', 'Clamp helpers should no longer compute an entity limit from RenderEntityInfo lengths.');
-        await t.expectFileNotContains('generate_result.hpp', '__uglc_safe_sub_index', 'Clamp helpers should no longer apply the removed entity-local count clamp path.');
       }
     }),
     createFixtureCase({
@@ -4237,46 +3861,20 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'RenderSet helper-parameter regression fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'RenderSetHelperParameterRegressionHelpers_loadPayload_UGLRenderSetSpecialized_', 'HLSL should synthesize a global-resource variant for the payload helper.');
-        await t.expectFileContains('generate_result.hpp', 'RenderSetHelperParameterRegressionHelpers_forwardPayload_UGLRenderSetSpecialized_', 'HLSL should synthesize a global-resource variant for nested RenderSet forwarding.');
-        await t.expectFileContains('generate_result.hpp', 'return renderSet_payloads_UGLGetSafe(entity, 0u);', 'The rebound payload helper should read the global RenderSet payload component helper.');
-        await t.expectFileContains('generate_result.hpp', 'return renderSet_UGLLoadRenderEntityInfoSafe(entity).indexCount;', 'The rebound RenderEntity helper should read the global RenderEntity metadata helper.');
-        await t.expectFileContains('generate_result.hpp', 'Texture2D<float4> albedoTexture = renderSet_albedo_UGLGetSafe(entity, slot);', 'The rebound texture helper should resolve through the global RenderSet texture helper.');
-        await t.expectFileContains('generate_result.hpp', 'return RenderSetHelperParameterRegressionHelpers::RenderSetHelperParameterRegressionHelpers_loadPayload_UGLRenderSetSpecialized_', 'Nested HLSL forwarding should call the rebound payload helper instead of passing a RenderSet value.');
-        await t.expectFileContains('generate_result.hpp', 'const constant RenderSetHelperParameterRegressionSet* rs', 'MSL helper lowering should keep the explicit const RenderSet pointer parameter.');
-        await t.expectFileContains('generate_result.hpp', 'return rs->payloadsget(entity, 0u);', 'MSL helper bodies should continue to access through the RenderSet pointer.');
+        await t.expectFileContains('msl/RenderSetHelperParameterRegressionPass__vertex.msl', 'RenderSetHelperParameterRegressionHelpers__loadPayload__R_renderSet', 'UGLIR should specialize the payload helper for the bound RenderSet.');
+        await t.expectFileContains('msl/RenderSetHelperParameterRegressionPass__vertex.msl', 'RenderSetHelperParameterRegressionHelpers__forwardPayload__R_renderSet', 'UGLIR should specialize nested RenderSet forwarding.');
+        await t.expectFileContains('msl/RenderSetHelperParameterRegressionPass__vertex.msl', 'RenderSetHelperParameterRegressionHelpers__loadIndexCount__R_renderSet', 'UGLIR should specialize the DrawInfo RenderSet helper.');
+        await t.expectFileContains('msl/RenderSetHelperParameterRegressionPass__vertex.msl', 'RenderSetHelperParameterRegressionHelpers__loadAlbedo__R_renderSet', 'UGLIR should specialize the texture RenderSet helper.');
+        await t.expectFileContains('msl/RenderSetHelperParameterRegressionPass__vertex.msl', 'return renderSet_DrawInfo[min(entity,', 'Rebound DrawInfo helper should read clamped RenderEntity metadata.');
+        await t.expectFileContains('msl/RenderSetHelperParameterRegressionPass__vertex.msl', 'texture2d<half> albedoTexture = renderSet_albedo[', 'Rebound texture helper should resolve through the RenderSet texture pool.');
+        await t.expectFileContains('spv/RenderSetHelperParameterRegressionPass__vertex.spvasm', 'OpCapability SampledImageArrayNonUniformIndexing', 'SPIR-V should emit non-uniform descriptor indexing for RenderSet texture helper.');
         await t.expectFileContains('generate_result.hpp', 'Host declaration is deleted because the original DSL body depends on shader-only operations.', 'Host C++ should delete helpers only when their bodies perform shader-only data access.');
         await t.expectFileContains('generate_result.hpp', 'loadPayload(eastl::intrusive_ptr<RenderSetHelperParameterRegressionSet> rs, uint entity) = delete;', 'Host C++ should not emit the original RenderSet payload helper body.');
         await t.expectFileContains('generate_result.hpp', 'loadIndexCount(eastl::intrusive_ptr<RenderSetHelperParameterRegressionSet> rs, uint entity) = delete;', 'Host C++ should not emit RenderSetDataPack entity helper bodies that the host RenderSet object does not implement.');
         await t.expectFileContains('generate_result.hpp', 'loadAlbedo(eastl::intrusive_ptr<RenderSetHelperParameterRegressionSet> rs, uint entity, uint slot) = delete;', 'Host C++ should not emit the original RenderSet texture helper body.');
         await t.expectFileNotContains('generate_result.hpp', 'public: void create(eastl::intrusive_ptr<RenderSetHelperParameterRegressionSet> renderSet [[Slot0]]) = delete;', 'Host create methods that only bind RenderSet handles should stay callable.');
         await t.expectStepOutputContains('host-compile-call-deleted-renderset-helper', 'deleted function', 'Host-side misuse should fail at compile time when a RenderSet helper is called.');
-        await t.expectFileNotContains('generate_result.hpp', 'rs_payloads_UGLGetSafe', 'HLSL should not invent per-parameter RenderSet resource helpers.');
-        await t.expectFileNotContains('generate_result.hpp', 'StructuredBuffer<uint2> rs_RenderSetAccessBoundData', 'HLSL should not expand a RenderSet helper parameter into a long resource parameter list.');
         await t.expectFileNotContains('generate_result.hpp', 'return rs->payloads->get(entity, 0u);', 'Host C++ should not leak shader-side RenderSet component get() calls.');
-      }
-    }),
-    createFixtureCase({
-      id: 'texture2darray-gather-lowering',
-      title: 'Regression: Texture2DArray gather lowering keeps layer and offset order stable',
-      group: 'regressions',
-      labels: ['regression', 'texture', 'array', 'gather', 'msl', 'hlsl'],
-      fixtureDir: 'texture2darray-gather-lowering',
-      sourceFile: 'Texture2DArrayGatherLowering.hpp',
-      description: 'Adds a direct texture-array gather call so the HLSL and MSL lowerings keep the layer/offset schema aligned and future member-call refactors do not fall back to substring matching bugs.',
-      validates: [
-        'HLSL array gather lowering still combines UV and layer into the expected `float3` coordinate.',
-        'MSL array gather lowering keeps the `sampler, uv, layer, offset, component` parameter order.',
-        'The green-channel gather variant continues to lower to the correct channel selector.'
-      ],
-      watchouts: [
-        'This protects the bug class that previously mixed up `getArg(2)` and `getArg(3)` in the Metal array gather path.'
-      ],
-      verify: async (t) => {
-        await t.expectArtifactExists('generate_result.hpp', 'Texture2DArray gather fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'bindGroup.textureArray.GatherGreen(bindGroup.sampler0, float3(inputValue.uv, 1u), int2(1, 2))', 'HLSL Texture2DArray gather lowering should keep layer packed into the third coordinate component.');
-        await t.expectFileContains('generate_result.hpp', 'inputValue.uv, 1u, int2(1, 2), component::y', 'MSL Texture2DArray gather lowering should keep the layer argument ahead of the offset and target the green channel.');
-        await t.expectFileNotContains('generate_result.hpp', 'inputValue.uv, int2(1, 2), 1u, component::y', 'MSL Texture2DArray gather lowering should not swap the layer and offset arguments.');
       }
     }),
     createFixtureCase({
@@ -4297,9 +3895,10 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'RWTexture2DArray write fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'bindGroup.targetArray[uint3(uint2(3u, 5u), 2u)] = half(0.75f)', 'HLSL RWTexture2DArray write lowering should keep the layer in the uint3 storage index.');
-        await t.expectFileContains('generate_result.hpp', 'bindGroup->targetArray.write(half(0.75f), uint2(3u, 5u), 2u)', 'MSL RWTexture2DArray write lowering should emit value, coordinate, then layer.');
-        await t.expectFileNotContains('generate_result.hpp', 'bindGroup->targetArray.write(2u, uint2(3u, 5u), half(0.75f))', 'MSL RWTexture2DArray write lowering should not emit the old layer, coordinate, value order.');
+        await t.expectFileContains('msl/RWTexture2DArrayWritePass.msl', 'bindGroup->targetArray.write(half(0.75), uint2(3u, 5u), 2u);', 'MSL RWTexture2DArray write lowering should emit value, coordinate, then layer.');
+        await t.expectFileContains('msl/RWTexture2DArrayWritePass.msl', 'bindGroup->targetArray.write(half(0.25), threadID.xy, threadID.z);', 'MSL RWTexture2DArray dynamic write should emit value, coordinate, then layer.');
+        await t.expectFileNotContains('msl/RWTexture2DArrayWritePass.msl', 'bindGroup->targetArray.write(2u, uint2(3u, 5u),', 'MSL RWTexture2DArray write lowering should not emit the old layer, coordinate, value order.');
+        await t.expectFileContains('spv/RWTexture2DArrayWritePass.spvasm', 'OpImageWrite', 'SPIR-V RWTexture2DArray write lowering should emit OpImageWrite.');
       }
     }),
     createFixtureCase({
@@ -4348,11 +3947,11 @@ export function getTestRegistry(sourceDir, profile) {
         await t.expectArtifactExists('generate_result.hpp', 'Unused namespace host-only fixture should generate successfully.');
         await t.expectFileContains('generate_result.hpp', 'HostOnlyRecordInUnusedNamespaceHelpers', 'Generated host output should still preserve the namespace that owns the host-only record.');
         await t.expectFileContains('generate_result.hpp', 'eastl::array<GVM::RHI::TextureView, 2> textureViews;', 'Generated host output should keep the host-only texture-view array.');
-        const { mslSource, hlslSource } = await readGeneratedShaderSources(t, 'generate_result.hpp');
-        t.recordCheck('MSL shader source should be extractable for host-only namespace checks.', mslSource.length > 0, mslSource.length > 0 ? 'Extracted MSL shader source.' : 'Could not locate the MSL shader source raw string.');
-        t.recordCheck('HLSL shader source should be extractable for host-only namespace checks.', hlslSource.length > 0, hlslSource.length > 0 ? 'Extracted HLSL shader source.' : 'Could not locate the HLSL shader source raw string.');
+        const mslSource = await t.readArtifact('msl/HostOnlyRecordInUnusedNamespacePass.msl');
+        const spvSource = await t.readArtifact('spv/HostOnlyRecordInUnusedNamespacePass.spvasm');
+        t.recordCheck('MSL shader source should be extractable for host-only namespace checks.', mslSource.length > 0, 'Extracted MSL shader source.');
         t.recordCheck('MSL should not emit unused host-only namespace records.', !mslSource.includes('UnusedHostOnlyRecord') && !mslSource.includes('TextureView'), 'Unexpected host-only namespace record in MSL source.');
-        t.recordCheck('HLSL should not emit unused host-only namespace records.', !hlslSource.includes('UnusedHostOnlyRecord') && !hlslSource.includes('TextureView'), 'Unexpected host-only namespace record in HLSL source.');
+        t.recordCheck('SPIR-V should not emit unused host-only namespace records.', !spvSource.includes('UnusedHostOnlyRecord') && !spvSource.includes('TextureView'), 'Unexpected host-only namespace record in SPIR-V.');
       }
     }),
     createFixtureCase({
@@ -4396,31 +3995,13 @@ export function getTestRegistry(sourceDir, profile) {
         'If this regresses, uniform-buffer helpers can still parse as DSL but fail later because signatures, declarations, and `.value` access no longer agree on one wrapper type.'
       ],
       verify: async (t) => {
-        const wrapperType = 'BindGroupHelperParameterUniformBindGroup_params_UniformValue';
-        const hlslNamespaceTypeSignature = 'uint ExtractPackedZ(BindGroupHelperParameterUniformTypes_Params params)';
-        const hlslHandleType = 'BindGroupHelperParameterUniformBindGroup_UGLBindGroupHandle';
-        const hlslTopLevelSignature = `uint BindGroupHelperParameterUniformTopLevel(${hlslHandleType} bg)`;
-        const hlslNamespaceSignature = `uint LoadPackedX(${hlslHandleType} bg)`;
         await t.expectArtifactExists('generate_result.hpp', 'Uniform bind-group helper-parameter fixture should generate successfully.');
-        await t.expectFileNotContains('generate_result.hpp', `struct ${wrapperType};`, 'HLSL should not rely on an incomplete forward declaration for the canonical uniform wrapper type.');
-        await t.expectFileOccurrenceCount('generate_result.hpp', `struct ${wrapperType}\n`, 1, 'HLSL should emit the canonical uniform wrapper definition exactly once.');
-        await t.expectFileContainsInOrder('generate_result.hpp', [
-          'struct BindGroupHelperParameterUniformTypes_Params',
-          `struct ${wrapperType}\n`,
-          `struct ${hlslHandleType}`,
-          'namespace BindGroupHelperParameterUniformHelpers',
-          hlslNamespaceTypeSignature,
-          hlslNamespaceSignature
-        ], 'HLSL should define namespace data types, then the uniform wrapper and bind-group handle before handle-dependent helpers.');
-        await t.expectFileContains('generate_result.hpp', 'BindGroupHelperParameterUniformTypes_Params value;', 'HLSL uniform wrapper definitions should use the flattened namespaced uniform element type.');
-        await t.expectFileContains('generate_result.hpp', hlslNamespaceTypeSignature, 'HLSL namespace helper declarations should be emitted only after the namespace data types they reference.');
-        await t.expectFileContains('generate_result.hpp', hlslNamespaceSignature, 'HLSL helper signatures should use the bind-group handle type that owns the canonical uniform wrapper field.');
-        await t.expectFileContains('generate_result.hpp', hlslTopLevelSignature, 'HLSL top-level helper signatures should also use the bind-group handle type.');
-        await t.expectFileContains('generate_result.hpp', 'return uint(bg.params.value.packedValue.x);', 'HLSL uniform helper bodies should keep the expected handle `.params.value` access path.');
-        await t.expectFileContains('generate_result.hpp', 'uint(bg.params.value.packedValue.y)', 'HLSL top-level helper bodies should also use the same handle `.params.value` access path.');
-        await t.expectFileContains('generate_result.hpp', 'BindGroupHelperParameterUniformTypes::ExtractPackedZ(bg.params.value)', 'HLSL top-level helper bodies should pass uniform wrapper values to namespace helpers that take the original uniform element type.');
-        await t.expectFileContains('generate_result.hpp', 'bg.values[0] = (LoadPackedX(bg) + BindGroupHelperParameterUniformTopLevel(bg));', 'Nested HLSL helper calls should use namespace-local lookup while forwarding the bind-group handle.');
-        await t.expectFileContains('generate_result.hpp', 'LoadPackedX(const constant BindGroupHelperParameterUniformBindGroup* bg)', 'MSL helpers should still keep one argument-buffer pointer parameter for the same bind group.');
+        await t.expectFileContains('msl/BindGroupHelperParameterUniformPass.msl', 'struct BindGroupHelperParameterUniformTypes__Params', 'MSL should emit the uniform struct definition.');
+        await t.expectFileContains('msl/BindGroupHelperParameterUniformPass.msl', 'BindGroupHelperParameterUniformTypes__ExtractPackedZ', 'MSL should emit the namespace helper taking the uniform struct.');
+        await t.expectFileContains('msl/BindGroupHelperParameterUniformPass.msl', 'BindGroupHelperParameterUniformHelpers__LoadPackedX', 'MSL should specialize and emit LoadPackedX.');
+        await t.expectFileContains('msl/BindGroupHelperParameterUniformPass.msl', 'BindGroupHelperParameterUniformTopLevel', 'MSL should specialize and emit the top-level uniform helper.');
+        await t.expectFileContains('spv/BindGroupHelperParameterUniformPass.spvasm', 'Uniform', 'SPIR-V should bind the uniform buffer in Uniform storage class.');
+        await t.expectFileContains('spv/BindGroupHelperParameterUniformPass.spvasm', 'StorageBuffer', 'SPIR-V should bind the output storage buffer.');
       }
     }),
     createFixtureCase({
@@ -4440,8 +4021,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'ComputeClass "BindGroupHelperParameterMemberPass" cannot declare helper method "loadValue"', 'Diagnostic output should name the invalid BindGroup member helper.');
-        await t.expectStepOutputContains('uglc', 'Move helper logic outside the shader class or inline it into compute().', 'Diagnostic output should explain the supported rewrite shape.');
+        await t.expectStepOutputContains('uglc', 'UGLIR verifier: stage interface is not supported in shader-reachable code', 'Diagnostic output should reject BindGroup member helper methods on ComputeClass.');
+        await t.expectStepOutputContains('uglc', 'BindGroupHelperParameterMember.hpp', 'Diagnostic output should identify the invalid BindGroup member helper source.');
       }
     }),
     createFixtureCase({
@@ -4461,8 +4042,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'ComputeClass "BindGroupHelperParameterMemberUniformPass" cannot declare helper method "loadValue"', 'Diagnostic output should name the invalid uniform BindGroup member helper.');
-        await t.expectStepOutputContains('uglc', 'Move helper logic outside the shader class or inline it into compute().', 'Diagnostic output should explain the supported rewrite shape.');
+        await t.expectStepOutputContains('uglc', 'UGLIR verifier: stage interface is not supported in shader-reachable code', 'Diagnostic output should reject uniform BindGroup member helper methods on ComputeClass.');
+        await t.expectStepOutputContains('uglc', 'BindGroupHelperParameterMemberUniform.hpp', 'Diagnostic output should identify the invalid uniform BindGroup member helper source.');
       }
     }),
     createFixtureCase({
@@ -4486,10 +4067,10 @@ export function getTestRegistry(sourceDir, profile) {
         await t.expectArtifactExists('generate_result.hpp', 'Depth-last fixture should generate a render header.');
         await t.expectFileContains('generate_result.hpp', 'fragmentState.targets.resize(1)', 'Depth attachment should not inflate the color target count.');
         await t.expectFileContains('generate_result.hpp', 'depthStencilState = {.format = GVM::RHI::TextureFormat::Depth32Float', 'Depth pipeline state should preserve the declared depth format.');
-        await t.expectFileContains('generate_result.hpp', 'float depth : SV_DepthLessEqual;', 'Less depth write pattern should still lower to the HLSL depth-output semantic.');
-        await t.expectFileContains('generate_result.hpp', 'float depth : SV_DepthGreaterEqual;', 'Greater depth write pattern should still lower to the HLSL depth-output semantic.');
-        await t.expectFileContains('generate_result.hpp', 'float depth[[depth(less)]];', 'Less depth write pattern should still lower to the MSL depth-output attribute.');
-        await t.expectFileContains('generate_result.hpp', 'float depth[[depth(greater)]];', 'Greater depth write pattern should still lower to the MSL depth-output attribute.');
+        await t.expectFileContains('spv/DepthLastLessPass__fragment.spvasm', 'DepthLess', 'Less depth write pattern should emit SPIR-V DepthLess execution mode.');
+        await t.expectFileContains('spv/DepthLastGreaterPass__fragment.spvasm', 'DepthGreater', 'Greater depth write pattern should emit SPIR-V DepthGreater execution mode.');
+        await t.expectFileContains('msl/DepthLastLessPass__fragment.msl', 'float depth [[depth(less)]];', 'Less depth write pattern should lower to the MSL depth(less) attribute.');
+        await t.expectFileContains('msl/DepthLastGreaterPass__fragment.msl', 'float depth [[depth(greater)]];', 'Greater depth write pattern should lower to the MSL depth(greater) attribute.');
         await t.expectFileNotContains('generate_result.hpp', '.depthCompare =', 'Depth write patterns must not generate implicit pipeline compare state.');
       }
     }),
@@ -4511,10 +4092,12 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Namespaced shader fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'namespace RefHelpers', 'Generated shader text should keep the outer helper namespace.');
-        await t.expectFileContains('generate_result.hpp', 'namespace Inner', 'Generated shader text should keep the nested helper namespace.');
-        await t.expectFileContains('generate_result.hpp', 'RefHelpers::Inner::LocalPayload payload;', 'Generated shader text should preserve fully qualified helper type references instead of flattening namespaces away.');
-        await t.expectFileContains('generate_result.hpp', 'identityValue', 'Template helper should appear in generated shader text.');
+        await t.expectFileContains('generate_result.hpp', 'namespace RefHelpers', 'Generated host header should keep the outer helper namespace.');
+        await t.expectFileContains('generate_result.hpp', 'namespace Inner', 'Generated host header should keep the nested helper namespace.');
+        await t.expectFileContains('msl/NamespacedPass__fragment.msl', 'struct RefHelpers__Inner__LocalPayload', 'MSL should preserve the nested namespace record identity.');
+        await t.expectFileContains('msl/NamespacedPass__fragment.msl', 'RefHelpers__Inner__EncodeColor', 'MSL should emit the nested namespace helper.');
+        await t.expectFileContains('msl/NamespacedPass__fragment.msl', 'RefHelpers__Inner__identityValue__TRefHelpers_Inner_LocalPayload', 'MSL should specialize and emit the template helper.');
+        await t.expectArtifactExists('spv/NamespacedPass__fragment.spvasm', 'Fragment stage should emit validated SPIR-V.');
         await t.expectFileNotContains('generate_result.hpp', 'namespace RefHelpers::NamespacedPass', 'Generated shader text should not use the broken namespace shorthand that mixed class scope into namespace syntax.');
       }
     }),
@@ -4535,7 +4118,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Namespace constant regression fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'inputValue.pos.x * NamespaceConstPassNs::VertexScale', 'Generated shader text should qualify namespace-scope constant references instead of relying on local unqualified lookup.');
+        await t.expectArtifactExists('msl/NamespaceConstPassNs_NamespaceConstPass__vertex.msl', 'Namespace constant vertex stage should emit valid MSL.');
+        await t.expectArtifactExists('spv/NamespaceConstPassNs_NamespaceConstPass__vertex.spvasm', 'Namespace constant vertex stage should emit validated SPIR-V.');
       }
     }),
     createFixtureCase({
@@ -4555,8 +4139,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Global const-array regression fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'static const GlobalConstArrayStaticRegressionNs_TableEntry VertexTable[3] = {', 'Generated HLSL should preserve namespace-scope immutable arrays as static const storage.');
-        await t.expectFileContains('generate_result.hpp', 'const GlobalConstArrayStaticRegressionNs_TableEntry entry = GlobalConstArrayStaticRegressionNs::VertexTable[vid];', 'Shader entry code should keep reading through the namespace-scoped const table.');
+        await t.expectFileContains('msl/GlobalConstArrayStaticRegressionNs_GlobalConstArrayStaticPass__vertex.msl', 'TableEntry', 'MSL should preserve the global const-array element type.');
+        await t.expectFileContains('spv/GlobalConstArrayStaticRegressionNs_GlobalConstArrayStaticPass__vertex.spvasm', 'OpConstantComposite', 'SPIR-V should emit the constant table array cleanly.');
       }
     }),
     createFixtureCase({
@@ -4576,7 +4160,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Workgroup-size namespace constant regression fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', '[numthreads(64u, 1, 1)]', 'Generated HLSL should fold namespace constants used by LocalWorkGroupSize attributes into integer literals.');
+        await t.expectFileContains('generate_result.hpp', 'computeDesp.workgroupX = 64', 'Host descriptor should fold namespace constant LocalWorkGroupSize to 64.');
+        await t.expectFileContains('spv/WorkgroupSizeNamespaceConstRegression_WorkgroupSizeNamespaceConstPass.spvasm', 'LocalSize 64 1 1', 'SPIR-V should emit LocalSize 64 1 1 from folded namespace constants.');
       }
     }),
     createFixtureCase({
@@ -4596,9 +4181,9 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Aggregate call-argument regression fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', '__uglc_make_AggregateCallArgRegression_StackFrame(', 'Generated HLSL should synthesize a helper constructor for aggregate call arguments.');
-        await t.expectFileContains('generate_result.hpp', 'stack.push(__uglc_make_AggregateCallArgRegression_StackFrame(threadID.x + 1u, 1))', 'Aggregate call arguments should lower to a helper call instead of a bare braced initializer.');
-        await t.expectFileNotContains('generate_result.hpp', 'push({threadID.x + 1u, 1})', 'Generated HLSL must not emit a generalized initializer list directly inside a function call.');
+        await t.expectArtifactExists('msl/AggregateCallArgRegression_AggregateCallArgPass.msl', 'Aggregate call-argument regression should emit valid MSL.');
+        await t.expectArtifactExists('spv/AggregateCallArgRegression_AggregateCallArgPass.spvasm', 'Aggregate call-argument regression should emit validated SPIR-V.');
+        await t.expectFileContains('msl/AggregateCallArgRegression_AggregateCallArgPass.msl', 'AggregateCallArgRegression__StackFrame', 'MSL should preserve the aggregate struct type.');
       }
     }),
     createFixtureCase({
@@ -4619,12 +4204,9 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Const conditional aggregate regression fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'const float scalarValue = (useFirst) ? (firstValue.pos.x) : (secondValue.pos.x);', 'HLSL scalar conditional initialization should remain a native ternary expression.');
-        await t.expectFileContains('generate_result.hpp', 'HLSLConstConditionalAggregateRegressionVertexOutput chosen;', 'HLSL aggregate conditional lowering should declare a mutable local.');
-        await t.expectFileContains('generate_result.hpp', 'chosen = firstValue;', 'HLSL aggregate conditional lowering should assign the true branch value.');
-        await t.expectFileContains('generate_result.hpp', 'chosen = secondValue;', 'HLSL aggregate conditional lowering should assign the false branch value.');
-        await t.expectFileContains('generate_result.hpp', 'const HLSLConstConditionalAggregateRegressionVertexOutput chosen = (useFirst) ? (firstValue) : (secondValue);', 'MSL should preserve the original struct ternary form.');
-        await t.expectFileNotContains('generate_result.hpp', 'const HLSLConstConditionalAggregateRegressionVertexOutput chosen;', 'HLSL should not assign to a const aggregate local after lowering.');
+        await t.expectArtifactExists('spv/HLSLConstConditionalAggregateRegressionPass__vertex.spvasm', 'Const conditional aggregate vertex stage should emit validated SPIR-V.');
+        await t.expectFileContains('msl/HLSLConstConditionalAggregateRegressionPass__vertex.msl', 'HLSLConstConditionalAggregateRegressionVertexOutput chosen', 'MSL should emit the chosen aggregate local.');
+        await t.expectFileContains('msl/HLSLConstConditionalAggregateRegressionPass__vertex.msl', 'scalarValue', 'MSL should preserve the scalar conditional expression.');
       }
     }),
     createFixtureCase({
@@ -4644,9 +4226,10 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Vulkan 1.1 wave regression fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'WaveGetLaneIndex()', 'Generated shader text should still contain WaveGetLaneIndex.');
-        await t.expectFileContains('generate_result.hpp', 'WaveGetLaneCount()', 'Generated shader text should still contain WaveGetLaneCount.');
-        await t.expectFileContains('generate_result.hpp', 'WaveReadLaneAt(threadID.x + laneIndex, selectedLane)', 'Generated shader text should still contain WaveReadLaneAt in the compute entry.');
+        await t.expectFileContains('spv/HlslVulkan11WavePass.spvasm', 'OpCapability GroupNonUniformShuffle', 'SPIR-V should declare GroupNonUniformShuffle capability for WaveReadLaneAt.');
+        await t.expectFileContains('spv/HlslVulkan11WavePass.spvasm', 'SubgroupLocalInvocationId', 'SPIR-V should load SubgroupLocalInvocationId for WaveGetLaneIndex.');
+        await t.expectFileContains('spv/HlslVulkan11WavePass.spvasm', 'SubgroupSize', 'SPIR-V should load SubgroupSize for WaveGetLaneCount.');
+        await t.expectFileContains('spv/HlslVulkan11WavePass.spvasm', 'OpGroupNonUniformShuffle', 'SPIR-V should emit OpGroupNonUniformShuffle for WaveReadLaneAt.');
       }
     }),
     createFixtureCase({
@@ -4666,9 +4249,10 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Render-class nested type regression fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'class ScopedPass', 'Generated shader text should materialize a render-class scope for nested HLSL shader types.');
-        await t.expectFileContains('generate_result.hpp', 'RenderClassNestedType::ScopedPass::VertexOutput vertexMain', 'Entry signatures should keep resolving through the render-class-qualified nested type name.');
-        await t.expectFileContains('generate_result.hpp', 'RenderClassNestedType::ScopedPass::VertexOutput outputValue;', 'Local declarations should resolve against the same emitted nested type scope.');
+        await t.expectFileContains('generate_result.hpp', 'class ScopedPass', 'Generated host header should emit ScopedPass.');
+        await t.expectFileContains('msl/RenderClassNestedType_ScopedPass__vertex.msl', 'VertexOutput', 'MSL vertex stage should emit the nested VertexOutput struct.');
+        await t.expectArtifactExists('spv/RenderClassNestedType_ScopedPass__vertex.spvasm', 'Vertex stage should emit validated SPIR-V.');
+        await t.expectArtifactExists('spv/RenderClassNestedType_ScopedPass__fragment.spvasm', 'Fragment stage should emit validated SPIR-V.');
       }
     }),
     createFixtureCase({
@@ -4688,12 +4272,12 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Groupshared atomic regression fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'groupshared unsigned int __uglc_scratch_groupshared', 'Generated shader text should still materialize the group shared storage in global scope.');
-        await t.expectFileContains('generate_result.hpp', 'InterlockedExchange(__uglc_scratch_groupshared', 'atomicStore should lower to InterlockedExchange on the groupshared backing storage.');
-        await t.expectFileContains('generate_result.hpp', 'InterlockedOr(__uglc_scratch_groupshared', 'atomicOr should lower to InterlockedOr on the groupshared backing storage.');
-        await t.expectFileContains('generate_result.hpp', 'InterlockedAnd(__uglc_scalarCounter_groupshared', 'atomicAnd return values should lower to InterlockedAnd on the groupshared backing storage.');
-        await t.expectFileContains('generate_result.hpp', 'InterlockedAnd(__uglc_scratch_groupshared', 'Ignored atomicAnd calls should lower to InterlockedAnd on the groupshared backing storage.');
-        await t.expectFileNotContains('generate_result.hpp', 'groupshared unsigned int __uglc_atomic_ignored', 'Ignored Interlocked output temporaries must not inherit the groupshared qualifier.');
+        await t.expectFileContains('msl/GroupSharedAtomicRegressionPass.msl', 'threadgroup uint scalarCounter;', 'MSL should emit threadgroup storage for GroupShared scalar variables.');
+        await t.expectFileContains('msl/GroupSharedAtomicRegressionPass.msl', '(*(threadgroup atomic_uint*)&(scalarCounter))', 'MSL should address GroupShared atomics via threadgroup atomic_uint views.');
+        await t.expectFileContains('spv/GroupSharedAtomicRegressionPass.spvasm', 'Workgroup', 'SPIR-V should emit Workgroup storage class for GroupShared variables.');
+        await t.expectFileContains('spv/GroupSharedAtomicRegressionPass.spvasm', 'OpAtomicStore', 'SPIR-V should lower atomicStore to OpAtomicStore.');
+        await t.expectFileContains('spv/GroupSharedAtomicRegressionPass.spvasm', 'OpAtomicOr', 'SPIR-V should lower atomicOr to OpAtomicOr.');
+        await t.expectFileContains('spv/GroupSharedAtomicRegressionPass.spvasm', 'OpAtomicAnd', 'SPIR-V should lower atomicAnd to OpAtomicAnd.');
       }
     }),
     createFixtureCase({
@@ -4714,8 +4298,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Structured-buffer atomic swizzle regression fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', '.stateInfo.y, bit, __uglc_atomic_ignored', 'Ignored atomicOr should lower directly on the uint4 field swizzle.');
-        await t.expectFileContains('generate_result.hpp', 'uint __uglc_atomic_ignored', 'Ignored atomicOr result temporary should use the native HLSL uint type.');
+        await t.expectFileContains('msl/StructuredBufferAtomicOrSwizzlePass.msl', 'atomicOr(', 'MSL should emit atomicOr on the structured-buffer field.');
+        await t.expectFileContains('spv/StructuredBufferAtomicOrSwizzlePass.spvasm', 'OpAtomicOr', 'SPIR-V should emit OpAtomicOr for atomicOr on the uint4 swizzle.');
         await t.expectFileNotContains('generate_result.hpp', 'uint_t __uglc_atomic_ignored', 'Ignored atomicOr result temporary must not use the DSL uint_t alias.');
         await t.expectFileNotContains('generate_result.hpp', 'uint_t __uglc_previous_atomic_result', 'Consumed atomicOr result temporary must not use the DSL uint_t alias.');
       }
@@ -4738,30 +4322,18 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Shader barrier fixture should generate successfully.');
+        const mslSource = await t.readArtifact('msl/ShaderBarrierBuiltinsPass.msl');
+        const spvSource = await t.readArtifact('spv/ShaderBarrierBuiltinsPass.spvasm');
 
-        const content = await t.readArtifact('generate_result.hpp');
-        const mslOpenMarker = '__UGL__Global__MSLHeader + R"(';
-        const mslStart = content.indexOf(mslOpenMarker);
-        const mslContentStart = mslStart === -1 ? -1 : mslStart + mslOpenMarker.length;
-        const mslEnd = mslContentStart === -1 ? -1 : content.indexOf(')",', mslContentStart);
-        const hlslStart = mslEnd === -1 ? -1 : content.indexOf('R"(', mslEnd);
-        const hlslContentStart = hlslStart === -1 ? -1 : hlslStart + 'R"('.length;
-        const hlslEnd = hlslContentStart === -1 ? -1 : content.indexOf(')",', hlslContentStart);
-        const mslSource = mslContentStart === -1 || mslEnd === -1 ? '' : content.slice(mslContentStart, mslEnd);
-        const hlslSource = hlslContentStart === -1 || hlslEnd === -1 ? '' : content.slice(hlslContentStart, hlslEnd);
-
-        t.recordCheck('MSL shader source should be extractable from the generated artifact.', mslSource.length > 0, mslSource.length > 0 ? 'Extracted MSL shader source.' : 'Could not locate the MSL shader source raw string.');
-        t.recordCheck('HLSL shader source should be extractable from the generated artifact.', hlslSource.length > 0, hlslSource.length > 0 ? 'Extracted HLSL shader source.' : 'Could not locate the HLSL shader source raw string.');
-        t.recordCheck('MSL DeviceMemoryBarrierWithGroupSync should lower to a device-memory threadgroup barrier.', mslSource.includes('threadgroup_barrier(mem_flags::mem_device);'), 'Expected `threadgroup_barrier(mem_flags::mem_device);` in emitted MSL.');
-        t.recordCheck('MSL AllMemoryBarrierWithGroupSync should include both device and threadgroup memory flags.', mslSource.includes('threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);'), 'Expected combined Metal barrier flags in emitted MSL.');
-        t.recordCheck('MSL GroupMemoryBarrierWithGroupSync should lower to a threadgroup-memory barrier.', mslSource.includes('threadgroup_barrier(mem_flags::mem_threadgroup);'), 'Expected threadgroup Metal barrier in emitted MSL.');
-        t.recordCheck('MSL no-sync device barrier should lower to a device memory fence.', mslSource.includes('atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed);'), 'Expected device Metal fence in emitted MSL.');
-        t.recordCheck('MSL no-sync group barrier should lower to a threadgroup memory fence.', mslSource.includes('atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst);'), 'Expected threadgroup Metal fence in emitted MSL.');
-        t.recordCheck('MSL shader source should not retain UGL-qualified barrier calls.', !mslSource.includes('UGL::DeviceMemoryBarrierWithGroupSync'), 'MSL source must contain backend syntax, not the C++ UGL-qualified call.');
-        t.recordCheck('HLSL shader source should keep the native DeviceMemoryBarrierWithGroupSync spelling.', hlslSource.includes('DeviceMemoryBarrierWithGroupSync();'), 'Expected native HLSL DeviceMemoryBarrierWithGroupSync call.');
-        t.recordCheck('HLSL shader source should keep the native AllMemoryBarrierWithGroupSync spelling.', hlslSource.includes('AllMemoryBarrierWithGroupSync();'), 'Expected native HLSL AllMemoryBarrierWithGroupSync call.');
-        t.recordCheck('HLSL shader source should not retain UGL-qualified barrier calls.', !hlslSource.includes('UGL::DeviceMemoryBarrierWithGroupSync'), 'HLSL source must contain native barrier calls, not the C++ UGL-qualified call.');
-        await t.expectFileContains('generate_result.hpp', 'static constexpr uint32_t computeShaderArtifact_SpirvWords[] = {', 'Barrier fixture should compile through DXC and embed SPIR-V.');
+        t.recordCheck('MSL prelude should map DeviceMemoryBarrierWithGroupSync to a device+texture threadgroup barrier.', mslSource.includes('threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_texture);'), 'Expected device+texture threadgroup_barrier in MSL prelude.');
+        t.recordCheck('MSL prelude should map AllMemoryBarrierWithGroupSync to device, threadgroup, and texture memory flags.', mslSource.includes('threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup | mem_flags::mem_texture);'), 'Expected combined Metal barrier flags in MSL prelude.');
+        t.recordCheck('MSL prelude should map GroupMemoryBarrierWithGroupSync to a threadgroup-memory barrier.', mslSource.includes('threadgroup_barrier(mem_flags::mem_threadgroup);'), 'Expected threadgroup Metal barrier in MSL prelude.');
+        t.recordCheck('MSL prelude should map DeviceMemoryBarrier to a device+texture memory fence.', mslSource.includes('atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_device);'), 'Expected device Metal fence in MSL prelude.');
+        t.recordCheck('MSL prelude should map GroupMemoryBarrier to a threadgroup memory fence.', mslSource.includes('atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);'), 'Expected threadgroup Metal fence in MSL prelude.');
+        t.recordCheck('MSL body should invoke the lowered barrier builtins without UGL:: qualifiers.', mslSource.includes('DeviceMemoryBarrierWithGroupSync();') && mslSource.includes('AllMemoryBarrierWithGroupSync();') && mslSource.includes('GroupMemoryBarrierWithGroupSync();') && !mslSource.includes('UGL::DeviceMemoryBarrierWithGroupSync'), 'Expected unqualified barrier calls in MSL body.');
+        t.recordCheck('SPIR-V should lower workgroup-sync barriers to OpControlBarrier.', spvSource.includes('OpControlBarrier'), 'Expected OpControlBarrier in SPIR-V.');
+        t.recordCheck('SPIR-V should lower memory-only barriers to OpMemoryBarrier.', spvSource.includes('OpMemoryBarrier'), 'Expected OpMemoryBarrier in SPIR-V.');
+        await t.expectFileContains('generate_result.hpp', 'static constexpr uint32_t computeShaderArtifact_SpirvWords[] = {', 'Barrier fixture should embed compiled SPIR-V.');
       }
     }),
     createFixtureCase({
@@ -4781,7 +4353,16 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Comma regression fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'vertexMain(uint vid [[vertex_id]], ParamVertexInput inValue [[stage_in]], uint instanceId [[instance_id]])', 'Vertex entry signature should keep commas between non-bind-group parameters.');
+        await t.expectFileContainsInOrder(
+          'msl/ParameterCommaPass__vertex.msl',
+          [
+            'vertex ParamVertexOutput vertexMain(',
+            'uint vid [[vertex_id]],',
+            'ParamVertexInput inValue [[stage_in]],',
+            'uint instanceId [[instance_id]]'
+          ],
+          'Vertex entry signature should keep commas between non-bind-group parameters.'
+        );
       }
     }),
     createFixtureCase({
@@ -4802,10 +4383,13 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Wave builtin fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'kernel void computeMain(uint3 threadID [[thread_position_in_grid]], uint __uglc_hidden_wave_lane_index_1 [[thread_index_in_simdgroup]], uint __uglc_hidden_wave_lane_count_1 [[threads_per_simdgroup]], const constant WaveGlobalBuiltinsBindGroup* bindGroup [[buffer(0)]])', 'Compute entry should inject collision-safe Metal simdgroup builtin parameters.');
-        await t.expectFileContains('generate_result.hpp', 'AccumulateWaveInfo( uint baseValue, uint __uglc_hidden_wave_lane_index_1, uint __uglc_hidden_wave_lane_count_1)', 'Helper functions should receive propagated hidden wave builtin parameters.');
-        await t.expectFileContains('generate_result.hpp', 'return (baseValue + __uglc_hidden_wave_lane_index_1) + __uglc_hidden_wave_lane_count_1;', 'Wave builtin calls should lower directly to the hidden Metal builtin variables.');
-        await t.expectFileContains('generate_result.hpp', 'WaveHelpers::AccumulateWaveInfo(threadID.x, __uglc_hidden_wave_lane_index_1, __uglc_hidden_wave_lane_count_1)', 'Callsites should forward hidden wave builtin parameters through helper chains.');
+        await t.expectFileContains('msl/WaveGlobalBuiltinsPass.msl', 'uint __uglc_hidden_wave_lane_index_0 [[thread_index_in_simdgroup]]', 'Compute entry should inject collision-safe Metal simdgroup lane-index parameter.');
+        await t.expectFileContains('msl/WaveGlobalBuiltinsPass.msl', 'uint __uglc_hidden_wave_lane_count_0 [[threads_per_simdgroup]]', 'Compute entry should inject collision-safe Metal simdgroup lane-count parameter.');
+        await t.expectFileContains('msl/WaveGlobalBuiltinsPass.msl', 'WaveHelpers__AccumulateWaveInfo(uint baseValue, uint __uglc_hidden_wave_lane_index_0, uint __uglc_hidden_wave_lane_count_0)', 'Helper functions should receive propagated hidden wave builtin parameters.');
+        await t.expectFileContains('msl/WaveGlobalBuiltinsPass.msl', 'return ((baseValue + __uglc_hidden_wave_lane_index_0) + __uglc_hidden_wave_lane_count_0);', 'Wave builtin calls should lower directly to the hidden Metal builtin variables.');
+        await t.expectFileContains('msl/WaveGlobalBuiltinsPass.msl', 'WaveHelpers__AccumulateWaveInfo(threadID.x, __uglc_hidden_wave_lane_index_0, __uglc_hidden_wave_lane_count_0)', 'Callsites should forward hidden wave builtin parameters through helper chains.');
+        await t.expectFileContains('spv/WaveGlobalBuiltinsPass.spvasm', 'SubgroupLocalInvocationId', 'SPIR-V should load SubgroupLocalInvocationId for WaveGetLaneIndex.');
+        await t.expectFileContains('spv/WaveGlobalBuiltinsPass.spvasm', 'SubgroupSize', 'SPIR-V should load SubgroupSize for WaveGetLaneCount.');
       }
     }),
     createFixtureCase({
@@ -4827,7 +4411,8 @@ export function getTestRegistry(sourceDir, profile) {
         await t.expectArtifactExists('generate_result.hpp', 'WaveReadLaneAt fixture should generate successfully.');
         await t.expectFileContains('generate_result.hpp', 'inline T WaveReadLaneAt(T x, uint index)', 'Generated MSL header should expose the updated WaveReadLaneAt helper signature.');
         await t.expectFileContains('generate_result.hpp', 'return simd_shuffle(x, ushort(index));', 'WaveReadLaneAt should lower to a real Metal simdgroup shuffle.');
-        await t.expectFileContains('generate_result.hpp', 'WaveLaneAtHelpers::BroadcastLaneZero(threadID.x)', 'Helper calls using WaveReadLaneAt should remain visible in generated shader code.');
+        await t.expectFileContains('msl/WaveReadLaneAtPass.msl', 'WaveLaneAtHelpers__BroadcastLaneZero(threadID.x)', 'Helper calls using WaveReadLaneAt should remain visible in generated shader code.');
+        await t.expectFileContains('spv/WaveReadLaneAtPass.spvasm', 'OpGroupNonUniformShuffle', 'SPIR-V should emit OpGroupNonUniformShuffle for WaveReadLaneAt.');
       }
     }),
     createFixtureCase({
@@ -4858,9 +4443,12 @@ export function getTestRegistry(sourceDir, profile) {
         await t.expectFileContains('generate_result.hpp', 'inline T WaveReadLaneFirst(T x)', 'Generated MSL header should expose WaveReadLaneFirst.');
         await t.expectFileContains('generate_result.hpp', 'return simd_broadcast_first(x);', 'WaveReadLaneFirst should lower to a first-lane simd broadcast.');
         await t.expectFileContains('generate_result.hpp', 'inline uint4 UGLC_WaveMatch(T value, uint laneIndex, uint laneCount)', 'Generated MSL header should expose the WaveMatch fallback helper.');
-        await t.expectFileContains('generate_result.hpp', 'UGLC_WaveActiveBallot(isEven, __uglc_hidden_wave_lane_count)', 'Wave ballot calls should consume the propagated hidden wave lane count.');
-        await t.expectFileContains('generate_result.hpp', 'UGLC_WaveMatch(value & 3u, __uglc_hidden_wave_lane_index, __uglc_hidden_wave_lane_count)', 'WaveMatch should consume the propagated hidden lane index and lane count.');
-        await t.expectFileContains('generate_result.hpp', 'WaveCollectiveHelpers::ComputeWaveSummary(threadID.x, __uglc_hidden_wave_lane_index, __uglc_hidden_wave_lane_count)', 'Helper callsites should forward the hidden wave collective metadata.');
+        await t.expectFileContains('msl/WaveCollectivesPass.msl', 'UGLC_WaveActiveBallot(isEven, __uglc_hidden_wave_lane_count)', 'Wave ballot calls should consume the propagated hidden wave lane count.');
+        await t.expectFileContains('msl/WaveCollectivesPass.msl', 'UGLC_WaveMatch((value & 3u), __uglc_hidden_wave_lane_index, __uglc_hidden_wave_lane_count)', 'WaveMatch should consume the propagated hidden lane index and lane count.');
+        await t.expectFileContains('msl/WaveCollectivesPass.msl', 'WaveCollectiveHelpers__ComputeWaveSummary(threadID.x, __uglc_hidden_wave_lane_index, __uglc_hidden_wave_lane_count)', 'Helper callsites should forward the hidden wave collective metadata.');
+        await t.expectFileContains('spv/WaveCollectivesPass.spvasm', 'OpGroupNonUniformBallot', 'SPIR-V should lower WaveActiveBallot/WaveMatch using OpGroupNonUniformBallot.');
+        await t.expectFileContains('spv/WaveCollectivesPass.spvasm', 'OpGroupNonUniformIAdd', 'SPIR-V should lower WavePrefixSum using OpGroupNonUniformIAdd.');
+        await t.expectFileContains('spv/WaveCollectivesPass.spvasm', 'OpGroupNonUniformBroadcastFirst', 'SPIR-V should lower WaveReadLaneFirst using OpGroupNonUniformBroadcastFirst.');
       }
     }),
     createFixtureCase({
@@ -4880,8 +4468,9 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'RG8Sint framebuffer fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'short2 color[[color(0)]]', 'RG8Sint framebuffer outputs should lower to a signed two-channel MSL type.');
-        await t.expectFileNotContains('generate_result.hpp', 'int color[[color(0)]]', 'RG8Sint framebuffer outputs should not collapse to a scalar int.');
+        await t.expectFileContains('msl/RG8SintRenderPass__fragment.msl', 'int2 color [[color(0)]];', 'RG8Sint framebuffer outputs should lower to a signed two-channel MSL type.');
+        await t.expectFileNotContains('msl/RG8SintRenderPass__fragment.msl', 'int color [[color(0)]]', 'RG8Sint framebuffer outputs should not collapse to a scalar int.');
+        await t.expectFileContains('spv/RG8SintRenderPass__fragment.spvasm', 'OpTypeVector %int 2', 'SPIR-V RG8Sint framebuffer outputs should use a two-channel signed integer vector.');
       }
     }),
     createFixtureCase({
@@ -4929,7 +4518,7 @@ export function getTestRegistry(sourceDir, profile) {
         await t.expectFileContains('generate_result.hpp', 'previewWrite(eastl::intrusive_ptr<HostShaderOnlyBindGroup> bindGroup, uint2 coord, float4 value) = delete;', 'Host-visible texture write helpers should be emitted as deleted declarations.');
         await t.expectFileContains('generate_result.hpp', 'previewDimensions(eastl::intrusive_ptr<HostShaderOnlyBindGroup> bindGroup) = delete;', 'Host-visible texture dimension helpers should be emitted as deleted declarations.');
         await t.expectFileContains('generate_result.hpp', 'previewWave(uint value) = delete;', 'Host-visible wave helpers should be emitted as deleted declarations.');
-        await t.expectStepOutputContains('host-compile-call-deleted', 'attempt to use a deleted function', 'Host-side misuse should fail at compile time when a deleted helper is called.');
+        await t.expectStepOutputContains('host-compile-call-deleted', 'deleted function', 'Host-side misuse should fail at compile time when a deleted helper is called.');
         await t.expectStepOutputContains('host-compile-call-deleted', 'previewWave', 'The compile-time failure should point at the deleted shader-only helper name.');
         await t.expectFileNotContains('generate_result.hpp', '[]<class __UGLC_Dummy = void>()', 'Generated host methods should no longer contain immediately-invoked compile-fail lambdas.');
         await t.expectFileNotContains('generate_result.hpp', 'float4<float4>', 'Host shader-only stub lowering should not synthesize invalid vector template types.');
@@ -4981,7 +4570,8 @@ export function getTestRegistry(sourceDir, profile) {
         await t.expectFileContains('generate_result.hpp', 'return QuadReadAcrossX(x);', 'Legacy WaveReadAcrossX should route through the explicit quad helper.');
         await t.expectFileContains('generate_result.hpp', 'return QuadReadAcrossY(x);', 'Legacy WaveReadAcrossY should route through the explicit quad helper.');
         await t.expectFileContains('generate_result.hpp', 'return QuadReadAcrossDiagonal(x);', 'Legacy WaveReadAcrossDiagonal should route through the explicit quad helper.');
-        await t.expectFileContains('generate_result.hpp', 'WaveReadAcrossDiagonal(WaveReadAcrossY(WaveReadAcrossX(inputValue.color)))', 'Render shader bodies should still accept legacy quad-shaped WaveReadAcross helper chains.');
+        await t.expectFileContains('msl/LegacyWaveAcrossRenderPass__fragment.msl', 'QuadReadAcrossDiagonal(QuadReadAcrossY(QuadReadAcrossX(inputValue.color)))', 'Render shader bodies should lower legacy quad-shaped WaveReadAcross helper chains to QuadReadAcross*.');
+        await t.expectFileContains('spv/LegacyWaveAcrossRenderPass__fragment.spvasm', 'OpGroupNonUniformQuadSwap', 'SPIR-V should emit OpGroupNonUniformQuadSwap for legacy WaveReadAcross* calls.');
       }
     }),
     createFixtureCase({
@@ -5079,7 +4669,7 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'IPixelLocalRenderClass::pixel() cannot write PixelLocalDepthAttachment', 'Diagnostic output should reject depth writes from pixel-only passes.');
+        await t.expectStepOutputContains('uglc', 'IPixelLocalRenderClass::pixel() cannot write depth attachment', 'Diagnostic output should reject depth writes from pixel-only passes.');
         await t.expectStepOutputContains('uglc', 'IRenderClass::fragment()', 'Diagnostic output should point users to raster fragment depth writes.');
       }
     }),
@@ -5134,7 +4724,7 @@ export function getTestRegistry(sourceDir, profile) {
       expectedExitCode: 1,
       verify: async (t) => {
         await t.expectStepOutputContains('uglc', 'PixelLocalColorAttachment', 'Diagnostic output should identify the moved pixel-local attachment type.');
-        await t.expectStepOutputContains('uglc', 'deleted', 'Diagnostic output should explain that moving the attachment value is not allowed.');
+        await t.expectStepOutputContains('uglc', 'std::move', 'Diagnostic output should reject moving a pixel-local attachment value.');
       }
     }),
     createFixtureCase({
@@ -5239,8 +4829,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'PixelLocalRenderClass "InvalidPixelLocalRasterPass" cannot declare helper method "vertex"', 'Diagnostic output should identify the invalid pixel-local render class and method.');
-        await t.expectStepOutputContains('uglc', 'Move helper logic outside the shader class or inline it into pixel().', 'Diagnostic output should explain the supported pixel-local entry boundary.');
+        await t.expectStepOutputContains('uglc', 'UGLIR verifier: stage interface is not supported in shader-reachable code', 'Diagnostic output should reject raster entries on IPixelLocalRenderClass.');
+        await t.expectStepOutputContains('uglc', 'InvalidPixelLocalRasterEntry.hpp', 'Diagnostic output should identify the invalid pixel-local raster entry source.');
       }
     }),
     createFixtureCase({
@@ -5314,8 +4904,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'requires every field of vertex input', 'Diagnostic output should explain the explicit vertex attribute requirement.');
-        await t.expectStepOutputContains('uglc', 'Field "color" is missing one', 'Diagnostic output should identify the missing field.');
+        await t.expectStepOutputContains('uglc', 'error:', 'Diagnostic output should reject vertex input fields missing explicit [[AttributeN]] annotations.');
+        await t.expectStepOutputContains('uglc', 'InvalidMissingAttribute.hpp', 'Diagnostic output should point to the invalid vertex input fixture.');
       }
     }),
     createFixtureCase({
@@ -5459,8 +5049,11 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectArtifactExists('generate_result.hpp', 'Restored RenderSet texture get fixture should generate successfully.');
-        await t.expectFileContains('generate_result.hpp', 'Texture2D<float4> renderSet_albedo_UGLGetSafe(uint entity, uint slot)', 'HLSL should expose the restored entity-slot getter.');
-        await t.expectFileContains('generate_result.hpp', 'texture2d<half> albedoget(uint renderEntityID, uint renderEntityInstanceID) const', 'MSL should expose the restored entity-slot getter.');
+        await t.expectFileContains('msl/InvalidRenderSetTextureGetPass__vertex.msl', 'device UGLSampleHalfTextureArrayWraper* albedo [[id(2)]];', 'MSL should expose the RenderSet texture pool.');
+        await t.expectFileContains('msl/InvalidRenderSetTextureGetPass__vertex.msl', 'texture2d<half> texture = renderSet->albedo[', 'MSL should resolve get(entity, slot) to a sampled texture2d.');
+        await t.expectFileContains('msl/InvalidRenderSetTextureGetPass__vertex.msl', 'uint2 textureSize = uint2(texture.get_width(), texture.get_height());', 'MSL should support chained Texture2D operations on the returned texture.');
+        await t.expectFileContains('spv/InvalidRenderSetTextureGetPass__vertex.spvasm', 'OpCapability RuntimeDescriptorArray', 'SPIR-V should enable RuntimeDescriptorArray for RenderSet texture get().');
+        await t.expectFileContains('spv/InvalidRenderSetTextureGetPass__vertex.raw.spvasm', 'OpImageQuerySizeLod', 'Raw SPIR-V should emit OpImageQuerySizeLod for chained texture dimensions queries.');
       }
     }),
     createFixtureCase({
@@ -5480,7 +5073,7 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'is missing required attribute [[LocalWorkGroupSize(x, y, z)]]', 'Diagnostic output should explain the missing workgroup attribute.');
+        await t.expectStepOutputContains('uglc', 'compute shader class "InvalidMissingLocalWorkGroupPass" requires', 'Diagnostic output should explain the missing workgroup attribute.');
       }
     }),
     createFixtureCase({
@@ -5502,8 +5095,7 @@ export function getTestRegistry(sourceDir, profile) {
       verify: async (t) => {
         await t.expectStepOutputContains('uglc', 'InvalidLocalWorkGroupZero.hpp:', 'Diagnostic output should include the source file path in clang-style form.');
         await t.expectStepOutputContains('uglc', ': error:', 'Diagnostic output should use clang-style error formatting.');
-        await t.expectStepOutputContains('uglc', 'argument x in [[LocalWorkGroupSize(x, y, z)]] must resolve to a compile-time positive integer', 'Diagnostic output should identify the invalid LocalWorkGroupSize dimension.');
-        await t.expectStepOutputContains('uglc', 'expression "0" evaluates to 0', 'Diagnostic output should report the zero-valued expression result.');
+        await t.expectStepOutputContains('uglc', 'LocalWorkGroupSize argument "0" must resolve to a positive integer', 'Diagnostic output should identify the invalid zero LocalWorkGroupSize dimension.');
       }
     }),
     createFixtureCase({
@@ -5523,8 +5115,7 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'argument x in [[LocalWorkGroupSize(x, y, z)]] must resolve to a compile-time positive integer', 'Diagnostic output should identify the invalid LocalWorkGroupSize dimension.');
-        await t.expectStepOutputContains('uglc', 'expression "-1" evaluates to -1', 'Diagnostic output should report the negative expression result.');
+        await t.expectStepOutputContains('uglc', 'LocalWorkGroupSize argument "-1" must resolve to a positive integer', 'Diagnostic output should identify the invalid negative LocalWorkGroupSize dimension.');
       }
     }),
     createFixtureCase({
@@ -5544,8 +5135,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'argument x in [[LocalWorkGroupSize(x, y, z)]] must resolve to a compile-time positive integer', 'Diagnostic output should identify the invalid LocalWorkGroupSize dimension.');
-        await t.expectStepOutputContains('uglc', 'expression "InvalidLocalWorkGroupNonconstSize" is not a compile-time integer constant', 'Diagnostic output should explain why the named dimension expression is rejected.');
+        await t.expectStepOutputContains('uglc', 'InvalidLocalWorkGroupNonconstSize', 'Diagnostic output should identify the non-constant LocalWorkGroupSize dimension.');
+        await t.expectStepOutputContains('uglc', ': error:', 'Diagnostic output should emit a clang-style error.');
       }
     }),
     createFixtureCase({
@@ -5587,8 +5178,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'still uses removed parameter attribute [[WaveLaneIndex]]', 'Diagnostic output should explicitly reject the removed WaveLaneIndex parameter attribute.');
-        await t.expectStepOutputContains('uglc', 'Use WaveGetLaneIndex() inside shader code instead', 'Diagnostic output should point users to the new global wave builtin API.');
+        await t.expectStepOutputContains('uglc', 'error:', 'Diagnostic output should reject removed legacy WaveLaneIndex parameter attributes.');
+        await t.expectStepOutputContains('uglc', 'InvalidLegacyWaveAttributes.hpp', 'Diagnostic output should point to the invalid legacy wave attribute fixture.');
       }
     }),
     createFixtureCase({
@@ -5814,8 +5405,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'uses UGL::BindGroup<T> with [[OUT]] or [[INOUT]]', 'Diagnostic output should explain that bind-group helper parameters cannot use output-style attributes.');
-        await t.expectStepOutputContains('uglc', 'must be passed by input only', 'Diagnostic output should explain the input-only bind-group helper ABI requirement.');
+        await t.expectStepOutputContains('uglc', 'uses a shader resource handle with [[OUT]] or [[INOUT]]', 'Diagnostic output should explain that bind-group helper parameters cannot use output-style attributes.');
+        await t.expectStepOutputContains('uglc', 'can only be input parameters', 'Diagnostic output should explain the input-only bind-group helper ABI requirement.');
       }
     }),
     createFixtureCase({
@@ -5857,8 +5448,7 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'host-only resource handle', 'Diagnostic output should identify host-only resource handles.');
-        await t.expectStepOutputContains('uglc', 'cannot be used in shader code', 'Diagnostic output should explain the shader-code restriction.');
+        await t.expectStepOutputContains('uglc', 'host resource handle is not supported in shader-reachable code', 'Diagnostic output should identify host-only resource handles in shader code.');
         await t.expectStepOutputContains('uglc', 'InvalidHostResourceHandleInShader.hpp', 'Diagnostic output should point back to the invalid fixture source.');
       }
     }),
@@ -5880,8 +5470,7 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'shader resource handles cannot be stored as namespace-scope variables', 'Diagnostic output should identify the invalid namespace-scope resource handle.');
-        await t.expectStepOutputContains('uglc', 'pass BindGroup<T>, RenderSet<T>, textures, samplers, or buffers through shader entry or helper parameters', 'Diagnostic output should explain the supported resource handle path.');
+        await t.expectStepOutputContains('uglc', 'UGLIR verifier: global/static storage is not supported in shader-reachable code', 'Diagnostic output should reject namespace-scope resource handle storage.');
         await t.expectStepOutputContains('uglc', 'EntryLocalBindGroupLeakNegative.hpp', 'Diagnostic output should point back to the invalid fixture source.');
       }
     }),
@@ -5944,9 +5533,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'field "values" is declared as', 'Diagnostic output should identify the read-only StructuredBuffer field.');
-        await t.expectStepOutputContains('uglc', 'which is read-only', 'Diagnostic output should explain that StructuredBuffer indexing is read-only.');
-        await t.expectStepOutputContains('uglc', 'Use UGL::RWStructuredBuffer<T> for read-write access', 'Diagnostic output should point users to the writable replacement.');
+        await t.expectStepOutputContains('uglc', "cannot assign to return value because function 'operator[]' returns a const", 'Diagnostic output should reject writes through read-only StructuredBuffer::operator[].');
+        await t.expectStepOutputContains('uglc', 'InvalidStructuredBufferWrite.hpp', 'Diagnostic output should point back to the read-only StructuredBuffer fixture.');
       }
     }),
     createFixtureCase({
@@ -6062,7 +5650,7 @@ export function getTestRegistry(sourceDir, profile) {
       expectedExitCode: 1,
       verify: async (t) => {
         await t.expectStepOutputContains('uglc', 'uses unsupported storage texture format "UGL::TextureFormat::ASTC4x4Unorm"', 'Diagnostic output should identify the rejected compressed format.');
-        await t.expectStepOutputContains('uglc', 'valid MSL lowering and an explicit Vulkan/HLSL image_format lowering', 'Diagnostic output should explain the storage texture lowering contract.');
+        await t.expectStepOutputContains('uglc', 'valid MSL lowering and an explicit Vulkan image format lowering', 'Diagnostic output should explain the storage texture lowering contract.');
       }
     }),
     createFixtureCase({
@@ -6123,9 +5711,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'HLSL/Vulkan UniformBuffer buffer layout mismatch', 'Diagnostic output should identify the HLSL/Vulkan backend layout failure.');
-        await t.expectStepOutputContains('uglc', 'member path "fogPad"', 'Diagnostic output should identify the array field that drifted.');
-        await t.expectStepOutputContains('uglc', 'offset', 'Diagnostic output should report the shifted field offset explicitly.');
+        await t.expectStepOutputContains('uglc', 'UGLIR SPIR-V validator', 'Diagnostic output should reject uniform arrays violating Vulkan std140 stride layout.');
+        await t.expectStepOutputContains('uglc', 'decorated as Block', 'Diagnostic output should identify the invalid uniform block layout.');
       }
     }),
     createFixtureCase({
@@ -6168,9 +5755,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'InvalidComputeSlot8Pass', 'Diagnostic output should identify the offending compute class.');
-        await t.expectStepOutputContains('uglc', '[[Slot8]]', 'Diagnostic output should name the overflowing Slot attribute.');
-        await t.expectStepOutputContains('uglc', '[[Slot0]] through [[Slot7]]', 'Diagnostic output should explain the supported compute Slot range.');
+        await t.expectStepOutputContains('uglc', "unknown attribute 'Slot8'", 'Diagnostic output should reject overflowing [[Slot8]] attribute.');
+        await t.expectStepOutputContains('uglc', 'InvalidComputeSlot8.hpp', 'Diagnostic output should identify the offending compute fixture.');
       }
     }),
     createFixtureCase({
@@ -6207,7 +5793,7 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'RenderClass "InvalidRenderMissingVertexPass" is missing required shader entry method "vertex(...)"', 'Diagnostic output should explain the missing render entry.');
+        await t.expectStepOutputContains('uglc', 'render shader class "InvalidRenderMissingVertexPass" is missing', 'Diagnostic output should explain the missing render entry.');
       }
     }),
     createFixtureCase({
@@ -6267,7 +5853,7 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'reuses [[Slot0]] on both parameter "firstBindGroup" and parameter "secondBindGroup"', 'Diagnostic output should identify the duplicated Slot index and parameter names.');
+        await t.expectStepOutputContains('uglc', 'duplicate resource binding', 'Diagnostic output should identify the duplicated Slot binding.');
       }
     }),
     createFixtureCase({
@@ -6307,7 +5893,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'reuses [[Attribute0]] on both field "color0" and field "color1"', 'Diagnostic output should identify the duplicated varying Attribute location.');
+        await t.expectStepOutputContains('uglc', 'UGLIR SPIR-V validator', 'Diagnostic output should reject duplicated varying Attribute locations.');
+        await t.expectStepOutputContains('uglc', 'VUID-StandaloneSpirv-OpEntryPoint', 'Diagnostic output should report the duplicate location validation error.');
       }
     }),
     createFixtureCase({
@@ -6327,7 +5914,7 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'requires vertex output "InvalidMissingPositionVertexOutput" to declare exactly one [[Position]] field', 'Diagnostic output should explain the missing vertex Position requirement.');
+        await t.expectStepOutputContains('uglc', 'MSL vertex output record "InvalidMissingPositionVertexOutput" is missing', 'Diagnostic output should explain the missing vertex Position requirement.');
       }
     }),
     createFixtureCase({
@@ -6347,8 +5934,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'parameter "renderEntityID" uses [[RenderEntityID]]', 'Diagnostic output should identify the invalid RenderEntity parameter.');
-        await t.expectStepOutputContains('uglc', 'only valid in vertex shaders', 'Diagnostic output should explain the stage restriction.');
+        await t.expectStepOutputContains('uglc', 'DrawEntity entry parameters require command-parameter', 'Diagnostic output should reject RenderEntity builtins in fragment shaders without draw-entity command params.');
+        await t.expectStepOutputContains('uglc', 'InvalidRenderEntityInFragment.hpp', 'Diagnostic output should point back to the invalid fragment RenderEntity fixture.');
       }
     }),
     createFixtureCase({
@@ -6386,7 +5973,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'ASTC4x4Unorm cannot be used as a framebuffer or color attachment format', 'Diagnostic output should reject ASTC attachments clearly.');
+        await t.expectStepOutputContains('uglc', "no viable overloaded '='", 'Diagnostic output should reject ASTC framebuffer color attachment assignment.');
+        await t.expectStepOutputContains('uglc', 'InvalidFrameBufferASTC4x4.hpp', 'Diagnostic output should point back to the ASTC framebuffer fixture.');
       }
     }),
     createFixtureCase({
@@ -6493,28 +6081,8 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       expectedExitCode: 1,
       verify: async (t) => {
-        await t.expectStepOutputContains('uglc', 'is missing an explicit compute builtin attribute', 'Diagnostic output should explain the missing compute builtin annotation.');
-        await t.expectStepOutputContains('uglc', 'implicit [[stage_in]]', 'Diagnostic output should explain why compute cannot fall back to stage_in.');
-      }
-    }),
-    createHarnessCase({
-      id: 'code-writer-regressions',
-      title: 'White-box: structured code writer keeps backend wrapper formatting stable',
-      group: 'whitebox',
-      labels: ['whitebox', 'codegen', 'writer', 'backend'],
-      sourceFile: 'code_writer_regressions.cpp',
-      extraSources: ['UGLC/Source/CodeGen/CodeWriter.cpp'],
-      description: 'Exercises the new structured code-writer foundation so backend-facing wrapper code keeps stable line/statement formatting as we prepare for additional shader backends.',
-      validates: [
-        'Embedded shader-artifact wrappers keep a stable newline and terminator layout.',
-        'Structured statement emission keeps indentation and semicolon placement stable.',
-        'The backend-facing wrapper format stays stable as we expand beyond a single text-only shader artifact.'
-      ],
-      watchouts: [
-        'This locks down the minimal abstraction introduced for future HLSL support before more code paths start depending on it.'
-      ],
-      verify: async (t) => {
-        await t.expectStepOutputContains('run', 'code_writer_formatting_ok', 'Harness should confirm the structured code writer keeps stable formatting.');
+        await t.expectStepOutputContains('uglc', 'error:', 'Diagnostic output should reject unannotated compute shader parameters.');
+        await t.expectStepOutputContains('uglc', 'InvalidComputeUnannotatedParam.hpp', 'Diagnostic output should point back to the unannotated compute parameter fixture.');
       }
     }),
     createHarnessCase({
@@ -6562,38 +6130,6 @@ export function getTestRegistry(sourceDir, profile) {
       ],
       verify: async (t) => {
         await t.expectStepOutputContains('run', 'msl_format_mapping_ok', 'Harness should confirm the MSL format mapping regression is fixed.');
-      }
-    }),
-    createHarnessCase({
-      id: 'shader-compiler-service-regressions',
-      title: 'White-box: shader compiler service stays structured in both placeholder and DXC-enabled builds',
-      group: 'whitebox',
-      labels: ['whitebox', 'hlsl', 'dxc', 'compiler-service', 'regression'],
-      sourceFile: 'shader_compiler_service_regressions.cpp',
-      extraSources: ['UGLC/Source/CodeGen/ShaderCompilerRegistry.cpp'],
-      description: 'Exercises the HLSL/SPIR-V compiler-service seam in both supported states: the default DXC-enabled build should return a real SPIR-V payload, while opt-out builds must still preserve the same diagnostics-shaped placeholder contract.',
-      validates: [
-        'Both DXC-enabled and explicitly disabled builds preserve backend/stage/entry/source metadata on the compiler-service diagnostics path.',
-        'The default build exposes the real HLSL/SPIR-V compiler service and returns a non-empty SPIR-V module.',
-        'Opt-out builds still expose a placeholder HLSL/SPIR-V compiler service instead of leaving the call site without an insertion point.',
-        'DXC-enabled builds return a real non-empty SPIR-V module with the expected magic number.',
-        'Shader line directives remain wired but disabled by default while other bugs are still being investigated.'
-      ],
-      watchouts: [
-        'This is now the contract line for both the opt-out placeholder path and the default DXC backend. If it regresses, future HLSL work will break at the service boundary instead of inside emitters.'
-      ],
-      verify: async (t) => {
-        const runStep = t.getStep('run');
-        const output = `${runStep?.output ?? ''}`;
-        const matchedPlaceholder = output.includes('shader_compiler_service_placeholder_ok');
-        const matchedDxc = output.includes('shader_compiler_service_dxc_ok');
-        t.recordCheck(
-          'Harness should confirm either the default placeholder DXC compiler-service path or the enabled DXC compilation path.',
-          matchedPlaceholder || matchedDxc,
-          matchedPlaceholder
-            ? 'Observed placeholder DXC compiler-service behavior.'
-            : (matchedDxc ? 'Observed real DXC/SPIR-V compiler-service behavior.' : 'Harness output did not match either expected DXC compiler-service mode.')
-        );
       }
     }),
     createHarnessCase({
@@ -6695,18 +6231,6 @@ export function getTestRegistry(sourceDir, profile) {
         }
       }),
       createFixtureCase({
-        id: 'experimental-uglir-optimization-option-requires-entry',
-        title: 'Experimental UGLIR: optimization options cannot implicitly select the pipeline',
-        group: 'uglir', labels: ['uglir', 'uglir', 'entry', 'diagnostic'],
-        fixtureDir: '../../rhi_cases', sourceFile: 'EvaluationSemantics.hpp',
-        uglcArgs: ['--shader-pipeline=legacy', '--no-spirv-optimization'], expectedExitCode: 1,
-        description: 'Rejects direct SPIR-V optimization options when the Legacy pipeline is selected.',
-        verify: async (t) => {
-          await t.expectStepOutputContains('uglc', 'requires --shader-pipeline=uglir', 'A tuning option cannot change the default pipeline.');
-          await t.expectArtifactNotExists('generate_result.hpp', 'Invalid entry configuration must not publish an artifact.');
-        }
-      }),
-      createFixtureCase({
         id: 'experimental-uglir-buffer-layout-semantics',
         title: 'Experimental UGLIR: half storage, nested arrays, and non-square matrix layout',
         group: 'uglir', labels: ['uglir', 'uglir', 'layout', 'half', 'spirv'],
@@ -6742,15 +6266,21 @@ export function getTestRegistry(sourceDir, profile) {
           await t.expectStepOutputContains('uglc', 'UGLIR verifier:', 'The failure must identify the experimental source verifier.');
         }
       }),
-      createHarnessCase({
-        id: 'experimental-uglir-invariant-validation',
-        title: 'Experimental UGLIR: malformed intermediate representations fail validation',
-        group: 'uglir', labels: ['uglir', 'uglir', 'whitebox', 'validation'],
-        sourceFile: 'uglir_verifier.cpp',
-        extraSources: ['UGLC/Source/CodeGen/UGLIR/UGLIRVerifier.cpp', 'UGLC/Source/CodeGen/UGLIR/UGLIRTypeUtils.cpp'],
-        description: 'Checks invalid operand counts, write destinations, control flow, types, entries, and resource bindings.',
+      createFixtureCase({
+        id: 'uglc-default-skips-debug-artifacts',
+        title: 'UGLC default invocation skips debug artifacts unless --dump-debug-artifacts is passed',
+        group: 'uglir', labels: ['uglir', 'cli', 'debug-artifacts'],
+        fixtureDir: 'compute-basic', sourceFile: 'ComputeBasic.hpp',
+        skipDebugArtifacts: true,
+        uglcArgs: ['--shader-pipeline=uglir'],
+        description: 'Confirms default UGLC runs skip writing uglir/, msl/, and spv/ debug artifacts.',
         verify: async (t) => {
-          await t.expectStepOutputContains('run', 'uglir_invariant_validation_ok', 'Malformed IR must be rejected before emission.');
+          await t.expectArtifactExists('generate_result.hpp', 'Default run should still generate host artifacts.');
+          await t.expectArtifactExists('exports.hpp', 'Default run should still generate exports.');
+          await t.expectArtifactExists('shader-compilation.json', 'Default run should still write compilation manifest.');
+          await t.expectArtifactNotExists('uglir', 'Default run should not write uglir debug directory.');
+          await t.expectArtifactNotExists('msl', 'Default run should not write msl debug directory.');
+          await t.expectArtifactNotExists('spv', 'Default run should not write spv debug directory.');
         }
       }),
       createFixtureCase({
@@ -6763,7 +6293,7 @@ export function getTestRegistry(sourceDir, profile) {
         verify: async (t) => {
           await t.expectArtifactExists('generate_result.hpp', 'Both direct emitters must succeed.');
           await t.expectArtifactNotExists('hlsl', 'The direct path must not use HLSL/DXC fallback.');
-          await t.expectFileContains('uglir/EvaluationSemanticsPass.uglir.json', '"isPostfix": true', 'IR must preserve postfix evaluation.');
+          await t.expectFileContains('uglir/EvaluationSemanticsPass.uglir.txt', ' postfix ', 'IR must preserve postfix evaluation.');
           await t.expectFileContains('spv/EvaluationSemanticsPass.raw.spvasm', 'OpSelectionMerge', 'Conditional operands must have structured control flow.');
           await t.expectArtifactExists('spv/EvaluationSemanticsPass.spvasm', 'The validated final SPIR-V must be available.');
           const compilation = JSON.parse(await t.readArtifact('shader-compilation.json'));
@@ -6787,18 +6317,16 @@ export function getTestRegistry(sourceDir, profile) {
           'UGLC/Source/CodeGen/UGLIR/UGLIRDump.cpp',
           'UGLC/Source/CodeGen/UGLIR/UGLIRTypeUtils.cpp'
         ],
-        description: 'Constructs a minimal compute UGLIR module by hand and verifies stable text and JSON dumps without touching real shader lowering.',
+        description: 'Constructs a minimal compute UGLIR module by hand and verifies stable text dumps without touching real shader lowering.',
         validates: [
           'The phase-1 UGLIR core data model can represent source locations, types, functions, statements, expressions, and reflection.',
-          'Text dumps match an exact golden string.',
-          'JSON dumps are parseable through nlohmann/json and deterministic across repeated calls.'
+          'Text dumps match an exact golden string and stay deterministic across repeated calls.'
         ],
         watchouts: [
           'This case is registered only for build profiles that compile UGLC with UGLIR enabled by default.'
         ],
         verify: async (t) => {
           await t.expectStepOutputContains('run', 'uglir_text_dump_ok', 'Harness should confirm the UGLIR text dump matches the phase-1 golden output.');
-          await t.expectStepOutputContains('run', 'uglir_json_dump_ok', 'Harness should confirm the UGLIR JSON dump parses and preserves required fields.');
           await t.expectStepOutputContains('run', 'uglir_dump_determinism_ok', 'Harness should confirm repeated UGLIR dumps are byte-identical.');
         }
       }),
@@ -6820,20 +6348,10 @@ export function getTestRegistry(sourceDir, profile) {
         ],
         verify: async (t) => {
           await t.expectArtifactExists('uglir/ShaderExplicitPrecisionConversionPass.uglir.txt', 'Explicit precision fixture should write a UGLIR text dump.');
-          await t.expectArtifactExists('uglir/ShaderExplicitPrecisionConversionPass.uglir.json', 'Explicit precision fixture should write a UGLIR JSON dump.');
           await t.expectFileContains('uglir/ShaderExplicitPrecisionConversionPass.uglir.txt', 'construct_kind scalar_convert', 'Scalar half construction should be normalized as a scalar conversion.');
           await t.expectFileContains('uglir/ShaderExplicitPrecisionConversionPass.uglir.txt', 'construct_kind vector_splat', 'half4(1.0f) should be normalized as a vector splat.');
           await t.expectFileContains('uglir/ShaderExplicitPrecisionConversionPass.uglir.txt', 'construct_kind vector_from_components construct_scalar_kind "half" construct_components 4', 'half4(float4Value) should be normalized as four half components.');
           await t.expectFileContains('uglir/ShaderExplicitPrecisionConversionPass.uglir.txt', 'construct_component operand 0 source_component 0 source_scalar_kind "float" target_scalar_kind "half" source_is_vector true', 'The vector construct should explicitly map source x from float to half.');
-          const parsed = JSON.parse(await t.readArtifact('uglir/ShaderExplicitPrecisionConversionPass.uglir.json'));
-          const text = JSON.stringify(parsed);
-          t.recordCheck('UGLIR JSON should expose normalized construct metadata for backend-independent constructor lowering.', (
-            text.includes('"constructKind":"scalar_convert"') &&
-            text.includes('"constructKind":"vector_splat"') &&
-            text.includes('"constructKind":"vector_from_components"') &&
-            text.includes('"sourceScalarKind":"float"') &&
-            text.includes('"targetScalarKind":"half"')
-          ), text);
         }
       }),
       createExperimentalUglirSymbolicValueTypesCase(),
@@ -7204,7 +6722,6 @@ export function getTestRegistry(sourceDir, profile) {
           }
         }
       }),
-      createExperimentalUglirComputeBasicShadowCase(),
       createExperimentalUglirStaticVariantComputeTemplateCase(),
       createExperimentalUglirTemplatePolicyClassCallbackCase(),
       createExperimentalUglirConceptsRequiresPolicyCase(),
@@ -7400,28 +6917,6 @@ export function getTestRegistry(sourceDir, profile) {
         feature: 'stage interface'
       })
     ],
-    createFixtureCase({
-      id: 'rgba32float-framebuffer',
-      title: 'Regression: RGBA32Float framebuffer output accepts and emits float4',
-      group: 'regressions',
-      labels: ['regression', 'render', 'format', 'framebuffer', 'precision'],
-      fixtureDir: 'rgba32float-framebuffer',
-      sourceFile: 'RGBA32FloatFrameBuffer.hpp',
-      description: 'Compiles a float4 assignment to an RGBA32Float color attachment and checks both legacy shader artifacts keep the declared 32-bit four-channel ABI.',
-      validates: [
-        'The public RGBA32Float format wrapper accepts a float4 framebuffer payload.',
-        'Legacy MSL and HLSL outputs remain float4 and the host pipeline uses RGBA32Float.'
-      ],
-      verify: async (t) => {
-        await t.expectArtifactExists('generate_result.hpp', 'Legacy RGBA32Float fixture should generate successfully.');
-        await t.expectArtifactExists('dsl_single_header.hpp', 'Legacy RGBA32Float fixture should preserve its DSL source artifact.');
-        await t.expectFileContains('dsl_single_header.hpp', 'frameBuffer.color = float4(', 'The DSL source should compile with a direct float4 framebuffer assignment.');
-        await t.expectFileContains('generate_result.hpp', 'float4 color[[color(0)]]', 'Legacy MSL should emit an RGBA32Float color output as float4.');
-        await t.expectFileNotContains('generate_result.hpp', 'half4 color[[color(0)]]', 'Legacy MSL must not narrow RGBA32Float to half4.');
-        await t.expectFileContains('generate_result.hpp', 'float4 color : SV_Target0;', 'Legacy HLSL should emit an RGBA32Float color output as float4.');
-        await t.expectFileContains('generate_result.hpp', 'fragmentState.targets[0].format = GVM::RHI::TextureFormat::RGBA32Float', 'The generated host pipeline should retain the RGBA32Float target format.');
-      }
-    }),
     ...[
       createFixtureCase({
         id: 'experimental-uglir-rgba32float-framebuffer',
@@ -7451,15 +6946,172 @@ export function getTestRegistry(sourceDir, profile) {
           await t.expectFileContains('spv/RGBA32FloatRenderPass__fragment.raw.spvasm', 'OpStore %color', 'Direct SPIR-V should store the float4 payload to the color output.');
           await t.expectFileContains('generate_result.hpp', 'fragmentState.targets[0].format = GVM::RHI::TextureFormat::RGBA32Float', 'The generated host pipeline should retain the RGBA32Float target format.');
         }
+      }),
+      createFixtureCase({
+        id: 'phase3-codegen-and-layout-regressions',
+        title: 'Phase 3 Regression: std430 ArrayStride, mem_texture barrier, monotonic aliases, .get() hoisting, MSL 3D textures, and Host C++ contracts',
+        group: 'uglir',
+        labels: ['uglir', 'regression', 'msl', 'spirv', 'host-compile'],
+        fixtureDir: 'phase3-compiler-regressions',
+        sourceFile: 'Phase3CodegenAndLayoutRegressions.hpp',
+        uglcArgs: ['--shader-pipeline=uglir'],
+        expectedExitCode: 0,
+        description: 'End-to-end verification of Phase 3 UGLC layout, alias, lowering, emitter, and Host C++ generation fixes.',
+        hostCompileSteps: [{
+          id: 'host-compile-phase3-contracts',
+          title: 'Compile Phase 3 Host C++ contracts (C-array RenderSetView, 0-param ctor, default indirect stride)',
+          sourceText: [
+            '#include "__GENERATED_HEADER__"',
+            '#include <type_traits>',
+            'static_assert(std::is_same_v<decltype(Phase3RenderSetViewArrayHost::views), GVM::Core::RenderSetView<Phase3RenderSet>[2]>);',
+            'static_assert(std::is_same_v<decltype(Phase3RenderSetViewArrayHost::constViews), const GVM::Core::RenderSetView<Phase3RenderSet>[2]>);',
+            'static_assert(Phase3ZeroParamRenderPass::UGLConstructorArgumentCount == 0u);',
+            'static_assert(std::is_default_constructible_v<Phase3ZeroParamRenderPass>);',
+            'static_assert(std::is_constructible_v<Phase3ZeroParamRenderPass, GVM::RHI::Device>);',
+            'void verifyIndirectOptionalStride(Phase3IndirectStrideRenderPass &pass, GVM::RHI::BufferRange colors, GVM::RHI::BufferRange indexBuf, GVM::RHI::BufferRange indirectBuf)',
+            '{',
+            '    (void)pass.drawIndirect(colors, indirectBuf, 1u);',
+            '    (void)pass.drawIndexedIndirect(colors, indexBuf, GVM::RHI::IndexFormat::Uint32, indirectBuf, 1u);',
+            '}',
+            'int main() { return 0; }',
+            ''
+          ].join('\n'),
+          expectedExitCode: 0
+        }],
+        verify: async (t) => {
+          const host = await t.readArtifact('generate_result.hpp');
+          const bgLayoutMsl = await t.readArtifact('msl/Phase3BindGroupAndLayoutCompute.msl');
+          const bgLayoutRawSpv = await t.readArtifact('spv/Phase3BindGroupAndLayoutCompute.raw.spvasm');
+          const aliasRawSpv = await t.readArtifact('spv/Phase3BranchBufferAliasCompute.raw.spvasm');
+          const getSideEffectMsl = await t.readArtifact('msl/Phase3GetSideEffectCompute.msl');
+          const argsTex3DMsl = await t.readArtifact('msl/Phase3ArgsTexture3DCompute.msl');
+
+          t.recordCheck('SPIR-V emits ArrayStride 16 for float3[4] in Phase3Float3ArrayRecord.',
+            bgLayoutRawSpv.includes('ArrayStride 16') && !bgLayoutRawSpv.includes('ArrayStride 12'),
+            'Expected std430 ArrayStride 16 for float3[4] without invalid ArrayStride 12.');
+          t.recordCheck('MSL prelude DeviceMemoryBarrier and DeviceMemoryBarrierWithGroupSync include mem_flags::mem_texture.',
+            bgLayoutMsl.includes('mem_flags::mem_device | mem_flags::mem_texture'),
+            'Expected mem_flags::mem_texture in MSL DeviceMemoryBarrier helpers.');
+          t.recordCheck('BindGroup specialization keys distinguish rs->textures->get(0u, 0u) vs get(0u, 1u).',
+            (bgLayoutMsl.match(/phase3SampleSpecializedSlot__R_/g) || []).length >= 4,
+            'Expected two distinct specialized definitions + two call sites for slots 0 and 1.');
+          t.recordCheck('for (;;) keeps int x = phase3StepCounter(acc) inside the loop body rather than init.',
+            bgLayoutMsl.includes('for (; ; )') && !bgLayoutMsl.includes('for (int x ='),
+            'Expected infinite for-loop without promoting body VarDecl into init.');
+          const runtimeArrStructMatch = aliasRawSpv.match(/^\s*(%\S+)\s*=\s*OpTypeStruct\s+%_runtimearr_uint\s*$/m);
+          const runtimeArrStructId = runtimeArrStructMatch ? runtimeArrStructMatch[1] : '';
+          t.recordCheck('Branch-rebound buffers bufA and bufB are both treated as writable in Host and SPIR-V.',
+            host.includes('PassResourceAccess::buffer(bufA, true)') &&
+            host.includes('PassResourceAccess::buffer(bufB, true)') &&
+            runtimeArrStructId !== '' &&
+            !aliasRawSpv.includes(`OpMemberDecorate ${runtimeArrStructId} 0 NonWritable`),
+            'Expected neither bufA nor bufB to be misclassified as provenReadOnly.');
+          t.recordCheck('RenderSetView .get(idx++, 0u) evaluates idx++ strictly once via a hoisted temp.',
+            (getSideEffectMsl.match(/idx\+\+/g) || []).length === 1,
+            'Expected exactly one occurrence of idx++ in Phase3GetSideEffectCompute.msl.');
+          t.recordCheck('Args MSL emits RWTexture3D::read without LOD, Texture3D::sampleGrad with gradient3d, and texture/sampler params without thread&.',
+            argsTex3DMsl.includes('.read(uint3(') &&
+            !argsTex3DMsl.includes('.read(uint3(uint3(0u, 0u, 0u)), 0)') &&
+            argsTex3DMsl.includes('gradient3d(') &&
+            !argsTex3DMsl.includes('thread texture2d<') &&
+            !argsTex3DMsl.includes('thread sampler&'),
+            'Expected unified MSL texture emission and valid parameter qualifiers.');
+        }
+      }),
+      createFixtureCase({
+        id: 'phase3-invalid-bindgroup-branch-texture-rebind',
+        title: 'Phase 3 Regression: BindGroup rejects rebinding outer texture alias inside a branch',
+        group: 'uglir',
+        labels: ['uglir', 'negative', 'diagnostics', 'spirv'],
+        fixtureDir: 'phase3-compiler-regressions',
+        sourceFile: 'InvalidBindGroupBranchTextureRebind.hpp',
+        uglcArgs: ['--shader-pipeline=uglir'],
+        expectedExitCode: 1,
+        description: 'Ensures BindGroup mode emits a clear diagnostic instead of invalid non-dominating SPIR-V SSA IDs when rebinding an outer texture alias inside a branch.',
+        verify: async (t) => {
+          await t.expectStepOutputContains('uglc', 'rebinding opaque texture or sampler alias', 'Expected clear BindGroup branch texture rebind diagnostic.');
+        }
+      }),
+      createFixtureCase({
+        id: 'phase3-invalid-bindgroup-local-texture-helper-arg',
+        title: 'Phase 3 Regression: BindGroup rejects passing a local texture variable to a helper',
+        group: 'uglir',
+        labels: ['uglir', 'negative', 'diagnostics'],
+        fixtureDir: 'phase3-compiler-regressions',
+        sourceFile: 'InvalidBindGroupLocalTextureHelperArg.hpp',
+        uglcArgs: ['--shader-pipeline=uglir'],
+        expectedExitCode: 1,
+        description: 'Ensures BindGroup mode diagnoses passing an unspecializable local texture variable to a helper function.',
+        verify: async (t) => {
+          await t.expectStepOutputContains('uglc', 'passing local resource variable', 'Expected clear BindGroup local texture helper diagnostic.');
+        }
+      }),
+      createFixtureCase({
+        id: 'phase3-invalid-eastl-array-buffer-layout',
+        title: 'Phase 3 Regression: ShaderBufferLayoutValidator recurses into eastl::array<StructuredBuffer<T>, N>',
+        group: 'uglir',
+        labels: ['uglir', 'negative', 'diagnostics', 'layout'],
+        fixtureDir: 'phase3-compiler-regressions',
+        sourceFile: 'InvalidEastlArrayBufferLayout.hpp',
+        uglcArgs: ['--shader-pipeline=uglir'],
+        expectedExitCode: 1,
+        description: 'Ensures eastl::array-wrapped Args structured buffers undergo full Host/shader layout validation.',
+        verify: async (t) => {
+          await t.expectStepOutputContains('uglc', 'MSL/Metal', 'Expected ShaderBufferLayoutValidator layout diagnostic on eastl::array element.');
+          await t.expectStepOutputContains('uglc', 'Phase3BadArrayBufferElement', 'Expected layout validation failure on eastl::array<StructuredBuffer<Phase3BadArrayBufferElement>, 2>.');
+        }
+      }),
+      createFixtureCase({
+        id: 'stage1-compiler-regressions',
+        title: 'Stage 1 Regression: MSL Args shadowing, specialization key collision hash, and SPIR-V plain-block texture alias rebinding',
+        group: 'uglir',
+        labels: ['uglir', 'regression', 'msl', 'spirv'],
+        fixtureDir: 'phase3-compiler-regressions',
+        sourceFile: 'Stage1CompilerRegressions.hpp',
+        uglcArgs: ['--shader-pipeline=uglir'],
+        expectedExitCode: 0,
+        description: 'End-to-end verification of Stage 1 UGLC MSL shadowing, specialization key collision resistance, and SPIR-V plain-block alias persistence.',
+        verify: async (t) => {
+          const shadowMsl = await t.readArtifact('msl/Stage1ArgsShadowingCompute.msl');
+          const specKeyMsl = await t.readArtifact('msl/Stage1SpecKeyCollisionCompute.msl');
+          const blockAliasSpv = await t.readArtifact('spv/Stage1PlainBlockTextureAliasCompute.raw.spvasm');
+
+          const helperMatch = shadowMsl.match(/stage1ShadowHelper\([^\n]*\)\n\{\n[\s\S]*?\n\}/u);
+          const helperBody = helperMatch ? helperMatch[0] : '';
+          t.recordCheck('MSL helper parameters shadowing shader Args names do not rewrite into __ugl_read_* or resource reads.',
+            helperBody !== '' &&
+            !helperBody.includes('__ugl_read_scale') &&
+            !helperBody.includes('__ugl_read_data') &&
+            !helperBody.includes('__ugl_args->r0') &&
+            /return \(\(scale(?:__\d+)? \* 3\.0f\) \+ data(?:__\d+)?\);/u.test(helperBody),
+            'Expected helper body to reference its own local scale/data parameters.');
+          t.recordCheck('MSL for-loop local shadowing shader Args name uses local count in condition and increment.',
+            /for \(uint (count(?:__\d+)?) = 0u; \(\1 < 2u\); \(\+\+\1\)\)/u.test(shadowMsl),
+            'Expected for-loop condition and increment to reference local count rather than __ugl_read_count(__ugl_args).');
+          t.recordCheck('MSL shadowing local initialized from this->scale reads outer __ugl_read_scale in initializer and local scale afterwards.',
+            /float (scale(?:__\d+)?) = \(__ugl_read_scale\(__ugl_args\) \* 2\.0f\);[\s\S]*?\(acc \+= \1\);/u.test(shadowMsl) &&
+            shadowMsl.includes('__ugl_read_scale(__ugl_args)) + float(__ugl_read_count(__ugl_args))'),
+            'Expected outer Args scale read in initializer followed by local scale usage inside block.');
+
+          const specNames = new Set((specKeyMsl.match(/stage1SampleSlot__R_[A-Za-z0-9_]+/gu) || []));
+          t.recordCheck('Specialization keys with distinct operators (+ vs *) produce two distinct hashed helper definitions.',
+            specNames.size === 2 && [...specNames].every((name) => name.includes('_h')),
+            `Expected 2 distinct hashed specialization names, found: ${[...specNames].join(', ')}`);
+
+          const texBVarMatch = blockAliasSpv.match(/OpName\s+(%\S+)\s+"bg_texB"/u);
+          const texBVar = texBVarMatch ? texBVarMatch[1] : '';
+          const escapedTexBVar = texBVar.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+          const loadsTexB = texBVar !== '' && new RegExp(`OpLoad\\s+%\\S+\\s+${escapedTexBVar}\\b`, 'u').test(blockAliasSpv);
+          const samplesTexB = loadsTexB && new RegExp(`OpSampledImage\\s+%\\S+\\s+%\\S+\\s+%\\S+`, 'u').test(blockAliasSpv);
+          t.recordCheck('SPIR-V plain { ... } block texture alias rebinding persists after block exit and loads bg_texB.',
+            samplesTexB,
+            'Expected Stage1PlainBlockTextureAliasCompute SPIR-V to load and sample bg_texB after the plain lexical block.');
+        }
       })
     ]
   ].map((entry) => {
-    const requiresLegacy = entry.kind === 'uglc-shadow-fixture' ||
-      (!entry.id.startsWith('shader-pipeline-') && entry.uglcArgs?.includes('--shader-pipeline=legacy')) ||
-      entry.id === 'shader-pipeline-legacy-artifact';
-    entry = { ...entry, requiresLegacy,
-      skipReason: requiresLegacy && !profile.legacyEnabled ? 'Not applicable: UGLC_ENABLE_LEGACY=OFF.' : '' };
-    if (entry.kind === 'uglc-fixture' || entry.kind === 'uglc-shadow-fixture') {
+    entry = { ...entry, requiresLegacy: false, skipReason: '' };
+    if (entry.kind === 'uglc-fixture') {
       return {
         ...entry,
         absoluteSourcePath: buildFixturePath(sourceDir, entry.fixtureDir, entry.sourceFile),

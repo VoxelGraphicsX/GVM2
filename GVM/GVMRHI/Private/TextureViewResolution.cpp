@@ -2,104 +2,40 @@
 
 #include "GEnumUtils.hpp"
 
-#include <stdexcept>
-
 namespace GVM::RHI::Private
 {
     namespace
     {
-        /** Returns the image layer count used by view range checks; 3D textures always have exactly one layer. */
-        uint32_t resolveViewArrayLayerCount(const TextureDescriptor &descriptor)
+        void validateResolvedTextureView(const TextureDescriptor &tex, const TextureViewDescriptor &view) noexcept
         {
-            return descriptor.dimension == TextureDimension::e3D ? 1u : descriptor.arrayLayerCount;
-        }
-
-        /** Validates the resolved view dimension against the texture shape and resolved layer count. */
-        void validateResolvedTextureViewDescriptorOrThrow(const TextureDescriptor &textureDescriptor, const TextureViewDescriptor &viewDescriptor)
-        {
-            if (viewDescriptor.dimension == TextureViewDimension::Undefined)
-            {
-                throw std::invalid_argument((
-                    "createView texture '" + describeTextureLabel(textureDescriptor) +
-                    "' resolved to an undefined texture-view dimension. Texture descriptor: " +
-                    describeTextureShape(textureDescriptor) + ". View descriptor: " +
-                    describeTextureViewShape(viewDescriptor) + ".").c_str());
-            }
-
-            switch (viewDescriptor.dimension)
+            switch (view.dimension)
             {
             case TextureViewDimension::e1D:
-                if (textureDescriptor.dimension != TextureDimension::e1D ||
-                    viewDescriptor.baseArrayLayer != 0u ||
-                    viewDescriptor.arrayLayerCount != 1u)
-                {
-                    throw std::invalid_argument((
-                        "createView texture '" + describeTextureLabel(textureDescriptor) +
-                        "' cannot create a 1D view from the resolved descriptors. Texture descriptor: " +
-                        describeTextureShape(textureDescriptor) + ". View descriptor: " +
-                        describeTextureViewShape(viewDescriptor) + ".").c_str());
-                }
-                break;
+                GVM_REQUIRE(tex.dimension == TextureDimension::e1D && view.baseArrayLayer == 0u && view.arrayLayerCount == 1u,
+                    "Invalid 1D TextureView descriptor.");
+                return;
             case TextureViewDimension::e2D:
-                if (textureDescriptor.dimension != TextureDimension::e2D || viewDescriptor.arrayLayerCount != 1u)
-                {
-                    throw std::invalid_argument((
-                        "createView texture '" + describeTextureLabel(textureDescriptor) +
-                        "' cannot create a 2D view from the resolved descriptors. Texture descriptor: " +
-                        describeTextureShape(textureDescriptor) + ". View descriptor: " +
-                        describeTextureViewShape(viewDescriptor) + ".").c_str());
-                }
-                break;
+                GVM_REQUIRE(tex.dimension == TextureDimension::e2D && view.arrayLayerCount == 1u,
+                    "Invalid 2D TextureView descriptor.");
+                return;
             case TextureViewDimension::e2DArray:
-                if (textureDescriptor.dimension != TextureDimension::e2D || viewDescriptor.arrayLayerCount <= 1u)
-                {
-                    throw std::invalid_argument((
-                        "createView texture '" + describeTextureLabel(textureDescriptor) +
-                        "' cannot create a 2D-array view from the resolved descriptors. Texture descriptor: " +
-                        describeTextureShape(textureDescriptor) + ". View descriptor: " +
-                        describeTextureViewShape(viewDescriptor) + ".").c_str());
-                }
-                break;
+                GVM_REQUIRE(tex.dimension == TextureDimension::e2D && view.arrayLayerCount > 1u,
+                    "Invalid 2DArray TextureView descriptor.");
+                return;
             case TextureViewDimension::Cube:
-                if (textureDescriptor.dimension != TextureDimension::e2D || viewDescriptor.arrayLayerCount != 6u)
-                {
-                    throw std::invalid_argument((
-                        "createView texture '" + describeTextureLabel(textureDescriptor) +
-                        "' cannot create a cube view from the resolved descriptors. Texture descriptor: " +
-                        describeTextureShape(textureDescriptor) + ". View descriptor: " +
-                        describeTextureViewShape(viewDescriptor) + ".").c_str());
-                }
-                break;
+                GVM_REQUIRE(tex.dimension == TextureDimension::e2D && view.arrayLayerCount == 6u,
+                    "Invalid Cube TextureView descriptor.");
+                return;
             case TextureViewDimension::CubeArray:
-                if (textureDescriptor.dimension != TextureDimension::e2D ||
-                    viewDescriptor.arrayLayerCount < 6u ||
-                    (viewDescriptor.arrayLayerCount % 6u) != 0u)
-                {
-                    throw std::invalid_argument((
-                        "createView texture '" + describeTextureLabel(textureDescriptor) +
-                        "' cannot create a cube-array view from the resolved descriptors. Texture descriptor: " +
-                        describeTextureShape(textureDescriptor) + ". View descriptor: " +
-                        describeTextureViewShape(viewDescriptor) + ".").c_str());
-                }
-                break;
+                GVM_REQUIRE(tex.dimension == TextureDimension::e2D && view.arrayLayerCount >= 6u && (view.arrayLayerCount % 6u) == 0u,
+                    "Invalid CubeArray TextureView descriptor.");
+                return;
             case TextureViewDimension::e3D:
-                if (textureDescriptor.dimension != TextureDimension::e3D ||
-                    viewDescriptor.baseArrayLayer != 0u ||
-                    viewDescriptor.arrayLayerCount != 1u)
-                {
-                    throw std::invalid_argument((
-                        "createView texture '" + describeTextureLabel(textureDescriptor) +
-                        "' cannot create a 3D view from the resolved descriptors. Texture descriptor: " +
-                        describeTextureShape(textureDescriptor) + ". View descriptor: " +
-                        describeTextureViewShape(viewDescriptor) + ".").c_str());
-                }
-                break;
+                GVM_REQUIRE(tex.dimension == TextureDimension::e3D && view.baseArrayLayer == 0u && view.arrayLayerCount == 1u,
+                    "Invalid 3D TextureView descriptor.");
+                return;
             default:
-                throw std::invalid_argument((
-                    "createView texture '" + describeTextureLabel(textureDescriptor) +
-                    "' encountered unsupported view dimension " + eastl::string(describeTextureViewDimension(viewDescriptor.dimension)) +
-                    ". Texture descriptor: " + describeTextureShape(textureDescriptor) +
-                    ". View descriptor: " + describeTextureViewShape(viewDescriptor) + ".").c_str());
+                GVM_FATAL("Unsupported TextureViewDimension.");
             }
         }
     } // namespace
@@ -144,91 +80,88 @@ namespace GVM::RHI::Private
         }
     }
 
-    eastl::string describeTextureShape(const TextureDescriptor &descriptor)
+    eastl::string describeTextureShape(const TextureDescriptor &d)
     {
-        return "dimension=" + eastl::string(describeTextureDimension(descriptor.dimension)) +
-            ", size=(" + eastl::to_string(descriptor.size.width) + "x" +
-            eastl::to_string(descriptor.size.height) + "x" +
-            eastl::to_string(descriptor.size.depth) + "), layers=" +
-            eastl::to_string(descriptor.arrayLayerCount) + ", mipLevels=" +
-            eastl::to_string(descriptor.mipLevelCount);
+        return "dimension=" + eastl::string(describeTextureDimension(d.dimension)) +
+            ", size=(" + eastl::to_string(d.size.width) + "x" + eastl::to_string(d.size.height) + "x" + eastl::to_string(d.size.depth) +
+            "), layers=" + eastl::to_string(d.arrayLayerCount) + ", mipLevels=" + eastl::to_string(d.mipLevelCount);
     }
 
-    eastl::string describeTextureViewShape(const TextureViewDescriptor &descriptor)
+    eastl::string describeTextureViewShape(const TextureViewDescriptor &d)
     {
-        return "viewDimension=" + eastl::string(describeTextureViewDimension(descriptor.dimension)) +
-            ", format=" + eastl::to_string(static_cast<uint32_t>(descriptor.format)) +
-            ", baseMipLevel=" + eastl::to_string(descriptor.baseMipLevel) +
-            ", mipLevelCount=" + eastl::to_string(descriptor.mipLevelCount) +
-            ", baseArrayLayer=" + eastl::to_string(descriptor.baseArrayLayer) +
-            ", arrayLayerCount=" + eastl::to_string(descriptor.arrayLayerCount);
+        return "viewDimension=" + eastl::string(describeTextureViewDimension(d.dimension)) +
+            ", format=" + eastl::to_string(static_cast<uint32_t>(d.format)) +
+            ", baseMipLevel=" + eastl::to_string(d.baseMipLevel) + ", mipLevelCount=" + eastl::to_string(d.mipLevelCount) +
+            ", baseArrayLayer=" + eastl::to_string(d.baseArrayLayer) + ", arrayLayerCount=" + eastl::to_string(d.arrayLayerCount);
     }
 
     TextureViewDescriptor resolveTextureViewDescriptor(const TextureDescriptor &texture, const TextureViewDescriptor &view)
     {
-        const uint32_t totalArrayLayerCount = resolveViewArrayLayerCount(texture);
-        if (view.baseMipLevel >= texture.mipLevelCount)
-        {
-            throw std::out_of_range("createView received baseMipLevel outside the texture range.");
-        }
-        if (view.baseArrayLayer >= totalArrayLayerCount)
-        {
-            throw std::out_of_range("createView received baseArrayLayer outside the texture range.");
-        }
-
-        const uint32_t resolvedMipLevelCount = view.mipLevelCount == 0
-            ? (texture.mipLevelCount - view.baseMipLevel)
-            : view.mipLevelCount;
-        const uint32_t resolvedArrayLayerCount = view.arrayLayerCount == 0
-            ? (totalArrayLayerCount - view.baseArrayLayer)
-            : view.arrayLayerCount;
-
-        if (resolvedMipLevelCount > texture.mipLevelCount - view.baseMipLevel)
-        {
-            throw std::out_of_range("createView requested more mip levels than the texture owns.");
-        }
-        if (resolvedArrayLayerCount > totalArrayLayerCount - view.baseArrayLayer)
-        {
-            throw std::out_of_range("createView requested more array layers than the texture owns.");
-        }
+        const uint32_t totalLayers = texture.dimension == TextureDimension::e3D ? 1u : texture.arrayLayerCount;
+        GVM_REQUIRE(view.baseMipLevel < texture.mipLevelCount, "createView baseMipLevel out of range.");
+        GVM_REQUIRE(view.baseArrayLayer < totalLayers, "createView baseArrayLayer out of range.");
+        const uint32_t mipCount = view.mipLevelCount == 0u ? (texture.mipLevelCount - view.baseMipLevel) : view.mipLevelCount;
+        const uint32_t layerCount = view.arrayLayerCount == 0u ? (totalLayers - view.baseArrayLayer) : view.arrayLayerCount;
+        GVM_REQUIRE(mipCount <= texture.mipLevelCount - view.baseMipLevel, "createView mipLevelCount out of range.");
+        GVM_REQUIRE(layerCount <= totalLayers - view.baseArrayLayer, "createView arrayLayerCount out of range.");
 
         TextureViewDescriptor resolved = view;
         resolved.format = view.format == TextureFormat::Undefined ? texture.format : view.format;
+        GVM_REQUIRE(!hasStencilAspect(resolved.format) && resolved.aspect != TextureAspect::StencilOnly,
+            "Stencil texture formats and aspects are not supported yet.");
         resolved.dimension = view.dimension == TextureViewDimension::Undefined
-            ? getTextureViewDimension(texture.dimension, resolvedArrayLayerCount)
+            ? getTextureViewDimension(texture.dimension, layerCount)
             : view.dimension;
-        resolved.mipLevelCount = resolvedMipLevelCount;
-        resolved.arrayLayerCount = resolvedArrayLayerCount;
-        validateResolvedTextureViewDescriptorOrThrow(texture, resolved);
+        resolved.mipLevelCount = mipCount;
+        resolved.arrayLayerCount = layerCount;
+        validateResolvedTextureView(texture, resolved);
         return resolved;
     }
 
-    bool equalTextureViewDescriptors(const TextureViewDescriptor &lhs, const TextureViewDescriptor &rhs)
+    bool equalTextureViewDescriptors(const TextureViewDescriptor &a, const TextureViewDescriptor &b)
     {
-        return lhs.format == rhs.format &&
-            lhs.dimension == rhs.dimension &&
-            lhs.baseMipLevel == rhs.baseMipLevel &&
-            lhs.mipLevelCount == rhs.mipLevelCount &&
-            lhs.baseArrayLayer == rhs.baseArrayLayer &&
-            lhs.arrayLayerCount == rhs.arrayLayerCount &&
-            lhs.aspect == rhs.aspect;
+        return a.format == b.format && a.dimension == b.dimension &&
+            a.baseMipLevel == b.baseMipLevel && a.mipLevelCount == b.mipLevelCount &&
+            a.baseArrayLayer == b.baseArrayLayer && a.arrayLayerCount == b.arrayLayerCount &&
+            a.aspect == b.aspect;
     }
 
-    TextureView TextureViewCache::find(const TextureViewDescriptor &resolved) const
+    TextureView TextureViewCache::find(const TextureViewDescriptor &resolved)
     {
-        for (const Entry &entry : mEntries)
+        for (auto it = mEntries.begin(); it != mEntries.end();)
         {
-            if (equalTextureViewDescriptors(entry.descriptor, resolved))
+            if (equalTextureViewDescriptors(it->descriptor, resolved))
             {
-                return entry.view;
+                if (it->view != nullptr && it->view->tryAddRef())
+                {
+                    return TextureView(it->view, false);
+                }
+                it = mEntries.erase(it);
+                continue;
             }
+            ++it;
         }
         return {};
     }
 
-    void TextureViewCache::insert(const TextureViewDescriptor &resolved, TextureView view)
+    void TextureViewCache::insert(const TextureViewDescriptor &resolved, TextureViewImpl *view)
     {
         mEntries.push_back({.descriptor = resolved, .view = view});
+    }
+
+    void TextureViewCache::remove(const TextureViewImpl *view)
+    {
+        for (auto it = mEntries.begin(); it != mEntries.end();)
+        {
+            if (it->view == view)
+            {
+                it = mEntries.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
     }
 
     void TextureViewCache::clear()

@@ -2,6 +2,10 @@
 
 #include <GVMRHI/GVMLogging.hpp>
 
+#if GVM_CPU_PROBE_ENABLED && !GVM_LOGGING_ENABLED
+#error "GVM_CPU_PROBE_ENABLED=1 requires GVM_LOGGING_ENABLED=1."
+#endif
+
 #include <chrono>
 #include <cstdint>
 #include <utility>
@@ -9,7 +13,7 @@
 namespace GVM::RHI::Logging
 {
 #if GVM_CPU_PROBE_ENABLED
-    class CpuProbeScope final
+    class GVM_RHI_API CpuProbeScope final
     {
     public:
         CpuProbeScope() = default;
@@ -39,12 +43,12 @@ namespace GVM::RHI::Logging
         bool mActive = false;
     };
 
-    [[nodiscard]] bool shouldEmitCpuProbe(const Logger &logger);
-    [[nodiscard]] bool shouldEmitCpuProbeInstant(const Logger &logger);
-    [[nodiscard]] bool shouldEmitCpuProbeValue(const Logger &logger);
-    void emitCpuProbeInstant(const Logger &logger, eastl::string_view category, eastl::string_view eventName, const eastl::string &detail = {});
-    void emitCpuProbeValueU64(const Logger &logger, eastl::string_view category, eastl::string_view metricName, uint64_t value);
-    void emitCpuProbeValueF64(const Logger &logger, eastl::string_view category, eastl::string_view metricName, double value, eastl::string_view unit);
+    [[nodiscard]] GVM_RHI_API bool shouldEmitCpuProbe(const Logger &logger);
+    [[nodiscard]] GVM_RHI_API bool shouldEmitCpuProbeInstant(const Logger &logger);
+    [[nodiscard]] GVM_RHI_API bool shouldEmitCpuProbeValue(const Logger &logger);
+    GVM_RHI_API void emitCpuProbeInstant(const Logger &logger, eastl::string_view category, eastl::string_view eventName, const eastl::string &detail = {});
+    GVM_RHI_API void emitCpuProbeValueU64(const Logger &logger, eastl::string_view category, eastl::string_view metricName, uint64_t value);
+    GVM_RHI_API void emitCpuProbeValueF64(const Logger &logger, eastl::string_view category, eastl::string_view metricName, double value, eastl::string_view unit);
 
     [[nodiscard]]
     inline CpuProbeScope makeCpuProbeScope(const Logger &logger, eastl::string_view category, eastl::string_view probeName)

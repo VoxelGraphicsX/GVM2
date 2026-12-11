@@ -90,7 +90,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
         return result;
     }
 
-    SPIRVValidationResult validateAndDisassembleSPIRVWords(const std::vector<uint32_t> &words)
+    SPIRVValidationResult validateAndDisassembleSPIRVWords(const std::vector<uint32_t> &words, bool includeDisassembly)
     {
         SPIRVValidationResult result;
         spvtools::SpirvTools tools(getSPIRVTargetEnvironment());
@@ -106,6 +106,10 @@ namespace UGLC::CodeGen::SPIRVEmitter
 
         result.valid = tools.Validate(words);
         result.diagnostics = diagnostics.str();
+        if (!includeDisassembly)
+        {
+            return result;
+        }
         std::string disassembly;
         if (tools.Disassemble(words, &disassembly, SPV_BINARY_TO_TEXT_OPTION_FRIENDLY_NAMES | SPV_BINARY_TO_TEXT_OPTION_INDENT))
         {

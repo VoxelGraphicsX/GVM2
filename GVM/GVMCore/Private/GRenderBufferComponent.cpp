@@ -1,34 +1,42 @@
 #include "GRenderBufferComponent.hpp"
-#include "GGPUVectorFactory.hpp"
+#include <EASTL/algorithm.h>
 #include <EASTL/numeric_limits.h>
-#include <iostream>
-#include <stdexcept>
 #include <xGEFoundation/xMath.hpp>
+
 namespace GVM::Core
 {
     namespace
     {
+        uint64_t checkedMulU64(uint64_t lhs, uint64_t rhs, const char *what)
+        {
+            GVM_REQUIRE(rhs == 0u || lhs <= (eastl::numeric_limits<uint64_t>::max() / rhs), what);
+            return lhs * rhs;
+        }
+
         uint64_t getRequiredBufferStorageSize(uint64_t elementStorageSize, uint64_t dataStorageSize, uint32_t instanceCount)
         {
-            if (instanceCount != 0 && elementStorageSize > (eastl::numeric_limits<uint64_t>::max() / instanceCount))
-            {
-                throw std::overflow_error("BufferComponent storage size overflowed uint64_t.");
-            }
-            const uint64_t instanceStorageSize = uint64_t(instanceCount) * elementStorageSize;
+            const uint64_t instanceStorageSize = checkedMulU64(
+                elementStorageSize, uint64_t(instanceCount), "BufferComponent storage size overflowed uint64_t.");
             return eastl::max(dataStorageSize, instanceStorageSize);
         }
-    }
 
-    RenderComponent::RenderComponent()
-    {
-    }
+        RenderComponentIndexCopyInfo stageComponentIndexCopy(
+            RenderEntityIndex entity,
+            RenderComponentIndex value,
+            StagingLinearAllocator &allocator)
+        {
+            RenderComponentIndexCopyInfo info{};
+            info.GPUBufferDstOffset = entity * sizeof(RenderComponentIndex);
+            info.size = sizeof(RenderComponentIndex);
+            info.CPUDataSrcOffset = allocator.appendRaw(&value, info.size, alignof(RenderComponentIndex));
+            return info;
+        }
+    } // namespace
 
     uint64_t BufferComponent::getBlockCountFromDataStorageSize(uint64_t dataStorageSize) const
     {
-        if (mElementStorageSize == 0 || mElementCountInBlock == 0)
-        {
-            throw std::logic_error("BufferComponent is not initialized with a valid element size and block size.");
-        }
+        GVM_REQUIRE(mElementStorageSize != 0u && mElementCountInBlock != 0u,
+            "BufferComponent is not initialized with a valid element size and block size.");
         const uint64_t elementCount = xGE::Math::IntRoundUp(dataStorageSize, mElementStorageSize);
         return xGE::Math::IntAlign(elementCount, mElementCountInBlock);
     }
@@ -41,122 +49,90 @@ namespace GVM::Core
         mBufferComponentName = info.bufferComponentName;
 
         const uint64_t dataGrowthBytes = info.dataElementStorageSize * info.dataElementIncreamentCount;
-        mDataBuffer = createGPUVectorStorage<uint8_t>(device, info.bufferComponentName, info.bufferUsage, dataGrowthBytes, dataGrowthBytes);
-        mDataBuffer->reserveGPUBytes(dataGrowthBytes);
-        mDataBuffer->commitStorage();
+        mDataBuffer = RenderSetUpdateDetail::createInitialGPUVector(
+            device, info.bufferComponentName, info.bufferUsage, dataGrowthBytes, false, 0u);
 
         const uint64_t indexGrowthBytes = sizeof(RenderComponentIndex) * info.dataElementIncreamentCount;
-        mComponentIndexBuffer = createGPUVectorStorage<uint8_t>(device, info.bufferComponentName + "_Index", GVM::RHI::BufferUsage::Storage, indexGrowthBytes, indexGrowthBytes);
-        mComponentIndexBuffer->reserveGPUBytes(indexGrowthBytes);
-        mComponentIndexBuffer->commitStorage();
+        mComponentIndexBuffer = RenderSetUpdateDetail::createInitialGPUVector(
+            device, info.bufferComponentName + "_Index", GVM::RHI::BufferUsage::Storage, indexGrowthBytes, true, 0xFFu);
 
         mComponentIndex.create({.dataName = info.bufferComponentName + "_IndexData", .dataElementStorageSize = sizeof(RenderComponentIndex), .dataElementIncreamentCount = info.dataElementIncreamentCount}, RenderComponentNullIndex);
-
         mEntities.create({.dataName = info.bufferComponentName + "_mEntities", .dataElementStorageSize = sizeof(ComponentUseInfo), .dataElementIncreamentCount = info.dataElementIncreamentCount}, {});
+    }
+
+    void BufferComponent::recordEntityAllocation(RenderEntityIndex entity, const ComponentUseInfo &componentUseInfo)
+    {
+        mEntities.write(entity, componentUseInfo);
+        mComponentIndex.write(entity, componentUseInfo.index);
+        mComponentIndexBuffer->reserveGPUBytes((entity + 1u) * sizeof(RenderComponentIndex));
+        mDataBuffer->reserveGPUBytes((uint64_t(componentUseInfo.index) * mElementStorageSize) + componentUseInfo.bufferStorageSize);
     }
 
     RenderComponentIndex BufferComponent::alloc(RenderEntityIndex entity, const eastl::string &bufferName, uint64_t dataStorageSize, uint32_t instanceCount)
     {
-        RenderComponentIndex index = 0;
-        ComponentUseInfo componentUseInfo;
-
-        std::lock_guard lock(mMtx);
+        GVM_REQUIRE(mElementStorageSize != 0u && mElementCountInBlock != 0u,
+            "BufferComponent is not initialized with a valid element size and block size.");
         if (!bufferName.empty())
         {
-            const auto existingInfoIt = mBufferUseInfos.find(bufferName);
-            if (existingInfoIt != mBufferUseInfos.end())
+            const auto existingIt = mBufferUseInfos.find(bufferName);
+            if (existingIt != mBufferUseInfos.end())
             {
-                auto &bufferUseInfo = existingInfoIt->second;
-                // In this codebase, callers are allowed to reference an already-created shared
-                // buffer by name only. A zero payload size means "bind the existing buffer"
-                // rather than "redeclare its capacity", so the existing allocation becomes the
-                // authoritative storage contract for this entity.
-                const bool isReferenceOnlyRequest = (dataStorageSize == 0);
-                if (!isReferenceOnlyRequest)
+                if (dataStorageSize != 0u)
                 {
-                    const uint64_t requiredStorageSize = getRequiredBufferStorageSize(mElementStorageSize, dataStorageSize, instanceCount);
-                    if (bufferUseInfo.bufferStorageSize != requiredStorageSize)
-                    {
-                        throw std::invalid_argument("BufferComponent received the same buffer name with a different explicit storage size.");
-                    }
+                    const uint64_t requiredSize = getRequiredBufferStorageSize(mElementStorageSize, dataStorageSize, instanceCount);
+                    GVM_REQUIRE(existingIt->second.bufferStorageSize == requiredSize,
+                        "BufferComponent received the same buffer name with a different explicit storage size.");
                 }
-                bufferUseInfo.useCount++;
-                index = bufferUseInfo.index;
-
-                componentUseInfo.blockCount = bufferUseInfo.blockCount;
-                componentUseInfo.bufferStorageSize = bufferUseInfo.bufferStorageSize;
-                componentUseInfo.bufferName = bufferName;
-                componentUseInfo.index = index;
-
-                mEntities.write(entity, componentUseInfo);
-                mComponentIndex.write(entity, componentUseInfo.index);
-
-                this->mComponentIndexBuffer->reserveGPUBytes((entity + 1) * sizeof(RenderComponentIndex));
-                this->mDataBuffer->reserveGPUBytes((uint64_t(componentUseInfo.index) * mElementStorageSize) + componentUseInfo.bufferStorageSize);
-                return index;
+                existingIt->second.useCount++;
+                recordEntityAllocation(entity, ComponentUseInfo{
+                    .bufferName = bufferName,
+                    .index = existingIt->second.index,
+                    .blockCount = existingIt->second.blockCount,
+                    .bufferStorageSize = existingIt->second.bufferStorageSize,
+                });
+                return existingIt->second.index;
             }
         }
 
         const uint64_t requiredStorageSize = getRequiredBufferStorageSize(mElementStorageSize, dataStorageSize, instanceCount);
-        if (requiredStorageSize == 0)
-        {
-            throw std::invalid_argument("BufferComponent cannot allocate a new buffer with zero storage size.");
-        }
-
+        GVM_REQUIRE(requiredStorageSize != 0u, "BufferComponent cannot allocate a new buffer with zero storage size.");
         const uint64_t blockCount = eastl::max<uint64_t>(1u, getBlockCountFromDataStorageSize(requiredStorageSize));
-        index = mFreeList.allocIndex(blockCount);
-        componentUseInfo.bufferName = bufferName;
-        componentUseInfo.index = index;
-        componentUseInfo.blockCount = blockCount;
-        componentUseInfo.bufferStorageSize = requiredStorageSize;
-
+        const RenderComponentIndex index = mFreeList.allocIndex(blockCount);
         if (!bufferName.empty())
         {
             mBufferUseInfos.emplace(bufferName, BufferUseInfo{
-                                                    .index = index,
-                                                    .blockCount = blockCount,
-                                                    .useCount = 1,
-                                                    .bufferStorageSize = requiredStorageSize,
-                                                });
+                .index = index,
+                .blockCount = blockCount,
+                .useCount = 1,
+                .bufferStorageSize = requiredStorageSize,
+            });
         }
-
-        mEntities.write(entity, componentUseInfo);
-        mComponentIndex.write(entity, componentUseInfo.index);
-
-        this->mComponentIndexBuffer->reserveGPUBytes((entity + 1) * sizeof(RenderComponentIndex));
-        this->mDataBuffer->reserveGPUBytes((uint64_t(componentUseInfo.index) * mElementStorageSize) + componentUseInfo.bufferStorageSize);
-
+        recordEntityAllocation(entity, ComponentUseInfo{
+            .bufferName = bufferName,
+            .index = index,
+            .blockCount = blockCount,
+            .bufferStorageSize = requiredStorageSize,
+        });
         return index;
     }
 
     RenderComponentIndexCopyInfo BufferComponent::getComponentIndexAllocInfo(RenderEntityIndex entity, StagingLinearAllocator &allocator)
     {
-        RenderComponentIndexCopyInfo info{};
         if (!mComponentIndex.contains(entity))
         {
-            return info;
+            return {};
         }
-        const RenderComponentIndex componentIndex = mComponentIndex.read(entity);
-        info.GPUBufferDstOffset = entity * sizeof(RenderComponentIndex);
-        info.size = sizeof(RenderComponentIndex);
-        info.CPUDataSrcOffset = allocator.appendRaw(&componentIndex, info.size, alignof(RenderComponentIndex));
-        return info;
+        return stageComponentIndexCopy(entity, mComponentIndex.read(entity), allocator);
     }
 
-    /** Records a null index only for a live binding, before RenderSet releases its allocation. */
     RenderComponentIndexCopyInfo BufferComponent::getComponentIndexRemoveInfo(
         RenderEntityIndex entity, StagingLinearAllocator &allocator)
     {
-        RenderComponentIndexCopyInfo info{};
         if (!check(entity))
         {
-            return info;
+            return {};
         }
-        info.GPUBufferDstOffset = entity * sizeof(RenderComponentIndex);
-        info.size = sizeof(RenderComponentIndex);
-        info.CPUDataSrcOffset = allocator.appendRaw(&RenderComponentNullIndex, info.size,
-                                                    alignof(RenderComponentIndex));
-        return info;
+        return stageComponentIndexCopy(entity, RenderComponentNullIndex, allocator);
     }
 
     uint64_t BufferComponent::getPerEntityComponentIndexStorageBytes() const
@@ -174,41 +150,6 @@ namespace GVM::Core
         return mComponentIndexBuffer != nullptr ? mComponentIndexBuffer->gpuBuffer() : GVM::RHI::Buffer{};
     }
 
-    void BufferComponent::appendBindGroupLayoutEntries(eastl::vector<GVM::RHI::BindGroupLayoutEntry> &entries, uint32_t &bindingIndex) const
-    {
-        GVM::RHI::BindGroupLayoutEntry componentIndexEntry = {};
-        componentIndexEntry.binding = bindingIndex++;
-        componentIndexEntry.visibility = GVM::RHI::ShaderStage::Compute | GVM::RHI::ShaderStage::Vertex | GVM::RHI::ShaderStage::Fragment;
-        componentIndexEntry.buffer.type = GVM::RHI::BufferBindingType::Storage;
-        componentIndexEntry.buffer.access = GVM::RHI::StorageBufferAccess::ReadOnly;
-        entries.push_back(componentIndexEntry);
-
-        GVM::RHI::BindGroupLayoutEntry resourceEntry = getBindGroupLayoutEntry();
-        resourceEntry.binding = bindingIndex++;
-        resourceEntry.visibility = GVM::RHI::ShaderStage::Compute | GVM::RHI::ShaderStage::Vertex | GVM::RHI::ShaderStage::Fragment;
-        entries.push_back(resourceEntry);
-    }
-
-    void BufferComponent::appendBindGroupEntries(eastl::vector<GVM::RHI::BindGroupEntry> &entries, uint32_t &bindingIndex) const
-    {
-        GVM::RHI::BindGroupEntry componentIndexEntry = {};
-        componentIndexEntry.binding = bindingIndex++;
-        componentIndexEntry.buffer = GVM::RHI::BufferRange(getComponentIndexBuffer());
-        entries.push_back(componentIndexEntry);
-
-        GVM::RHI::BindGroupEntry resourceEntry = getResourceBindGroupEntry();
-        resourceEntry.binding = bindingIndex++;
-        entries.push_back(resourceEntry);
-    }
-
-    RenderComponentBindingGeneration BufferComponent::getBindGroupGeneration() const
-    {
-        return {
-            .resource = getResourceGenerationCounter(),
-            .componentIndex = getComponentIndexBufferGenerationCounter(),
-        };
-    }
-
     uint64_t BufferComponent::getResourceGenerationCounter() const
     {
         return mDataBuffer != nullptr ? mDataBuffer->generation() : 0u;
@@ -221,29 +162,25 @@ namespace GVM::Core
 
     bool BufferComponent::check(const eastl::string &bufferName) const
     {
-        std::lock_guard lock(mMtx);
-        if (bufferName.empty())
-        {
-            return false;
-        }
-        auto res = mBufferUseInfos.find(bufferName);
-        return res != mBufferUseInfos.end();
+        return !bufferName.empty() && mBufferUseInfos.find(bufferName) != mBufferUseInfos.end();
     }
 
-    /** Tests allocation ownership; CPU index-array padding does not represent a binding. */
     bool BufferComponent::check(RenderEntityIndex entity) const
     {
-        std::lock_guard lock(mMtx);
-        return mEntities.contains(entity) && mEntities.read(entity).bufferStorageSize != 0;
+        return getComponentIndexByEntity(entity) != RenderComponentNullIndex;
     }
 
     RenderComponentIndex BufferComponent::getComponentIndexByEntity(RenderEntityIndex entity) const
     {
-        if (check(entity) == false)
+        RenderComponentIndex result = RenderComponentNullIndex;
+        mEntities.withRead(entity, [&result](const ComponentUseInfo &info)
         {
-            return RenderComponentNullIndex;
-        }
-        return mEntities.read(entity).index;
+            if (info.bufferStorageSize != 0u)
+            {
+                result = info.index;
+            }
+        });
+        return result;
     }
 
     GVM::RHI::BindGroupLayoutEntry BufferComponent::getBindGroupLayoutEntry() const
@@ -253,7 +190,6 @@ namespace GVM::Core
         entry.buffer.type = GVM::RHI::BufferBindingType::Storage;
         entry.buffer.access = GVM::RHI::StorageBufferAccess::ReadWrite;
         entry.maxCount = 1;
-
         return entry;
     }
 
@@ -261,17 +197,12 @@ namespace GVM::Core
     {
         GVM::RHI::BindGroupEntry entry = {};
         entry.buffer = GVM::RHI::BufferRange(getDataBuffer());
-
         return entry;
     }
 
     uint64_t BufferComponent::getResourceElementCountForRenderSetAccessBounds() const
     {
-        if (mElementStorageSize == 0u)
-        {
-            return 0u;
-        }
-        return mDataBuffer != nullptr ? (mDataBuffer->gpuCapacityBytes() / mElementStorageSize) : 0u;
+        return (mElementStorageSize != 0u && mDataBuffer != nullptr) ? (mDataBuffer->gpuCapacityBytes() / mElementStorageSize) : 0u;
     }
 
     uint64_t BufferComponent::getComponentIndexElementCountForRenderSetAccessBounds() const
@@ -281,13 +212,9 @@ namespace GVM::Core
 
     uint64_t BufferComponent::getComponentStorageByteByName(const eastl::string &bufferName) const
     {
-        std::lock_guard lock(mMtx);
-        auto res = mBufferUseInfos.find(bufferName);
-        if (res != mBufferUseInfos.end())
-        {
-            return res->second.bufferStorageSize;
-        }
-        throw std::runtime_error(std::string("cannot find buffer component: ") + bufferName.c_str());
+        const auto res = mBufferUseInfos.find(bufferName);
+        GVM_REQUIRE(res != mBufferUseInfos.end(), "BufferComponent::getComponentStorageByteByName failed to find named buffer.");
+        return res->second.bufferStorageSize;
     }
 
     uint64_t BufferComponent::getComponentElementStorageBytes() const
@@ -295,44 +222,82 @@ namespace GVM::Core
         return mElementStorageSize;
     }
 
-    void BufferComponent::resizeBuffer()
+    uint64_t BufferComponent::getDataBufferCopyOffset(RenderEntityIndex entity, uint32_t instanceStartIndex) const
     {
-        this->mComponentIndexBuffer->commitStorage();
-        this->mDataBuffer->commitStorage();
+        ComponentUseInfo useInfo = {};
+        const bool found = mEntities.withRead(entity, [&useInfo](const ComponentUseInfo &info) { useInfo = info; });
+        GVM_REQUIRE(found && useInfo.bufferStorageSize != 0u && useInfo.index != RenderComponentNullIndex,
+            "BufferComponent::getDataBufferCopyOffset requires an allocated entity component.");
+        return checkedMulU64(
+            uint64_t(useInfo.index) + uint64_t(instanceStartIndex),
+            mElementStorageSize,
+            "BufferComponent::getDataBufferCopyOffset overflowed uint64_t.");
     }
 
-
-    uint32_t BufferComponent::getDataBufferCopyOffset(RenderEntityIndex entity, uint32_t instanceStartIndex) const
+    uint64_t BufferComponent::validateAndResolveUpdateOffset(
+        RenderEntityIndex entity,
+        uint64_t dataStorageSize,
+        uint32_t instanceStartIndex,
+        uint32_t instanceCount) const
     {
-        const auto &componentInfo = mEntities.read(entity);
-        return (uint32_t)((componentInfo.index + instanceStartIndex) * mElementStorageSize);
+        ComponentUseInfo useInfo = {};
+        const bool found = mEntities.withRead(entity, [&useInfo](const ComponentUseInfo &info) { useInfo = info; });
+        GVM_REQUIRE(found && useInfo.bufferStorageSize != 0u && useInfo.index != RenderComponentNullIndex,
+            "RenderSet BufferComponent update requires an allocated entity component.");
+        GVM_REQUIRE(mElementStorageSize != 0u, "BufferComponent has zero element storage size.");
+        const uint64_t requiredStorageSize = checkedMulU64(
+            uint64_t(instanceCount), mElementStorageSize, "RenderSet BufferComponent update size overflowed uint64_t.");
+        GVM_REQUIRE(dataStorageSize == requiredStorageSize,
+            "RenderSet BufferComponent update payload must exactly match its element range.");
+        const uint64_t updateByteOffset = checkedMulU64(
+            uint64_t(instanceStartIndex), mElementStorageSize, "RenderSet BufferComponent update offset overflowed uint64_t.");
+        GVM_REQUIRE(updateByteOffset <= useInfo.bufferStorageSize && dataStorageSize <= useInfo.bufferStorageSize - updateByteOffset,
+            "RenderSet BufferComponent update exceeds the entity allocation.");
+        return checkedMulU64(
+            uint64_t(useInfo.index) + uint64_t(instanceStartIndex),
+            mElementStorageSize,
+            "RenderSet BufferComponent update destination offset overflowed uint64_t.");
     }
 
-    void BufferComponent::update()
+    bool BufferComponent::needsStorageExpansion() const
     {
-        this->mComponentIndexBuffer->commitStorage();
-        this->mDataBuffer->commitStorage();
+        return (mComponentIndexBuffer != nullptr && mComponentIndexBuffer->needsExpansion()) ||
+            (mDataBuffer != nullptr && mDataBuffer->needsExpansion());
     }
 
+    void BufferComponent::expandStorage(
+        GVM::RHI::Device device,
+        const GVM::RHI::Buffer &patternBuffer,
+        eastl::vector<ComputePassTaskDescriptor> &computeTasks)
+    {
+        RenderSetUpdateDetail::expandGPUVectorForCompute(device, patternBuffer, mComponentIndexBuffer.get(), true, 0xFFu, computeTasks);
+        RenderSetUpdateDetail::expandGPUVectorForCompute(device, patternBuffer, mDataBuffer.get(), false, 0u, computeTasks);
+    }
 
-    /** Releases one live allocation; sparse padding and repeated removals are no-ops. */
+    void BufferComponent::populateViewComponentData(Private::RenderSetViewComponentData &outData) const
+    {
+        outData.indexBuffer = mComponentIndexBuffer != nullptr ? mComponentIndexBuffer->gpuBuffer() : GVM::RHI::Buffer{};
+        outData.dataBuffer = mDataBuffer != nullptr ? mDataBuffer->gpuBuffer() : GVM::RHI::Buffer{};
+    }
+
     void BufferComponent::remove(RenderEntityIndex entity)
     {
-        std::lock_guard lock(mMtx);
-        if (!mEntities.contains(entity) || mEntities.read(entity).bufferStorageSize == 0)
+        if (!mEntities.contains(entity))
         {
             return;
         }
-        auto componentInfo = mEntities.read(entity);
-
-        if (mBufferUseInfos.find(componentInfo.bufferName) != mBufferUseInfos.end())
+        const auto componentInfo = mEntities.read(entity);
+        if (componentInfo.bufferStorageSize == 0u)
         {
-            auto &bufferUseInfo = mBufferUseInfos.at(componentInfo.bufferName);
-            bufferUseInfo.useCount--;
-            if (bufferUseInfo.useCount == 0)
+            return;
+        }
+        auto namedIt = mBufferUseInfos.find(componentInfo.bufferName);
+        if (namedIt != mBufferUseInfos.end())
+        {
+            if (--namedIt->second.useCount == 0)
             {
-                mFreeList.collectIndex(bufferUseInfo.index, bufferUseInfo.blockCount);
-                mBufferUseInfos.erase(componentInfo.bufferName);
+                mFreeList.collectIndex(namedIt->second.index, namedIt->second.blockCount);
+                mBufferUseInfos.erase(namedIt);
             }
         }
         else
@@ -358,6 +323,11 @@ namespace GVM::Core
         mComponentIndex.clear();
         mEntities.clear();
         mBufferUseInfos.clear();
+        mFreeList.reset();
     }
 
+    const eastl::string &BufferComponent::getComponentName() const noexcept
+    {
+        return mBufferComponentName;
+    }
 } // namespace GVM::Core

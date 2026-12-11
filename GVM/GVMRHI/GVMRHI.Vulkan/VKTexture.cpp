@@ -1,419 +1,172 @@
 #include "VKTexture.hpp"
 
 #include "VKDevice.hpp"
+#include "VKDiagnostics.hpp"
 #include "VKEnumUtils.hpp"
-#include "VKLogging.hpp"
 #include "VKQueue.hpp"
-#include "VKTextureView.hpp"
 #include <GVMRHI/Private/GEnumUtils.hpp>
 
-#include <stdexcept>
+#include <EASTL/algorithm.h>
+#include <EASTL/make_intrusive.h>
 #include <EASTL/string.h>
-#include <EASTL/atomic.h>
 
 namespace GVM::RHI::Vulkan
 {
-    vk::Image VKTexture::getNativeImage() const
-    {
-        return mImage;
-    }
-
-    TextureUsageFlags VKTexture::getUsage() const
-    {
-        return mDescriptor.usage;
-    }
-
-    TextureDimension VKTexture::getDimension() const
-    {
-        return mDescriptor.dimension;
-    }
-
-    vk::ImageLayout VKTexture::getSteadyStateLayout() const
-    {
-        ScopedLock lock(mCachedStateMutex);
-        return mSteadyStateLayout;
-    }
-
-    bool VKTexture::hasSteadyStateLayout() const
-    {
-        ScopedLock lock(mCachedStateMutex);
-        return mSteadyStateLayout != vk::ImageLayout::eUndefined;
-    }
-
-    vk::ImageSubresourceRange VKTexture::buildWholeTextureRange(TextureAspectFlags aspectMask) const
-    {
-        return buildSubresourceRange(
-            aspectMask,
-            0u,
-            mDescriptor.mipLevelCount,
-            0u,
-            getCachedArrayLayerCount());
-    }
-
-    uint32_t VKTexture::getCachedArrayLayerCount() const
-    {
-        return mCachedArrayLayerCount;
-    }
-
-    bool VKTexture::isExternalImage() const
-    {
-        return !mOwnsAllocation;
-    }
-
-    bool VKTexture::is3D() const
-    {
-        return mDescriptor.dimension == TextureDimension::e3D;
-    }
-
-    const TextureDescriptor &VKTexture::getDescriptor() const
-    {
-        return mDescriptor;
-    }
-
     namespace
     {
-        constexpr eastl::string_view TextureLogCategory = "gvmrhi.vulkan.texture";
-
-        vk::ImageLayout resolveSteadyStateLayout(TextureUsageFlags usage, TextureFormat format)
-        {
-            const bool hasTextureBinding = (usage & TextureUsage::TextureBinding) != 0u;
-            const bool hasStorageBinding = (usage & TextureUsage::StorageBinding) != 0u;
-
-            if ((usage & TextureUsage::RenderAttachment) != 0u)
-            {
-                return isDepthStencilFormat(format)
-                    ? vk::ImageLayout::eDepthStencilAttachmentOptimal
-                    : vk::ImageLayout::eColorAttachmentOptimal;
-            }
-            if (hasTextureBinding && hasStorageBinding)
-            {
-                // Mixed sampled+storage textures routinely ping-pong between
-                // GENERAL and SHADER_READ_ONLY_OPTIMAL during steady-state
-                // screen-space workloads. Leaving them in their last known
-                // layout avoids paying a backend-invented restore at encoder
-                // finalization; later passes still issue explicit subresource
-                // transitions based on actual usage.
-                return vk::ImageLayout::eUndefined;
-            }
-            if (hasTextureBinding)
-            {
-                return vk::ImageLayout::eShaderReadOnlyOptimal;
-            }
-            if (hasStorageBinding)
-            {
-                // Storage-only textures do not have a portable, stage-agnostic idle
-                // layout. Keep their last known usage state instead of forcing an
-                // imprecise GENERAL restore at command-buffer finalization.
-                return vk::ImageLayout::eUndefined;
-            }
-            if ((usage & TextureUsage::CopySrc) != 0u)
-            {
-                return vk::ImageLayout::eTransferSrcOptimal;
-            }
-            if ((usage & TextureUsage::CopyDst) != 0u)
-            {
-                return vk::ImageLayout::eTransferDstOptimal;
-            }
-            return vk::ImageLayout::eUndefined;
-        }
-
+        /** Returns the Vulkan image array layer count (1 for 3D textures). */
         uint32_t resolveImageArrayLayers(const TextureDescriptor &descriptor)
         {
             return descriptor.dimension == TextureDimension::e3D ? 1u : descriptor.arrayLayerCount;
         }
 
-        TextureViewDescriptor buildDefaultTextureViewDescriptor(const TextureDescriptor &descriptor)
+        /** Validates portable texture dimensions, layer counts, and transient attachment constraints. */
+        void validatePortableTextureDescriptor(const TextureDescriptor &descriptor)
         {
-            TextureViewDescriptor defaultDescriptor = {};
-            defaultDescriptor.format = descriptor.format;
-            defaultDescriptor.dimension = GVM::RHI::Private::getTextureViewDimension(descriptor.dimension, descriptor.arrayLayerCount);
-            defaultDescriptor.baseMipLevel = 0u;
-            defaultDescriptor.mipLevelCount = descriptor.mipLevelCount;
-            defaultDescriptor.baseArrayLayer = 0u;
-            defaultDescriptor.arrayLayerCount = resolveImageArrayLayers(descriptor);
-            defaultDescriptor.aspect = TextureAspect::All;
-            return defaultDescriptor;
-        }
-
-        using Private::describeTextureDimension;
-        using Private::describeTextureLabel;
-        using Private::describeTextureShape;
-
-        void validatePortableTextureDescriptorOrThrow(const TextureDescriptor &descriptor)
-        {
+            GVM_REQUIRE(!Private::hasStencilAspect(descriptor.format),
+                "VKTexture::init: stencil texture formats are not supported yet.");
+            GVM_REQUIRE(descriptor.size.width != 0u && descriptor.size.height != 0u && descriptor.size.depth != 0u &&
+                descriptor.mipLevelCount != 0u && descriptor.arrayLayerCount != 0u,
+                "VKTexture::init requires non-zero dimensions, mipLevelCount, and arrayLayerCount.");
             if (descriptor.dimension == TextureDimension::e1D)
             {
-                if (descriptor.size.height != 1u || descriptor.size.depth != 1u)
-                {
-                    throw std::invalid_argument((
-                        "VKTexture::init texture '" + describeTextureLabel(descriptor) +
-                        "' uses invalid height/depth (" + eastl::to_string(descriptor.size.height) +
-                        "x" + eastl::to_string(descriptor.size.depth) +
-                        ") for a 1D texture. Actual descriptor: " + describeTextureShape(descriptor) + ".").c_str());
-                }
-                if (descriptor.arrayLayerCount != 1u)
-                {
-                    throw std::invalid_argument((
-                        "VKTexture::init texture '" + describeTextureLabel(descriptor) +
-                        "' is 1D but requests arrayLayerCount=" + eastl::to_string(descriptor.arrayLayerCount) +
-                        ". The current Vulkan backend does not legalize 1D texture arrays. Actual descriptor: " +
-                        describeTextureShape(descriptor) + ".").c_str());
-                }
+                GVM_REQUIRE(descriptor.size.height == 1u && descriptor.size.depth == 1u && descriptor.arrayLayerCount == 1u,
+                    "VKTexture::init 1D texture requires height == 1, depth == 1, and arrayLayerCount == 1.");
             }
-
-            if (descriptor.dimension != TextureDimension::e3D && descriptor.size.depth != 1u)
-            {
-                throw std::invalid_argument((
-                    "VKTexture::init texture '" + describeTextureLabel(descriptor) +
-                    "' uses non-3D depth " + eastl::to_string(descriptor.size.depth) +
-                    " for a " + describeTextureDimension(descriptor.dimension) +
-                    " texture. Actual descriptor: " + describeTextureShape(descriptor) + ".").c_str());
-            }
-
-            if (descriptor.dimension == TextureDimension::e3D && descriptor.arrayLayerCount != 1u)
-            {
-                throw std::invalid_argument((
-                    "VKTexture::init texture '" + describeTextureLabel(descriptor) +
-                    "' is 3D but requests arrayLayerCount=" + eastl::to_string(descriptor.arrayLayerCount) +
-                    ". The current Vulkan backend does not legalize 3D texture arrays. Actual descriptor: " +
-                    describeTextureShape(descriptor) + ".").c_str());
-            }
-
+            GVM_REQUIRE(descriptor.dimension == TextureDimension::e3D || descriptor.size.depth == 1u,
+                "VKTexture::init non-3D texture requires depth == 1.");
+            GVM_REQUIRE(descriptor.dimension != TextureDimension::e3D || descriptor.arrayLayerCount == 1u,
+                "VKTexture::init 3D texture requires arrayLayerCount == 1.");
             if (descriptor.storageMode == TextureStorageMode::TransientAttachment)
             {
-                constexpr TextureUsageFlags persistentTextureAccess =
-                    TextureUsage::TextureBinding |
-                    TextureUsage::StorageBinding |
-                    TextureUsage::CopySrc |
-                    TextureUsage::CopyDst;
-
-                if ((descriptor.usage & TextureUsage::RenderAttachment) == 0u ||
-                    (descriptor.usage & TextureUsage::PixelLocalAttachment) == 0u)
-                {
-                    throw std::invalid_argument((
-                        "VKTexture::init texture '" + describeTextureLabel(descriptor) +
-                        "' uses TextureStorageMode::TransientAttachment without RenderAttachment|PixelLocalAttachment usage.").c_str());
-                }
-
-                if ((descriptor.usage & persistentTextureAccess) != 0u)
-                {
-                    throw std::invalid_argument((
-                        "VKTexture::init texture '" + describeTextureLabel(descriptor) +
-                        "' uses TextureStorageMode::TransientAttachment with sampled/storage/copy usage. Transient pixel-local attachments must not be sampled, stored, or copied outside the render pass.").c_str());
-                }
-
-                if (descriptor.dimension != TextureDimension::e2D || descriptor.mipLevelCount != 1u || descriptor.arrayLayerCount != 1u)
-                {
-                    throw std::invalid_argument((
-                        "VKTexture::init texture '" + describeTextureLabel(descriptor) +
-                        "' uses TextureStorageMode::TransientAttachment but is not a single-mip single-layer 2D pixel-local attachment. Actual descriptor: " +
-                        describeTextureShape(descriptor) + ".").c_str());
-                }
+                constexpr TextureUsageFlags persistentAccess =
+                    TextureUsage::TextureBinding | TextureUsage::StorageBinding | TextureUsage::CopySrc | TextureUsage::CopyDst;
+                GVM_REQUIRE((descriptor.usage & TextureUsage::RenderAttachment) != 0u &&
+                    (descriptor.usage & TextureUsage::PixelLocalAttachment) != 0u &&
+                    (descriptor.usage & persistentAccess) == 0u &&
+                    descriptor.dimension == TextureDimension::e2D && descriptor.mipLevelCount == 1u && descriptor.arrayLayerCount == 1u,
+                    "VKTexture::init TransientAttachment requires a single-mip single-layer 2D RenderAttachment|PixelLocalAttachment texture.");
             }
         }
 
-        void requireOptimalTilingFeature(
-            const vk::FormatProperties &formatProperties,
-            vk::FormatFeatureFlags requiredFeatures,
-            const char *featureName,
-            const TextureDescriptor &descriptor)
+        /** Verifies the physical device advertises the required optimal-tiling feature for descriptor.format. */
+        void requireOptimalTilingFeature(const vk::FormatProperties &props, vk::FormatFeatureFlags required)
         {
-            if ((formatProperties.optimalTilingFeatures & requiredFeatures) == requiredFeatures)
-            {
-                return;
-            }
-
-            throw std::runtime_error((
-                "VKTexture::init texture '" + describeTextureLabel(descriptor) +
-                "' requires Vulkan optimal-tiling format feature '" + featureName +
-                "', but the selected device does not advertise it for format enum " +
-                eastl::to_string(static_cast<uint32_t>(descriptor.format)) + ".").c_str());
+            GVM_REQUIRE((props.optimalTilingFeatures & required) == required,
+                "VKTexture::init requires a Vulkan optimal-tiling format feature unsupported by this device.");
         }
 
+        /** Maps a TextureUsage flag to the Vulkan optimal-tiling format feature it requires. */
+        struct UsageFeatureCheck
+        {
+            TextureUsageFlags usage;
+            vk::FormatFeatureFlagBits feature;
+        };
+
+        /** Verifies optimal-tiling format feature support for every requested TextureUsage flag. */
         void validateTextureFormatSupport(VKDevice *device, const TextureDescriptor &descriptor)
         {
-            const vk::FormatProperties &formatProperties = device->getCapabilities().getTextureFormatProperties(descriptor.format);
-
-            if ((descriptor.usage & TextureUsage::TextureBinding) != 0u)
+            const vk::FormatProperties &props = device->getCapabilities().getTextureFormatProperties(descriptor.format);
+            constexpr UsageFeatureCheck checks[] = {
+                {TextureUsage::TextureBinding, vk::FormatFeatureFlagBits::eSampledImage},
+                {TextureUsage::StorageBinding, vk::FormatFeatureFlagBits::eStorageImage},
+                {TextureUsage::CopySrc, vk::FormatFeatureFlagBits::eTransferSrc},
+                {TextureUsage::CopyDst, vk::FormatFeatureFlagBits::eTransferDst},
+            };
+            for (const UsageFeatureCheck &check : checks)
             {
-                requireOptimalTilingFeature(
-                    formatProperties,
-                    vk::FormatFeatureFlagBits::eSampledImage,
-                    "sampled image",
-                    descriptor);
-            }
-            if ((descriptor.usage & TextureUsage::StorageBinding) != 0u)
-            {
-                requireOptimalTilingFeature(
-                    formatProperties,
-                    vk::FormatFeatureFlagBits::eStorageImage,
-                    "storage image",
-                    descriptor);
-            }
-            if ((descriptor.usage & TextureUsage::CopySrc) != 0u)
-            {
-                requireOptimalTilingFeature(
-                    formatProperties,
-                    vk::FormatFeatureFlagBits::eTransferSrc,
-                    "transfer source",
-                    descriptor);
-            }
-            if ((descriptor.usage & TextureUsage::CopyDst) != 0u)
-            {
-                requireOptimalTilingFeature(
-                    formatProperties,
-                    vk::FormatFeatureFlagBits::eTransferDst,
-                    "transfer destination",
-                    descriptor);
+                if ((descriptor.usage & check.usage) != 0u)
+                {
+                    requireOptimalTilingFeature(props, check.feature);
+                }
             }
             if ((descriptor.usage & TextureUsage::RenderAttachment) != 0u)
             {
                 const bool depthStencil = isDepthStencilFormat(descriptor.format);
                 requireOptimalTilingFeature(
-                    formatProperties,
-                    depthStencil
-                        ? vk::FormatFeatureFlags(vk::FormatFeatureFlagBits::eDepthStencilAttachment)
-                        : vk::FormatFeatureFlags(vk::FormatFeatureFlagBits::eColorAttachment),
-                    depthStencil ? "depth-stencil attachment" : "color attachment",
-                    descriptor);
-            }
-        }
-
-        /// Creates a Vulkan transient pixel-local image using device-local memory while preferring lazily allocated memory when the driver exposes it for the exact image usage.
-        void createTransientAttachmentImage(VKDevice &device, const TextureDescriptor &descriptor, const VkImageCreateInfo &imageCreateInfo, vk::Image &outImage, VmaAllocation &outAllocation, VmaAllocationInfo &outAllocationInfo)
-        {
-            VmaAllocationCreateInfo allocationCreateInfo = {};
-            allocationCreateInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-            allocationCreateInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-            allocationCreateInfo.preferredFlags = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
-
-            const VkResult createResult = vmaCreateImage(
-                device.getAllocator(),
-                &imageCreateInfo,
-                &allocationCreateInfo,
-                reinterpret_cast<VkImage *>(&outImage),
-                &outAllocation,
-                &outAllocationInfo);
-            if (createResult != VK_SUCCESS)
-            {
-                throw std::runtime_error((
-                    "VKTexture::init texture '" + describeTextureLabel(descriptor) +
-                    "' failed to allocate transient pixel-local image memory.").c_str());
+                    props, depthStencil ? vk::FormatFeatureFlags(vk::FormatFeatureFlagBits::eDepthStencilAttachment)
+                                        : vk::FormatFeatureFlags(vk::FormatFeatureFlagBits::eColorAttachment));
             }
         }
     } // namespace
 
+    vk::Image VKTexture::getNativeImage() const { return mImage; }
+    TextureUsageFlags VKTexture::getUsage() const { return mDescriptor.usage; }
+    TextureDimension VKTexture::getDimension() const { return mDescriptor.dimension; }
+    uint32_t VKTexture::getCachedArrayLayerCount() const { return mCachedArrayLayerCount; }
+    bool VKTexture::isExternalImage() const { return !mOwnsAllocation; }
+    bool VKTexture::is3D() const { return mDescriptor.dimension == TextureDimension::e3D; }
+    const TextureDescriptor &VKTexture::getDescriptor() const { return mDescriptor; }
+    const eastl::shared_ptr<Internal::LogContext> &VKTexture::getLogContext() const { return mLogContext; }
+    uint32_t VKTexture::getWidth() const { return mDescriptor.size.width; }
+    uint32_t VKTexture::getHeight() const { return mDescriptor.size.height; }
+    uint32_t VKTexture::getDepth() const { return mDescriptor.size.depth; }
+    uint32_t VKTexture::getMipLevelCount() const { return mDescriptor.mipLevelCount; }
+    uint32_t VKTexture::getArrayLayerCount() const { return mDescriptor.arrayLayerCount; }
+    TextureFormat VKTexture::getFormat() const { return mDescriptor.format; }
+
     void VKTexture::init(VKDevice *device, const TextureDescriptor &descriptor)
     {
-        if (device == nullptr)
-        {
-            throw std::invalid_argument("VKTexture::init requires a valid device.");
-        }
-        if (descriptor.size.width == 0 || descriptor.size.height == 0 || descriptor.size.depth == 0)
-        {
-            throw std::invalid_argument("VKTexture::init requires non-zero texture dimensions.");
-        }
-        if (descriptor.mipLevelCount == 0 || descriptor.arrayLayerCount == 0)
-        {
-            throw std::invalid_argument("VKTexture::init requires at least one mip level and one array layer.");
-        }
-        validatePortableTextureDescriptorOrThrow(descriptor);
+        GVM_REQUIRE(device != nullptr, "VKTexture::init requires a valid device.");
+        validatePortableTextureDescriptor(descriptor);
         validateTextureFormatSupport(device, descriptor);
 
         mDevice = device;
         mLogContext = device->getLogContext();
         mDescriptor = descriptor;
         mLabelName = descriptor.label;
-        mSteadyStateLayout = resolveSteadyStateLayout(descriptor.usage, descriptor.format);
         mCachedArrayLayerCount = resolveImageArrayLayers(descriptor);
-        mDevice->getPresentManager().unregisterDirectPresentTexture(this);
         mOwnsAllocation = true;
 
-        vk::ImageCreateFlags createFlags{};
-        if (descriptor.dimension == TextureDimension::e2D && descriptor.arrayLayerCount >= 6 && (descriptor.arrayLayerCount % 6u) == 0u)
+        vk::ImageCreateInfo imageInfo = {};
+        if (descriptor.dimension == TextureDimension::e2D && descriptor.arrayLayerCount >= 6u && (descriptor.arrayLayerCount % 6u) == 0u)
         {
-            createFlags |= vk::ImageCreateFlagBits::eCubeCompatible;
+            imageInfo.flags = vk::ImageCreateFlagBits::eCubeCompatible;
         }
-
-        vk::ImageCreateInfo imageCreateInfo = {};
-        imageCreateInfo.flags = createFlags;
-        imageCreateInfo.imageType = translateTextureDimension(descriptor.dimension);
-        imageCreateInfo.format = translateTextureFormat(descriptor.format);
-        imageCreateInfo.extent = vk::Extent3D{
+        imageInfo.imageType = translateTextureDimension(descriptor.dimension);
+        imageInfo.format = translateTextureFormat(descriptor.format);
+        imageInfo.extent = vk::Extent3D{
             descriptor.size.width,
             descriptor.dimension == TextureDimension::e1D ? 1u : descriptor.size.height,
             descriptor.dimension == TextureDimension::e3D ? descriptor.size.depth : 1u};
-        imageCreateInfo.mipLevels = descriptor.mipLevelCount;
-        imageCreateInfo.arrayLayers = resolveImageArrayLayers(descriptor);
-        imageCreateInfo.samples = vk::SampleCountFlagBits::e1;
-        imageCreateInfo.tiling = vk::ImageTiling::eOptimal;
-        imageCreateInfo.usage = translateTextureUsage(descriptor.usage, descriptor.format);
-        if (descriptor.storageMode == TextureStorageMode::TransientAttachment)
+        imageInfo.mipLevels = descriptor.mipLevelCount;
+        imageInfo.arrayLayers = mCachedArrayLayerCount;
+        imageInfo.samples = vk::SampleCountFlagBits::e1;
+        imageInfo.tiling = vk::ImageTiling::eOptimal;
+        imageInfo.usage = translateTextureUsage(descriptor.usage, descriptor.format);
+        const bool isTransient = descriptor.storageMode == TextureStorageMode::TransientAttachment;
+        if (isTransient)
         {
-            imageCreateInfo.usage |= vk::ImageUsageFlagBits::eTransientAttachment;
+            imageInfo.usage |= vk::ImageUsageFlagBits::eTransientAttachment;
         }
-        const auto families = device->queueFamilyIndices();
-        mConcurrentSharing = families.size() > 1 && descriptor.storageMode != TextureStorageMode::TransientAttachment;
-        if (mConcurrentSharing)
-        {
-            imageCreateInfo.sharingMode = vk::SharingMode::eConcurrent;
-            imageCreateInfo.queueFamilyIndexCount = static_cast<uint32_t>(families.size());
-            imageCreateInfo.pQueueFamilyIndices = families.data();
-        }
-        else
-        {
-            imageCreateInfo.sharingMode = vk::SharingMode::eExclusive;
-        }
-        imageCreateInfo.initialLayout = vk::ImageLayout::eUndefined;
+        imageInfo.sharingMode = vk::SharingMode::eExclusive;
+        imageInfo.initialLayout = vk::ImageLayout::eUndefined;
 
-        const VkImageCreateInfo nativeImageCreateInfo = static_cast<VkImageCreateInfo>(imageCreateInfo);
-        VkImage nativeImage = VK_NULL_HANDLE;
-        if (descriptor.storageMode == TextureStorageMode::TransientAttachment)
+        const VkImageCreateInfo nativeInfo = static_cast<VkImageCreateInfo>(imageInfo);
+        VmaAllocationCreateInfo allocInfo = {};
+        allocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        if (isTransient)
         {
-            createTransientAttachmentImage(*mDevice, descriptor, nativeImageCreateInfo, mImage, mAllocation, mAllocationInfo);
+            allocInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            allocInfo.preferredFlags = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
         }
-        else
+        VkImage nativeImage = VK_NULL_HANDLE;
+        GVM_REQUIRE(vmaCreateImage(mDevice->getAllocator(), &nativeInfo, &allocInfo, &nativeImage, &mAllocation, &mAllocationInfo) == VK_SUCCESS,
+            "VKTexture::init failed to allocate image memory.");
+        mImage = nativeImage;
+        if (!isTransient)
         {
-            VmaAllocationCreateInfo allocationCreateInfo = {};
-            allocationCreateInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-            VkResult createResult = vmaCreateImage(
-                mDevice->getAllocator(),
-                &nativeImageCreateInfo,
-                &allocationCreateInfo,
-                &nativeImage,
-                &mAllocation,
-                &mAllocationInfo);
-            if (createResult != VK_SUCCESS)
-            {
-                throw std::runtime_error("VKTexture::init failed to allocate image memory.");
-            }
-            mImage = nativeImage;
-            mDevice->setDebugObjectName(vk::ObjectType::eImage, reinterpret_cast<uint64_t>(static_cast<VkImage>(nativeImage)), mLabelName.c_str());
+            mDevice->setDebugObjectName(vk::ObjectType::eImage, reinterpret_cast<uint64_t>(nativeImage), mLabelName.c_str());
         }
         mDestroyed = false;
+        mDevice->getResourceSnapshotTracker().add(mSnapshotSlot, Private::makeTextureSnapshotEntry(mDescriptor));
     }
 
     void VKTexture::initExternalImage(VKDevice *device, const TextureDescriptor &descriptor, vk::Image image)
     {
-        if (device == nullptr)
-        {
-            throw std::invalid_argument("VKTexture::initExternalImage requires a valid device.");
-        }
-        if (!image)
-        {
-            throw std::invalid_argument("VKTexture::initExternalImage requires a valid Vulkan image.");
-        }
-        if (descriptor.size.width == 0 || descriptor.size.height == 0 || descriptor.size.depth == 0)
-        {
-            throw std::invalid_argument("VKTexture::initExternalImage requires non-zero texture dimensions.");
-        }
-        if (descriptor.mipLevelCount == 0 || descriptor.arrayLayerCount == 0)
-        {
-            throw std::invalid_argument("VKTexture::initExternalImage requires at least one mip level and one array layer.");
-        }
-
-        validatePortableTextureDescriptorOrThrow(descriptor);
-
+        GVM_REQUIRE(device != nullptr && static_cast<bool>(image),
+            "VKTexture::initExternalImage requires a valid device and Vulkan image.");
+        validatePortableTextureDescriptor(descriptor);
         mDevice = device;
         mLogContext = device->getLogContext();
         mDescriptor = descriptor;
@@ -421,236 +174,249 @@ namespace GVM::RHI::Vulkan
         mImage = image;
         mAllocation = nullptr;
         mAllocationInfo = {};
-        mDedicatedMemory = nullptr;
-        mSteadyStateLayout = resolveSteadyStateLayout(descriptor.usage, descriptor.format);
         mCachedArrayLayerCount = resolveImageArrayLayers(descriptor);
-        mDevice->getPresentManager().unregisterDirectPresentTexture(this);
         mOwnsAllocation = false;
-        mConcurrentSharing = false;
         mDestroyed = false;
+        mDevice->getResourceSnapshotTracker().add(mSnapshotSlot, Private::makeTextureSnapshotEntry(mDescriptor));
     }
 
-    const eastl::shared_ptr<Internal::LogContext> &VKTexture::getLogContext() const
-    {
-        return mLogContext;
-    }
-
-    TextureView VKTexture::createView(const TextureViewDescriptor &descriptor)
-    {
-        return createViewInternal(descriptor);
-    }
+    TextureView VKTexture::createView(const TextureViewDescriptor &descriptor) { return createViewInternal(descriptor); }
 
     TextureView VKTexture::createView()
     {
-        {
-            ScopedLock lock(mViewCacheMutex);
-            if (!mDefaultViewHandle.isNull())
-            {
-                return mDefaultViewHandle;
-            }
-        }
-        return createViewInternal(buildDefaultTextureViewDescriptor(mDescriptor));
+        return createViewInternal({
+            .format = mDescriptor.format,
+            .dimension = Private::getTextureViewDimension(mDescriptor.dimension, mDescriptor.arrayLayerCount),
+            .baseMipLevel = 0u, .mipLevelCount = mDescriptor.mipLevelCount,
+            .baseArrayLayer = 0u, .arrayLayerCount = resolveImageArrayLayers(mDescriptor), .aspect = TextureAspect::All,
+        });
     }
+
+    void VKTexture::unregisterView(const VKTextureView *view) { ScopedLock lock(mViewCacheMutex); mCachedViews.remove(view); }
 
     TextureView VKTexture::createViewInternal(const TextureViewDescriptor &descriptor)
     {
-        const TextureViewDescriptor resolvedDescriptor = Private::resolveTextureViewDescriptor(mDescriptor, descriptor);
-        const TextureViewDescriptor defaultDescriptor = buildDefaultTextureViewDescriptor(mDescriptor);
+        const TextureViewDescriptor resolved = Private::resolveTextureViewDescriptor(mDescriptor, descriptor);
+        VKDevice *device = nullptr;
+        {
+            ScopedLock lock(mViewCacheMutex);
+            GVM_REQUIRE(!mDestroyed && mDevice != nullptr && static_cast<bool>(mImage),
+                "VKTexture::createView was called after the native Vulkan texture had been destroyed.");
+            if (const TextureView cached = mCachedViews.find(resolved); !cached.isNull())
+            {
+                return cached;
+            }
+            device = mDevice;
+        }
+
+        TextureView created = eastl::make_intrusive<VKTextureView>();
+        static_cast<VKTextureView *>(created.get())->init(*device, Texture(this), resolved);
 
         ScopedLock lock(mViewCacheMutex);
-        if (const TextureView cachedView = mCachedViews.find(resolvedDescriptor); !cachedView.isNull())
+        GVM_REQUIRE(!mDestroyed && static_cast<bool>(mImage),
+            "VKTexture::createView was called after the native Vulkan texture had been destroyed.");
+        if (const TextureView cached = mCachedViews.find(resolved); !cached.isNull())
         {
-            return cachedView;
+            return cached;
         }
-
-        auto *viewImpl = new VKTextureView();
-        try
-        {
-            viewImpl->init(*mDevice, *this, resolvedDescriptor);
-            TextureView handle = mDevice->getResourceRegistry().getTextureViewPool().alloc(viewImpl);
-            mOwnedViews.push_back(handle);
-            mCachedViews.insert(resolvedDescriptor, handle);
-            if (Private::equalTextureViewDescriptors(resolvedDescriptor, defaultDescriptor))
-            {
-                mDefaultViewHandle = handle;
-            }
-            return handle;
-        }
-        catch (...)
-        {
-            delete viewImpl;
-            throw;
-        }
-    }
-
-    uint32_t VKTexture::getWidth() const
-    {
-        return mDescriptor.size.width;
-    }
-
-    uint32_t VKTexture::getHeight() const
-    {
-        return mDescriptor.size.height;
-    }
-
-    uint32_t VKTexture::getDepth() const
-    {
-        return mDescriptor.size.depth;
-    }
-
-    uint32_t VKTexture::getMipLevelCount() const
-    {
-        return mDescriptor.mipLevelCount;
-    }
-
-    uint32_t VKTexture::getArrayLayerCount() const
-    {
-        return mDescriptor.arrayLayerCount;
-    }
-
-    TextureFormat VKTexture::getFormat() const
-    {
-        return mDescriptor.format;
+        mCachedViews.insert(resolved, created.get());
+        return created;
     }
 
     vk::ImageSubresourceRange VKTexture::buildSubresourceRange(
-        TextureAspectFlags aspectMask,
-        uint32_t baseMipLevel,
-        uint32_t mipLevelCount,
-        uint32_t baseArrayLayer,
-        uint32_t arrayLayerCount) const
+        TextureAspectFlags aspectMask, uint32_t baseMipLevel, uint32_t mipLevelCount, uint32_t baseArrayLayer, uint32_t arrayLayerCount) const
     {
-        vk::ImageSubresourceRange range = {};
-        range.aspectMask = resolveTextureAspect(mDescriptor.format, aspectMask);
-        range.baseMipLevel = baseMipLevel;
-        range.levelCount = mipLevelCount;
-        range.baseArrayLayer = is3D() ? 0u : baseArrayLayer;
-        range.layerCount = is3D() ? 1u : arrayLayerCount;
-        return range;
+        return {resolveTextureAspect(mDescriptor.format, aspectMask), baseMipLevel, mipLevelCount,
+            is3D() ? 0u : baseArrayLayer, is3D() ? 1u : arrayLayerCount};
     }
 
-    bool VKTexture::isInSteadyStateLayout() const
+    VKTexture::~VKTexture()
     {
-        const vk::ImageLayout steadyStateLayout = getSteadyStateLayout();
-        if (steadyStateLayout == vk::ImageLayout::eUndefined)
-        {
-            return true;
-        }
-
-        if (mDevice == nullptr)
-        {
-            return false;
-        }
-
-        VKQueue *queue = mDevice->getMainQueueImpl();
-        if (queue == nullptr)
-        {
-            return false;
-        }
-
-        return queue->getResourceStateDB().isTextureInSteadyStateLayout(*this);
-    }
-
-    void VKTexture::destroyOwnedViews()
-    {
-        eastl::vector<TextureView> ownedViews;
+        VKDevice *device = nullptr;
+        vk::Image image;
+        VmaAllocation allocation = nullptr;
+        bool ownsAllocation = false;
         {
             ScopedLock lock(mViewCacheMutex);
-            ownedViews = eastl::move(mOwnedViews);
+            if (mDestroyed)
+            {
+                return;
+            }
             mCachedViews.clear();
-            mDefaultViewHandle.reset();
+            device = mDevice;
+            image = mImage;
+            allocation = mAllocation;
+            ownsAllocation = mOwnsAllocation;
+            mImage = nullptr;
+            mAllocation = nullptr;
+            mAllocationInfo = {};
+            mOwnsAllocation = true;
+            mDevice = nullptr;
+            mDestroyed = true;
+            mLogContext.reset();
         }
-
-        for (TextureView view : ownedViews)
+        if (device != nullptr)
         {
-            if (!view.isNull())
+            device->getResourceSnapshotTracker().remove(mSnapshotSlot);
             {
-                mDevice->getResourceRegistry().destroyTextureViewHandle(view);
+                ScopedLock submitLock(device->submissionMutex());
+                device->getResourceStateDB().discardTextureState(*this);
+            }
+            device->getPresentManager().setDirectPresentPresented(this);
+        }
+        if (ownsAllocation && image && allocation != nullptr && device != nullptr && device->getAllocator() != nullptr)
+        {
+            vmaDestroyImage(device->getAllocator(), static_cast<VkImage>(image), allocation);
+        }
+        else if (ownsAllocation && image && device != nullptr && device->getNativeDevice())
+        {
+            device->getNativeDevice().destroyImage(image);
+        }
+    }
+
+    VKTextureView::~VKTextureView()
+    {
+        VKDevice *device = nullptr;
+        vk::UniqueImageView ownedImageView;
+        bool invalidateFbo = false;
+        {
+            ScopedLock lock(mStateMutex);
+            if (!mDestroyed)
+            {
+                mDestroyed = true;
+                device = mDevice;
+                mDevice = nullptr;
+                mArgumentSlots.clear();
+                ownedImageView = eastl::move(mImageView);
+                const VKTexture *texture = getTexture();
+                invalidateFbo = texture != nullptr &&
+                    (texture->getUsage() & (TextureUsage::RenderAttachment | TextureUsage::PixelLocalAttachment)) != 0u;
             }
         }
-    }
-
-    void VKTexture::setSteadyStateLayout(vk::ImageLayout layout)
-    {
-        ScopedLock lock(mCachedStateMutex);
-        mSteadyStateLayout = layout;
-    }
-
-    void VKTexture::setHandle(Texture handle)
-    {
-        mHandle = handle;
-    }
-
-    Texture VKTexture::getHandle() const
-    {
-        return mHandle;
-    }
-
-    void VKTexture::retainReference()
-    {
-        mLifetime.retain();
-    }
-
-    void VKTexture::releaseReference()
-    {
-        if (mLifetime.release("VKTexture::releaseReference"))
+        if (invalidateFbo && device != nullptr && ownedImageView)
         {
-            mDevice->getResourceRegistry().enqueueRetiredTexture(mHandle);
+            device->getRenderPassFramebufferCache().invalidateFramebufferCacheForImageView(ownedImageView.get());
         }
-    }
-
-    VKUserReleaseResult VKTexture::releaseUserReference()
-    {
-        return mLifetime.releaseUser();
-    }
-
-    bool VKTexture::isDestroyRequested() const
-    {
-        return mLifetime.isUserReleased();
-    }
-
-    bool VKTexture::isDestroyable() const
-    {
-        return mLifetime.isDestroyable();
-    }
-
-    uint32_t VKTexture::getReferenceCount() const
-    {
-        return mLifetime.getReferenceCount();
-    }
-
-    void VKTexture::destroy()
-    {
-        if (mDestroyed)
+        ownedImageView.reset();
+        if (!mParentTexture.isNull())
         {
-            return;
+            static_cast<VKTexture *>(mParentTexture.get())->unregisterView(this);
         }
+        mParentTexture.reset();
+    }
 
-        destroyOwnedViews();
-        if (mDevice != nullptr)
+    const TextureImpl *VKTextureView::getSourceTexture() const { return mParentTexture.get(); }
+    TextureViewDescriptor VKTextureView::getViewDescriptor() const { return mDescriptor; }
+    bool VKTextureView::isDestroyed() const { return mDestroyed; }
+    VKDevice &VKTextureView::getDevice() const { return *mDevice; }
+    VKArgumentSlotCache &VKTextureView::getArgumentSlots() { return mArgumentSlots; }
+    vk::ImageView VKTextureView::getNativeImageView() const { return mImageView.get(); }
+    const TextureViewDescriptor &VKTextureView::getDescriptor() const { return mDescriptor; }
+    VKTexture *VKTextureView::getTexture() const { return static_cast<VKTexture *>(mParentTexture.get()); }
+    TextureFormat VKTextureView::getResolvedFormat() const { return mDescriptor.format; }
+    TextureFormat VKTextureView::getFormat() const { return mDescriptor.format; }
+
+    void VKTextureView::init(VKDevice &device, Texture parentTexture, const TextureViewDescriptor &descriptor)
+    {
+        mDevice = &device;
+        mParentTexture = eastl::move(parentTexture);
+        mDescriptor = descriptor;
+        mLabelName = descriptor.label;
+        auto &texture = *static_cast<VKTexture *>(mParentTexture.get());
+        vk::ImageViewCreateInfo viewInfo = {};
+        viewInfo.image = texture.getNativeImage();
+        viewInfo.viewType = translateTextureViewDimension(descriptor.dimension);
+        viewInfo.format = translateTextureFormat(descriptor.format);
+        viewInfo.subresourceRange = texture.buildSubresourceRange(
+            descriptor.aspect, descriptor.baseMipLevel, descriptor.mipLevelCount, descriptor.baseArrayLayer, descriptor.arrayLayerCount);
+        mImageView = vkUnwrap(device.getNativeDevice().createImageViewUnique(viewInfo), "vkCreateImageView");
+        mDevice->setDebugObjectName(vk::ObjectType::eImageView, reinterpret_cast<uint64_t>(static_cast<VkImageView>(mImageView.get())), mLabelName.c_str());
+        mDestroyed = false;
+    }
+
+    uint32_t VKTextureView::getWidth() const
+    {
+        const auto *texture = getTexture();
+        return texture != nullptr ? eastl::max(1u, texture->getWidth() >> mDescriptor.baseMipLevel) : 0u;
+    }
+
+    uint32_t VKTextureView::getHeight() const
+    {
+        const auto *texture = getTexture();
+        return texture == nullptr ? 0u
+            : (texture->getDimension() == TextureDimension::e1D ? 1u : eastl::max(1u, texture->getHeight() >> mDescriptor.baseMipLevel));
+    }
+
+    uint32_t VKTextureView::getLayerCount() const
+    {
+        const auto *texture = getTexture();
+        return (texture != nullptr && texture->is3D()) ? 1u : mDescriptor.arrayLayerCount;
+    }
+
+    uint64_t VKTextureView::getBindlessHandle() const
+    {
+        VKDevice *device = nullptr;
         {
-            mDevice->getPresentManager().unregisterDirectPresentTexture(this);
-        }
-        if (mOwnsAllocation && mImage && mAllocation != nullptr)
-        {
-            vmaDestroyImage(mDevice->getAllocator(), static_cast<VkImage>(mImage), mAllocation);
-        }
-        else if (mOwnsAllocation && mImage)
-        {
-            mDevice->getNativeDevice().destroyImage(mImage);
-            if (mDedicatedMemory)
+            ScopedLock lock(mStateMutex);
+            if (mDevice == nullptr || mDevice->isDestroyed() || !mImageView || mDestroyed)
             {
-                mDevice->getNativeDevice().freeMemory(mDedicatedMemory);
+                return 0u;
             }
+            const auto *texture = getTexture();
+            GVM_REQUIRE(texture != nullptr && (texture->getUsage() & TextureUsage::TextureBinding) != 0u,
+                "VKTextureView::getBindlessHandle requires a texture created with TextureUsage::TextureBinding.");
+            device = mDevice;
         }
-
-        mImage = nullptr;
-        mAllocation = nullptr;
-        mAllocationInfo = {};
-        mDedicatedMemory = nullptr;
-        mOwnsAllocation = true;
-        mDestroyed = true;
-        mLogContext.reset();
+        auto &table = device->getArgumentResources().getOrCreateTable();
+        ScopedLock lock(mStateMutex);
+        if (mDevice == nullptr || mDevice->isDestroyed() || !mImageView || mDestroyed)
+        {
+            return 0u;
+        }
+        return static_cast<uint64_t>(mArgumentSlots.get(
+            table, VKArgumentTable::SampledImageBinding, {{}, mImageView.get(), vk::ImageLayout::eShaderReadOnlyOptimal}));
     }
 
+    VKSampler::~VKSampler()
+    {
+        if (!mDestroyed)
+        {
+            mArgumentSlots.clear();
+            mSampler.reset();
+            mDevice = nullptr;
+            mDestroyed = true;
+        }
+    }
+    vk::Sampler VKSampler::getNativeSampler() const { return mSampler.get(); }
+    VKDevice &VKSampler::getDevice() const { return *mDevice; }
+    const SamplerDescriptor &VKSampler::getDescriptor() const { return mDescriptor; }
+    VKArgumentSlotCache &VKSampler::getArgumentSlots() { return mArgumentSlots; }
+    bool VKSampler::isDestroyed() const { return mDestroyed; }
+
+    void VKSampler::init(VKDevice &device, const SamplerDescriptor &descriptor)
+    {
+        mDevice = &device;
+        mDescriptor = descriptor;
+        mLabelName = descriptor.label;
+
+        const bool enableAniso = descriptor.maxAnisotropy > 1 && device.getCapabilities().supportsSamplerAnisotropy();
+        vk::SamplerCreateInfo info = {};
+        info.magFilter = translateFilter(descriptor.magFilter);
+        info.minFilter = translateFilter(descriptor.minFilter);
+        info.mipmapMode = translateMipmapFilter(descriptor.mipmapFilter);
+        info.addressModeU = translateAddressMode(descriptor.addressModeU);
+        info.addressModeV = translateAddressMode(descriptor.addressModeV);
+        info.addressModeW = translateAddressMode(descriptor.addressModeW);
+        info.anisotropyEnable = enableAniso ? vk::True : vk::False;
+        info.maxAnisotropy = enableAniso ? eastl::min(static_cast<float>(descriptor.maxAnisotropy), device.getCapabilities().getMaxSamplerAnisotropy()) : 1.0f;
+        info.compareEnable = descriptor.compare != CompareFunction::Undefined ? vk::True : vk::False;
+        info.compareOp = translateCompareFunction(descriptor.compare);
+        info.minLod = descriptor.lodMinClamp;
+        info.maxLod = descriptor.lodMaxClamp;
+        info.borderColor = vk::BorderColor::eFloatTransparentBlack;
+
+        mSampler = vkUnwrap(device.getNativeDevice().createSamplerUnique(info), "vkCreateSampler");
+        mDevice->setDebugObjectName(vk::ObjectType::eSampler, reinterpret_cast<uint64_t>(static_cast<VkSampler>(mSampler.get())), mLabelName.c_str());
+        mDestroyed = false;
+    }
 } // namespace GVM::RHI::Vulkan

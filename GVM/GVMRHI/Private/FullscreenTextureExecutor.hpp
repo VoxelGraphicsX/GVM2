@@ -2,7 +2,10 @@
 
 #include <GVMRHI/GVMRHI.hpp>
 
+#include <EASTL/utility.h>
 #include <EASTL/vector.h>
+
+#include <mutex>
 
 namespace GVM::RHI::Private
 {
@@ -36,6 +39,9 @@ namespace GVM::RHI::Private
          */
         void init(DeviceImpl &device, const FullscreenTextureShaders &shaders);
 
+        /** Releases all retained pipelines, bind groups, layouts, sampler, and shaders before device teardown. */
+        void reset();
+
         /** Binds a cached bind group for the source's default view and the format-matched pipeline, then draws the triangle. */
         void encode(RenderPassEncoderImpl &encoder, Texture source, TextureFormat targetFormat, const RenderToSwapchainDescriptor &descriptor);
 
@@ -46,7 +52,7 @@ namespace GVM::RHI::Private
             BindGroup bindGroup = {};
         };
 
-        /** Returns a pipeline for the target format and flip flag; the device object cache deduplicates repeated creates. */
+        /** Returns a retained pipeline for the target format and flip flag so DeviceObjectCache::releaseUnreferenced never evicts it. */
         RenderPipeline getOrCreatePipeline(TextureFormat targetFormat, const RenderToSwapchainDescriptor &descriptor);
         /** Returns a bind group sampling the source's default view, reusing one of three cached entries when possible. */
         BindGroup getOrCreateBindGroup(Texture source);
@@ -56,6 +62,8 @@ namespace GVM::RHI::Private
         Sampler mSampler = {};
         BindGroupLayout mBindGroupLayout = {};
         PipelineLayout mPipelineLayout = {};
+        std::mutex mCacheMutex;
+        eastl::vector<eastl::pair<uint32_t, RenderPipeline>> mCachedPipelines;
         eastl::vector<CachedBindGroupEntry> mCachedBindGroups;
     };
 } // namespace GVM::RHI::Private

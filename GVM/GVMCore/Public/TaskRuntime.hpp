@@ -39,7 +39,7 @@ namespace GVM::Core
 
     /// Drives graphs independently of a Renderer; destruction drains only this runtime's work.
     /// Native CPU callables must own their captures and contain no GPU resources; borrowed GPU handles flow between RenderNodes and remain subject to their existing owner lifetime.
-    class TaskRuntime final
+    class GVM_CORE_API TaskRuntime final
     {
     public:
         /// Creates a CPU runtime with one default thread pool and explicit admission limits.
@@ -66,6 +66,8 @@ namespace GVM::Core
             using Value = typename Output::Value;
             static_assert(eastl::is_same_v<Output, Task<Value>>, "A graph entry must return a Task value.");
             static_assert(!eastl::is_pointer_v<Input>, "Graph entry inputs must own their values.");
+            static_assert(!Private::containsNonExportableGraphResources<Value>,
+                "TaskRuntime::submit cannot export RenderSet or RenderSetView as a root execution output.");
             auto prepare = [builder = eastl::move(builder), input = eastl::move(input)]() mutable
             {
                 auto output = eastl::invoke(builder, eastl::move(input));

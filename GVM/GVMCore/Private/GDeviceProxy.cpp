@@ -1,12 +1,13 @@
 #include "GDeviceProxy.hpp"
+#include <GVMRHI/GVMAssert.hpp>
 #include <EASTL/make_intrusive.h>
-#include <stdexcept>
 namespace GVM::Core
 {
     DeviceProxyImpl::DeviceProxyImpl(GVM::RHI::Device device)
     {
+        GVM_REQUIRE(device != nullptr, "DeviceProxyImpl requires a non-null RHI device.");
         mDevice = device;
-        mQueueProxy = eastl::make_intrusive<GVM::Core::QueueProxyImpl>(mDevice, mDevice->getMainQueue(), mDevice != nullptr ? mDevice->getLogger() : GVM::RHI::Logger{});
+        mQueueProxy = eastl::make_intrusive<GVM::Core::QueueProxyImpl>(mDevice, mDevice->getMainQueue(), mDevice->getLogger());
     }
 
     GVM::RHI::Buffer DeviceProxyImpl::createBuffer(const GVM::RHI::BufferDescriptor &descriptor)
@@ -17,39 +18,25 @@ namespace GVM::Core
     {
         return mDevice->createTexture(descriptor);
     }
-    void DeviceProxyImpl::freeBuffer(GVM::RHI::Buffer buffer)
-    {
-        mDevice->freeBuffer(buffer);
-    }
-    void DeviceProxyImpl::freeTexture(GVM::RHI::Texture texture)
-    {
-        mDevice->freeTexture(texture);
-    }
     QueueProxy DeviceProxyImpl::graphicsQueue(int index) const
     {
+        GVM_REQUIRE(index == 0, "DeviceProxyImpl::graphicsQueue only supports queue index 0.");
         return mQueueProxy;
     }
     GVM::RHI::Sampler DeviceProxyImpl::createSampler(const GVM::RHI::SamplerDescriptor &descriptor)
     {
-        auto sampler = mDevice->createSampler(descriptor);
-        return sampler;
+        return mDevice->createSampler(descriptor);
     }
     GVM::RHI::GpuTimestampFrameProfiler DeviceProxyImpl::createTimestampFrameProfiler(uint32_t maxScopes, const eastl::string &label) const
     {
-        if (mDevice == nullptr)
-        {
-            throw std::invalid_argument("DeviceProxyImpl::createTimestampFrameProfiler requires a valid RHI device.");
-        }
+        GVM_REQUIRE(mDevice != nullptr, "DeviceProxyImpl::createTimestampFrameProfiler requires a valid RHI device.");
         GVM::RHI::GpuTimestampFrameProfiler profiler;
         profiler.init(mDevice, maxScopes, label);
         return profiler;
     }
     GVM::RHI::GpuPassCounterFrameProfiler DeviceProxyImpl::createPassCounterFrameProfiler(uint32_t maxScopes, const eastl::string &label) const
     {
-        if (mDevice == nullptr)
-        {
-            throw std::invalid_argument("DeviceProxyImpl::createPassCounterFrameProfiler requires a valid RHI device.");
-        }
+        GVM_REQUIRE(mDevice != nullptr, "DeviceProxyImpl::createPassCounterFrameProfiler requires a valid RHI device.");
         GVM::RHI::GpuPassCounterFrameProfiler profiler;
         profiler.init(mDevice, maxScopes, label);
         return profiler;

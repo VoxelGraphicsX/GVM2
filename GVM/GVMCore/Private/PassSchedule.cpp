@@ -1,5 +1,7 @@
 #include "PassSchedule.hpp"
+#include <GVMRHI/GVMAssert.hpp>
 #include <EASTL/algorithm.h>
+#include <EASTL/fixed_vector.h>
 #include <EASTL/sort.h>
 #include <EASTL/unordered_map.h>
 #include <functional>
@@ -28,7 +30,63 @@ namespace GVM::Core::Private
             eastl::vector<ResourceAccessEntry> writes;
             eastl::vector<ResourceAccessEntry> reads;
         };
-    }
+
+        /** Orders ready passes by smallest observable completion priority, deepest critical path, then pass index. */
+        struct ReadyPassCompare
+        {
+            const eastl::vector<uint32_t> &observable;
+            const eastl::vector<uint32_t> &depth;
+
+            bool operator()(uint32_t lhs, uint32_t rhs) const noexcept
+            {
+                if (observable[lhs] != observable[rhs])
+                {
+                    return observable[lhs] > observable[rhs];
+                }
+                if (depth[lhs] != depth[rhs])
+                {
+                    return depth[lhs] < depth[rhs];
+                }
+                return lhs > rhs;
+            }
+        };
+
+        /** Erases access history entries fully covered by writeAccess to keep hot resources O(1). */
+        void eraseCoveredEntries(eastl::vector<ResourceAccessEntry> &entries, const PassResourceAccess &writeAccess)
+        {
+            entries.erase(
+                eastl::remove_if(entries.begin(), entries.end(),
+                    [&writeAccess](const ResourceAccessEntry &entry)
+                    {
+                        return accessCovers(writeAccess, entry.access);
+                    }),
+                entries.end());
+        }
+
+        /** Sorts and removes duplicate elements from an index list in place. */
+        void sortAndDeduplicate(eastl::vector<uint32_t> &values)
+        {
+            eastl::sort(values.begin(), values.end());
+            values.erase(eastl::unique(values.begin(), values.end()), values.end());
+        }
+
+        /** Appends value to container only if not already present. */
+        template <class Container>
+        void pushUniqueIndex(Container &container, uint32_t value)
+        {
+            if (eastl::find(container.begin(), container.end(), value) == container.end())
+            {
+                container.push_back(value);
+            }
+        }
+
+        /** Appends a single-queue sequential batch ending at endOffset linked to the previous batch. */
+        void pushSequentialBatch(eastl::vector<PassBatch> &result, uint32_t endOffset)
+        {
+            const uint32_t prev = result.empty() ? UINT32_MAX : static_cast<uint32_t>(result.size() - 1u);
+            result.push_back({endOffset, {}, 0u, prev});
+        }
+    } // namespace
 
     PassSchedule::PassSchedule(const eastl::vector<GraphPass> &passes)
         : mPredecessors(passes.size()), mControlPredecessors(passes.size())
@@ -68,6 +126,7 @@ namespace GVM::Core::Private
                     mControlPredecessors[current].push_back(earlier);
                 }
                 sinceOpaque.clear();
+                history.clear();
                 lastOpaque = current;
                 continue;
             }
@@ -104,18 +163,29 @@ namespace GVM::Core::Private
                 auto &resourceHistory = history[access.resource];
                 if (access.writes)
                 {
-                    // Prune writes and reads fully covered by this write to keep hot resources O(1).
-                    auto writeEnd = eastl::remove_if(resourceHistory.writes.begin(), resourceHistory.writes.end(),
-                        [&access](const ResourceAccessEntry &entry) { return accessCovers(access, entry.access); });
-                    resourceHistory.writes.erase(writeEnd, resourceHistory.writes.end());
-                    auto readEnd = eastl::remove_if(resourceHistory.reads.begin(), resourceHistory.reads.end(),
-                        [&access](const ResourceAccessEntry &entry) { return accessCovers(access, entry.access); });
-                    resourceHistory.reads.erase(readEnd, resourceHistory.reads.end());
+                    eraseCoveredEntries(resourceHistory.writes, access);
+                    eraseCoveredEntries(resourceHistory.reads, access);
                     resourceHistory.writes.push_back({current, access});
                 }
                 else
                 {
-                    resourceHistory.reads.push_back({current, access});
+                    bool coveredBySamePass = false;
+                    for (auto readIt = resourceHistory.reads.rbegin(); readIt != resourceHistory.reads.rend(); ++readIt)
+                    {
+                        if (readIt->pass != current)
+                        {
+                            break;
+                        }
+                        if (readIt->access.coversRange(access))
+                        {
+                            coveredBySamePass = true;
+                            break;
+                        }
+                    }
+                    if (!coveredBySamePass)
+                    {
+                        resourceHistory.reads.push_back({current, access});
+                    }
                 }
             }
         }
@@ -125,26 +195,24 @@ namespace GVM::Core::Private
     void PassSchedule::sort(const eastl::vector<GraphPass> &passes)
     {
         eastl::vector<eastl::vector<uint32_t>> successors(passes.size());
+        bool hasCompletionNode = false;
         for (uint32_t index = 0; index < passes.size(); ++index)
         {
+            hasCompletionNode = hasCompletionNode || passes[index].completionNode != UINT32_MAX;
             auto &dependencies = mPredecessors[index];
-            eastl::sort(dependencies.begin(), dependencies.end());
-            dependencies.erase(eastl::unique(dependencies.begin(), dependencies.end()), dependencies.end());
+            sortAndDeduplicate(dependencies);
             for (uint32_t predecessor : dependencies)
             {
-                if (predecessor >= passes.size() || predecessor == index)
-                {
-                    throw std::invalid_argument("Pass dependency references an invalid producer.");
-                }
+                GVM_REQUIRE(predecessor < passes.size() && predecessor != index,
+                    "Pass dependency references an invalid producer.");
                 successors[predecessor].push_back(index);
             }
-            auto &control = mControlPredecessors[index];
-            eastl::sort(control.begin(), control.end());
-            control.erase(eastl::unique(control.begin(), control.end()), control.end());
+            sortAndDeduplicate(mControlPredecessors[index]);
         }
         eastl::vector<uint32_t> priority(passes.size(), UINT32_MAX);
-        // Establish topology before propagating observable completion priorities backwards.
-        for (uint32_t phase = 0; phase < 2; ++phase)
+        // Establish topology before propagating observable completion priorities backwards when needed.
+        const uint32_t phaseCount = hasCompletionNode ? 2u : 1u;
+        for (uint32_t phase = 0; phase < phaseCount; ++phase)
         {
             eastl::vector<uint32_t> pending(passes.size());
             using ReadyItem = std::pair<uint32_t, uint32_t>;
@@ -172,19 +240,19 @@ namespace GVM::Core::Private
                     }
                 }
             }
-            if (mOrder.size() != passes.size())
+            GVM_REQUIRE(mOrder.size() == passes.size(), "Pass resource and control dependencies contain a cycle.");
+            if (phase + 1u < phaseCount)
             {
-                throw std::invalid_argument("Pass resource and control dependencies contain a cycle.");
-            }
-            for (auto index = mOrder.rbegin(); index != mOrder.rend(); ++index)
-            {
-                if (passes[*index].completionNode != UINT32_MAX)
+                for (auto index = mOrder.rbegin(); index != mOrder.rend(); ++index)
                 {
-                    priority[*index] = eastl::min(priority[*index], *index);
-                }
-                for (uint32_t predecessor : mPredecessors[*index])
-                {
-                    priority[predecessor] = eastl::min(priority[predecessor], priority[*index]);
+                    if (passes[*index].completionNode != UINT32_MAX)
+                    {
+                        priority[*index] = eastl::min(priority[*index], *index);
+                    }
+                    for (uint32_t predecessor : mPredecessors[*index])
+                    {
+                        priority[predecessor] = eastl::min(priority[predecessor], priority[*index]);
+                    }
                 }
             }
         }
@@ -202,10 +270,7 @@ namespace GVM::Core::Private
 
     eastl::vector<PassBatch> PassSchedule::batches(const eastl::vector<GraphPass> &passes, uint32_t maximumBatchSize) const
     {
-        if (maximumBatchSize == 0)
-        {
-            throw std::invalid_argument("GPU batch size must be nonzero.");
-        }
+        GVM_REQUIRE(maximumBatchSize != 0u, "GPU batch size must be nonzero.");
         eastl::vector<PassBatch> result;
         eastl::vector<uint32_t> passBatch(passes.size(), UINT32_MAX);
         uint32_t begin = 0;
@@ -219,22 +284,19 @@ namespace GVM::Core::Private
             }
             if (offset != begin && boundary)
             {
-                const uint32_t prev = result.empty() ? UINT32_MAX : static_cast<uint32_t>(result.size() - 1);
-                result.push_back({offset, {}, 0, prev});
+                pushSequentialBatch(result, offset);
                 begin = offset;
             }
             passBatch[index] = static_cast<uint32_t>(result.size());
             if (!passes[index].resources.complete || passes[index].completionNode != UINT32_MAX)
             {
-                const uint32_t prev = result.empty() ? UINT32_MAX : static_cast<uint32_t>(result.size() - 1);
-                result.push_back({offset + 1, {}, 0, prev});
-                begin = offset + 1;
+                pushSequentialBatch(result, offset + 1u);
+                begin = offset + 1u;
             }
         }
         if (begin != mOrder.size())
         {
-            const uint32_t prev = result.empty() ? UINT32_MAX : static_cast<uint32_t>(result.size() - 1);
-            result.push_back({static_cast<uint32_t>(mOrder.size()), {}, 0, prev});
+            pushSequentialBatch(result, static_cast<uint32_t>(mOrder.size()));
         }
         for (uint32_t index : mOrder)
         {
@@ -242,9 +304,9 @@ namespace GVM::Core::Private
             for (uint32_t predecessor : mControlPredecessors[index])
             {
                 const uint32_t previousBatch = passBatch[predecessor];
-                if (previousBatch != passBatch[index] && eastl::find(waits.begin(), waits.end(), previousBatch) == waits.end())
+                if (previousBatch != passBatch[index])
                 {
-                    waits.push_back(previousBatch);
+                    pushUniqueIndex(waits, previousBatch);
                 }
             }
         }
@@ -258,10 +320,7 @@ namespace GVM::Core::Private
         {
             return batches(passes, limit);
         }
-        if (limit == 0)
-        {
-            throw std::invalid_argument("GPU batch size must be nonzero.");
-        }
+        GVM_REQUIRE(limit != 0u, "GPU batch size must be nonzero.");
         const size_t count = passes.size();
         auto passWeight = [&](uint32_t idx) -> uint32_t
         {
@@ -293,25 +352,7 @@ namespace GVM::Core::Private
             available[lane] = initialAvailable[lane];
         }
 
-        // Priority: smallest observable node first, then deepest critical path, then lowest pass index.
-        struct ReadyCompare
-        {
-            const eastl::vector<uint32_t> &observable;
-            const eastl::vector<uint32_t> &depth;
-            bool operator()(uint32_t lhs, uint32_t rhs) const
-            {
-                if (observable[lhs] != observable[rhs])
-                {
-                    return observable[lhs] > observable[rhs];
-                }
-                if (depth[lhs] != depth[rhs])
-                {
-                    return depth[lhs] < depth[rhs];
-                }
-                return lhs > rhs;
-            }
-        };
-        std::priority_queue<uint32_t, std::vector<uint32_t>, ReadyCompare> ready(ReadyCompare{observable, depth});
+        std::priority_queue<uint32_t, std::vector<uint32_t>, ReadyPassCompare> ready(ReadyPassCompare{observable, depth});
         for (uint32_t index = 0; index < count; ++index)
         {
             if (pending[index] == 0)
@@ -360,7 +401,9 @@ namespace GVM::Core::Private
             uint32_t preferred = 0;
             if (!pass.requiresMainQueue && pass.resources.complete && pass.kind != GraphPassKind::Render)
             {
-                preferred = pass.kind == GraphPassKind::Compute ? queues.compute : queues.transfer;
+                preferred = (pass.kind == GraphPassKind::Compute || pass.requiresComputeCapableQueue)
+                    ? queues.compute
+                    : queues.transfer;
             }
             uint32_t mainStart = available[0], preferredStart = available[preferred];
             bool mainNeedsWait = false, preferredNeedsWait = false;
@@ -413,7 +456,7 @@ namespace GVM::Core::Private
                     }
                 }
             }
-            eastl::vector<uint32_t> lanesToFlush;
+            eastl::fixed_vector<uint32_t, 4, true> lanesToFlush;
             if (flushSelf)
             {
                 lanesToFlush.push_back(lane);
@@ -421,10 +464,9 @@ namespace GVM::Core::Private
             for (uint32_t pred : mPredecessors[next])
             {
                 const uint32_t pLane = placement[pred];
-                if (pLane != lane && passBatch[pred] == UINT32_MAX &&
-                    eastl::find(lanesToFlush.begin(), lanesToFlush.end(), pLane) == lanesToFlush.end())
+                if (pLane != lane && passBatch[pred] == UINT32_MAX)
                 {
-                    lanesToFlush.push_back(pLane);
+                    pushUniqueIndex(lanesToFlush, pLane);
                 }
             }
             eastl::sort(lanesToFlush.begin(), lanesToFlush.end(), [&](uint32_t a, uint32_t b)
@@ -443,11 +485,11 @@ namespace GVM::Core::Private
             for (uint32_t pred : mPredecessors[next])
             {
                 const uint32_t dependency = passBatch[pred];
-                const bool control = eastl::find(mControlPredecessors[next].begin(), mControlPredecessors[next].end(), pred) != mControlPredecessors[next].end();
-                if ((placement[pred] != lane || control) && dependency != UINT32_MAX &&
-                    eastl::find(openWaits[lane].begin(), openWaits[lane].end(), dependency) == openWaits[lane].end())
+                const bool control = eastl::binary_search(
+                    mControlPredecessors[next].begin(), mControlPredecessors[next].end(), pred);
+                if ((placement[pred] != lane || control) && dependency != UINT32_MAX)
                 {
-                    openWaits[lane].push_back(dependency);
+                    pushUniqueIndex(openWaits[lane], dependency);
                 }
             }
             if (!pass.resources.complete || pass.completionNode != UINT32_MAX)

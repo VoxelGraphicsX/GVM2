@@ -20,4 +20,22 @@ namespace GVM::RHI::Private
 
     /** Validates the shape of a fill on either backend: the destination buffer is non-null and its offset and size are multiples of four bytes. */
     void validateFillBufferRange(const BufferRange &destination);
+
+    /** Validates that an ImageCopyTexture aspect matches its format and optional combined-aspect restriction. */
+    void validateTextureCopyAspect(
+        const char *apiName,
+        TextureFormat format,
+        TextureAspectFlags aspect,
+        bool rejectPartialCombinedAspect);
+
+    /** Validates one texture-to-texture copy endpoint against usage, optional aspect check, mip count, and subresource bounds. */
+    void validateTextureCopyEndpoint(
+        const char *apiName,
+        const TextureImpl &texture,
+        TextureUsageFlags usage,
+        uint32_t arrayLayerCount,
+        const ImageCopyTexture &endpoint,
+        const Extent3D &copySize,
+        bool isDestination,
+        bool validateAspect);
 } // namespace GVM::RHI::Private

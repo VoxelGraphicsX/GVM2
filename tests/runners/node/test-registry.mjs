@@ -13,7 +13,7 @@ function makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, target, s
   return {
     target,
     group: 'uglir',
-    labels: [...labels, 'uglir', 'uglir'],
+    labels: [...labels, 'uglir'],
     timeoutMs,
     args: backendEnvironment.GVM_TEST_RHI_BACKEND ? ['--backend', backendEnvironment.GVM_TEST_RHI_BACKEND] : [],
     environment: {
@@ -28,7 +28,6 @@ function makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, target, s
 export function getTestRegistry(sourceDir, binaryDir, options = {}) {
   const generatedRoot = path.join(binaryDir, 'gvm_tests', 'generated');
   const requestedBackend = normalizeBackendName(options.backend);
-  const includeLegacy = options.includeLegacy === true;
   const backendEnvironment = requestedBackend
     ? { GVM_TEST_RHI_BACKEND: requestedBackend }
     : {};
@@ -39,35 +38,18 @@ export function getTestRegistry(sourceDir, binaryDir, options = {}) {
   };
 
   const uglirTargets = [
-    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_legacy_buffer_layout_semantics_tests', 'tests/rhi_cases/BufferLayoutSemantics.hpp', ['rhi', 'metal', 'vulkan', 'compute', 'readback', 'legacy', 'layout']),
     makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_buffer_layout_semantics_tests', 'tests/rhi_cases/BufferLayoutSemantics.hpp', ['rhi', 'metal', 'vulkan', 'compute', 'readback', 'layout']),
     makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_unoptimized_buffer_layout_semantics_tests', 'tests/rhi_cases/BufferLayoutSemantics.hpp', ['rhi', 'metal', 'vulkan', 'compute', 'readback', 'layout', 'unoptimized']),
-    { target: 'gvm_unit_uglc_spirv_validation', group: 'uglir', labels: ['unit', 'whitebox', 'uglir', 'uglir', 'spirv'], timeoutMs: 120000 },
-    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_legacy_evaluation_semantics_tests', 'tests/rhi_cases/EvaluationSemantics.hpp', ['rhi', 'metal', 'vulkan', 'compute', 'readback', 'legacy', 'evaluation']),
+    { target: 'gvm_unit_uglc_spirv_validation', group: 'uglir', labels: ['unit', 'whitebox', 'uglir', 'spirv'], timeoutMs: 120000 },
     makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_evaluation_semantics_tests', 'tests/rhi_cases/EvaluationSemantics.hpp', ['rhi', 'metal', 'vulkan', 'compute', 'readback', 'evaluation']),
     makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_unoptimized_evaluation_semantics_tests', 'tests/rhi_cases/EvaluationSemantics.hpp', ['rhi', 'metal', 'vulkan', 'compute', 'readback', 'evaluation', 'unoptimized']),
-    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_dsl_uglir_codegen_smoke_tests', 'GVMRuntime_Samples/Test_01_Triangle/Test_01_Triangle.hpp', ['integration', 'blackbox', 'dsl', 'codegen', 'smoke'], 90000),
-    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_dsl_uglir_storage_codegen_tests', 'GVMRuntime_Samples/Test_02_TriangleWithBuffer/Test_02_TriangleWithBuffer.hpp', ['integration', 'blackbox', 'dsl', 'codegen', 'contract', 'storage'], 90000),
-    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_dsl_uglir_texture_codegen_tests', 'GVMRuntime_Samples/Test_03_TriangleWithTexture/Test_03_TriangleWithTexture.hpp', ['integration', 'blackbox', 'dsl', 'codegen', 'contract', 'texture'], 90000),
-    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_dsl_uglir_cube_codegen_tests', 'GVMRuntime_Samples/Test_04_Cube/Test_04_Cube.hpp', ['integration', 'blackbox', 'dsl', 'codegen', 'contract', 'cube'], 120000),
-    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_dsl_uglir_render_feature_codegen_tests', 'tests/render_cases/RenderFeatureSuite.hpp', ['integration', 'blackbox', 'dsl', 'codegen', 'contract', 'render'], 120000),
-    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_dsl_uglir_atomic_codegen_tests', 'tests/uglc/fixtures/hlsl-groupshared-atomic-regression/GroupSharedAtomicRegression.hpp', ['integration', 'blackbox', 'dsl', 'codegen', 'contract', 'atomic'], 90000),
     makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_atomic_storage_tests', 'tests/rhi_cases/AtomicStorage.hpp', ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'readback', 'atomic']),
     makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_constructor_arguments_tests', 'tests/rhi_cases/ConstructorArguments.hpp', ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'render', 'readback', 'args']),
     makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_matrix_aggregate_copy_tests', 'tests/rhi_cases/MatrixAggregateCopy.hpp', ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'render', 'readback', 'matrix']),
     makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_uniform_buffer_tests', 'tests/rhi_cases/ExperimentalUGLIRUniformBufferCompute.hpp', ['integration', 'blackbox', 'rhi', 'vulkan', 'compute', 'uniform-buffer']),
     makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_uniform_render_tests', 'tests/rhi_cases/ExperimentalUGLIRUniformBufferRender.hpp', ['integration', 'blackbox', 'rhi', 'vulkan', 'render', 'uniform-buffer']),
     makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_wvm_regression_tests', 'tests/rhi_cases/ExperimentalUGLIRWVMRegressionSuite.hpp', ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'render', 'texture', 'wvm-regression']),
-    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_headless_readback_tests', 'tests/rhi_cases/ExperimentalUGLIRHeadlessReadbackSuite.hpp', ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'readback', 'headless']),
-    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_native_half_tests', 'tests/rhi_cases/NativeHalfCompute.hpp', ['integration', 'blackbox', 'rhi', 'vulkan', 'compute', 'half']),
-    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_spd_hiz_readback_tests', 'tests/rhi_cases/SpdHiZReadback.hpp', ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'texture', 'readback', 'spd', 'hiz']),
-    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_texture3d_readwrite_tests', 'tests/rhi_cases/Texture3DReadWriteSuite.hpp', ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'texture', 'texture3d', 'readback']),
-    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_texture2darray_readwrite_tests', 'tests/rhi_cases/Texture2DArrayReadWriteSuite.hpp', ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'texture', 'texture2darray', 'readback']),
-    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_vulkan_texture_role_transition_tests', 'tests/rhi_cases/VulkanTextureRoleTransitionSuite.hpp', ['integration', 'blackbox', 'rhi', 'vulkan', 'compute', 'render', 'texture']),
-    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_spark_lod_traversal_tests', 'tests/rhi_cases/SparkLodTraversalSuite.hpp', ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'lod', 'cluster', 'spark', 'headless']),
-    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_cluster_tree_traversal_tests', 'tests/rhi_cases/ClusterTreeTraversalSuite.hpp', ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'cluster', 'lod', 'test16', 'headless']),
-    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_gpu_radix_sort_tests', 'tests/sort_cases/OneSweepRadixSortSuite.hpp', ['integration', 'blackbox', 'rhi', 'metal', 'compute', 'radix', 'sort', 'headless'], 300000),
-    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_dsl_uglir_render_feature_tests', 'tests/render_cases/RenderFeatureSuite.hpp', ['integration', 'blackbox', 'render', 'dsl', 'window', 'swapchain', 'feature'], 240000)
+    makeUglirTarget(sourceDir, generatedRoot, backendEnvironment, 'gvm_rhi_uglir_headless_readback_tests', 'tests/rhi_cases/ExperimentalUGLIRHeadlessReadbackSuite.hpp', ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'readback', 'headless'])
   ];
 
   const registry = [
@@ -92,7 +74,7 @@ export function getTestRegistry(sourceDir, binaryDir, options = {}) {
       timeoutMs: 60000,
       environment: {}
     },
-    ...uglirTargets.filter(entry => includeLegacy || !entry.labels.includes('legacy')),
+    ...uglirTargets,
     {
       target: 'gvm_unit_rhi_values',
       group: 'unit',
@@ -132,7 +114,7 @@ export function getTestRegistry(sourceDir, binaryDir, options = {}) {
       target: 'gvm_rhi_native_half_tests',
       args: requestedBackend ? ['--backend', requestedBackend] : [],
       group: 'rhi',
-      labels: ['integration', 'blackbox', 'rhi', 'vulkan', 'compute', 'half', 'dsl'],
+      labels: ['integration', 'blackbox', 'rhi', 'vulkan', 'compute', 'half', 'dsl', 'uglir'],
       timeoutMs: 120000,
       environment: {
         ...backendEnvironment,
@@ -143,7 +125,7 @@ export function getTestRegistry(sourceDir, binaryDir, options = {}) {
     {
       target: 'gvm_rhi_spd_hiz_readback_tests',
       group: 'rhi',
-      labels: ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'texture', 'readback', 'spd', 'hiz', 'dsl'],
+      labels: ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'texture', 'readback', 'spd', 'hiz', 'dsl', 'uglir'],
       timeoutMs: 120000,
       environment: {
         ...backendEnvironment,
@@ -154,7 +136,7 @@ export function getTestRegistry(sourceDir, binaryDir, options = {}) {
     {
       target: 'gvm_rhi_texture3d_readwrite_tests',
       group: 'rhi',
-      labels: ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'texture', 'texture3d', 'readback', 'dsl'],
+      labels: ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'texture', 'texture3d', 'readback', 'dsl', 'uglir'],
       timeoutMs: 120000,
       environment: {
         ...backendEnvironment,
@@ -165,7 +147,7 @@ export function getTestRegistry(sourceDir, binaryDir, options = {}) {
     {
       target: 'gvm_rhi_texture2darray_readwrite_tests',
       group: 'rhi',
-      labels: ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'texture', 'texture2darray', 'readback', 'dsl'],
+      labels: ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'texture', 'texture2darray', 'readback', 'dsl', 'uglir'],
       timeoutMs: 120000,
       environment: {
         ...backendEnvironment,
@@ -176,7 +158,7 @@ export function getTestRegistry(sourceDir, binaryDir, options = {}) {
     {
       target: 'gvm_rhi_vulkan_texture_role_transition_tests',
       group: 'rhi',
-      labels: ['integration', 'blackbox', 'rhi', 'vulkan', 'compute', 'render', 'texture', 'dsl'],
+      labels: ['integration', 'blackbox', 'rhi', 'vulkan', 'compute', 'render', 'texture', 'dsl', 'uglir'],
       timeoutMs: 120000,
       environment: {
         ...backendEnvironment,
@@ -187,7 +169,7 @@ export function getTestRegistry(sourceDir, binaryDir, options = {}) {
     {
       target: 'gvm_rhi_spark_lod_traversal_tests',
       group: 'rhi',
-      labels: ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'lod', 'cluster', 'spark', 'headless', 'dsl'],
+      labels: ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'lod', 'cluster', 'spark', 'headless', 'dsl', 'uglir'],
       timeoutMs: 120000,
       environment: {
         ...backendEnvironment,
@@ -204,7 +186,7 @@ export function getTestRegistry(sourceDir, binaryDir, options = {}) {
     {
       target: 'gvm_rhi_cluster_tree_traversal_tests',
       group: 'rhi',
-      labels: ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'cluster', 'lod', 'test16', 'headless', 'dsl'],
+      labels: ['integration', 'blackbox', 'rhi', 'metal', 'vulkan', 'compute', 'cluster', 'lod', 'test16', 'headless', 'dsl', 'uglir'],
       timeoutMs: 120000,
       environment: {
         ...backendEnvironment,
@@ -221,10 +203,12 @@ export function getTestRegistry(sourceDir, binaryDir, options = {}) {
     {
       target: 'gvm_rhi_gpu_radix_sort_tests',
       group: 'rhi',
-      labels: ['integration', 'blackbox', 'rhi', 'metal', 'compute', 'radix', 'sort', 'onesweep', 'headless'],
+      labels: ['integration', 'blackbox', 'rhi', 'metal', 'compute', 'radix', 'sort', 'onesweep', 'headless', 'uglir'],
       timeoutMs: 300000,
       environment: {
         ...backendEnvironment,
+        GVM_TEST_DSL_GENERATED_DIR: path.join(generatedRoot, 'gvm_rhi_gpu_radix_sort_tests'),
+        GVM_TEST_DSL_SOURCE: path.join(sourceDir, 'tests', 'sort_cases', 'OneSweepRadixSortSuite.hpp'),
         GVM_TEST_GPU_RADIX_SORT_COUNT: '262144',
         GVM_TEST_GPU_RADIX_SORT_BENCHMARK_COUNT: '1048576',
         GVM_TEST_GPU_RADIX_SORT_BENCHMARK_ITERATIONS: '3'
@@ -233,7 +217,7 @@ export function getTestRegistry(sourceDir, binaryDir, options = {}) {
     {
       target: 'gvm_dsl_codegen_smoke_tests',
       group: 'dsl',
-      labels: ['integration', 'blackbox', 'dsl', 'codegen', 'smoke'],
+      labels: ['integration', 'blackbox', 'dsl', 'codegen', 'smoke', 'uglir'],
       timeoutMs: 90000,
       environment: {
         GVM_TEST_DSL_GENERATED_DIR: path.join(generatedRoot, 'gvm_dsl_codegen_smoke_tests'),
@@ -243,7 +227,7 @@ export function getTestRegistry(sourceDir, binaryDir, options = {}) {
     {
       target: 'gvm_dsl_storage_codegen_tests',
       group: 'dsl',
-      labels: ['integration', 'blackbox', 'dsl', 'codegen', 'contract', 'storage'],
+      labels: ['integration', 'blackbox', 'dsl', 'codegen', 'contract', 'storage', 'uglir'],
       timeoutMs: 90000,
       environment: {
         GVM_TEST_DSL_GENERATED_DIR: path.join(generatedRoot, 'gvm_dsl_storage_codegen_tests'),
@@ -253,7 +237,7 @@ export function getTestRegistry(sourceDir, binaryDir, options = {}) {
     {
       target: 'gvm_dsl_texture_codegen_tests',
       group: 'dsl',
-      labels: ['integration', 'blackbox', 'dsl', 'codegen', 'contract', 'texture'],
+      labels: ['integration', 'blackbox', 'dsl', 'codegen', 'contract', 'texture', 'uglir'],
       timeoutMs: 90000,
       environment: {
         GVM_TEST_DSL_GENERATED_DIR: path.join(generatedRoot, 'gvm_dsl_texture_codegen_tests'),
@@ -263,7 +247,7 @@ export function getTestRegistry(sourceDir, binaryDir, options = {}) {
     {
       target: 'gvm_dsl_cube_codegen_tests',
       group: 'dsl',
-      labels: ['integration', 'blackbox', 'dsl', 'codegen', 'contract', 'cube'],
+      labels: ['integration', 'blackbox', 'dsl', 'codegen', 'contract', 'cube', 'uglir'],
       timeoutMs: 120000,
       environment: {
         GVM_TEST_DSL_GENERATED_DIR: path.join(generatedRoot, 'gvm_dsl_cube_codegen_tests'),
@@ -273,7 +257,7 @@ export function getTestRegistry(sourceDir, binaryDir, options = {}) {
     {
       target: 'gvm_dsl_render_feature_codegen_tests',
       group: 'dsl',
-      labels: ['integration', 'blackbox', 'dsl', 'codegen', 'contract', 'render'],
+      labels: ['integration', 'blackbox', 'dsl', 'codegen', 'contract', 'render', 'uglir'],
       timeoutMs: 120000,
       environment: {
         GVM_TEST_DSL_GENERATED_DIR: path.join(generatedRoot, 'gvm_dsl_render_feature_codegen_tests'),
@@ -281,16 +265,26 @@ export function getTestRegistry(sourceDir, binaryDir, options = {}) {
       }
     },
     {
+      target: 'gvm_dsl_atomic_codegen_tests',
+      group: 'dsl',
+      labels: ['integration', 'blackbox', 'dsl', 'codegen', 'contract', 'atomic', 'uglir'],
+      timeoutMs: 90000,
+      environment: {
+        GVM_TEST_DSL_GENERATED_DIR: path.join(generatedRoot, 'gvm_dsl_atomic_codegen_tests'),
+        GVM_TEST_DSL_SOURCE: path.join(sourceDir, 'tests', 'uglc', 'fixtures', 'hlsl-groupshared-atomic-regression', 'GroupSharedAtomicRegression.hpp')
+      }
+    },
+    {
       target: 'gvm_dsl_render_feature_tests',
       group: 'render',
-      labels: ['integration', 'blackbox', 'render', 'dsl', 'window', 'swapchain', 'feature'],
+      labels: ['integration', 'blackbox', 'render', 'dsl', 'window', 'swapchain', 'feature', 'uglir'],
       timeoutMs: 240000,
       interactiveWindow: true,
       environment: renderEnvironment
     }
   ];
   for (const entry of registry) {
-    if (entry.target === 'gvm_dsl_render_feature_tests' || entry.target === 'gvm_dsl_uglir_render_feature_tests') {
+    if (entry.target === 'gvm_dsl_render_feature_tests') {
       entry.args = [...(entry.args ?? []), '--render-simple-frames', '180', '--render-complex-frames', '240',
         '--render-frame-delay-ms', '16', '--render-warmup-ms', '450', '--render-case-pause-ms', '350'];
     }
@@ -318,6 +312,9 @@ export function getTestSelection(registry, group = 'all') {
       }
       return a.target.localeCompare(b.target);
     });
+  }
+  if (group === 'uglir') {
+    return registry.filter((entry) => entry.group === 'uglir' || entry.labels.includes('uglir'));
   }
   const directMatches = registry.filter((entry) => entry.group === group);
   if (directMatches.length > 0) {

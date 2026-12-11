@@ -11,12 +11,12 @@ namespace
         const auto generatedDir = GVM::Tests::requireEnvPath("GVM_TEST_DSL_GENERATED_DIR");
         const auto dslSource = GVM::Tests::requireEnvPath("GVM_TEST_DSL_SOURCE");
 
-        const auto stampFile = generatedDir / "temp_output.abc";
+        const auto exportsHeader = generatedDir / "exports.hpp";
         const auto generatedHeader = generatedDir / "generate_result.hpp";
         const auto dslSingleHeader = generatedDir / "dsl_single_header.hpp";
 
         EXPECT_TRUE(std::filesystem::exists(dslSource));
-        ASSERT_TRUE(std::filesystem::exists(stampFile));
+        ASSERT_TRUE(std::filesystem::exists(exportsHeader));
         ASSERT_TRUE(std::filesystem::exists(generatedHeader));
         ASSERT_TRUE(std::filesystem::exists(dslSingleHeader));
 

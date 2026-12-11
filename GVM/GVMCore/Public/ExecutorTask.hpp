@@ -1,5 +1,6 @@
 #pragma once
 
+#include <GVMRHI/GVMExport.hpp>
 #include <cstddef>
 #include <new>
 #include <type_traits>
@@ -8,7 +9,7 @@
 namespace GVM::Core
 {
     /// Owns one ready invocation; its callback must contain exception and terminal accounting.
-    class ExecutorTask final
+    class GVM_CORE_API ExecutorTask final
     {
     public:
         /// Creates an empty task for queue extraction without allocating a callback.

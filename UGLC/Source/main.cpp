@@ -1,78 +1,57 @@
-// UGLC – Multithreaded version (LLVM thread pool)
-// -----------------------------------------------------------------------------
-// 使用 llvm::thread 实现一个极简线程池，并为每个 worker 配置 8 MiB 栈，
-// 并行处理翻译单元 (TU)。
-// -----------------------------------------------------------------------------
+// UGLC – Single-TU two-pass Clang driver with dedicated 8 MiB worker stack.
 
-#include <atomic>
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <chrono>
-#include <cxxopts.hpp>
 #include <cstdio>
 #include <cstdlib>
-#include <exception>
 #include <filesystem>
 #include <iostream>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include <clang/AST/ASTConsumer.h>
 #include <clang/AST/RecursiveASTVisitor.h>
+#include <clang/Basic/Diagnostic.h>
+#include <clang/Basic/Version.h>
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Frontend/CompilerInvocation.h>
 #include <clang/Frontend/FrontendActions.h>
-#include <clang/Basic/Diagnostic.h>
-#include <llvm/Support/WithColor.h>
+#include <clang/Lex/PreprocessorOptions.h>
+#include <clang/Sema/Scope.h>
+#include <clang/Sema/Sema.h>
+#include <clang/Sema/SemaConsumer.h>
 #include <clang/Tooling/CommonOptionsParser.h>
 #include <clang/Tooling/Tooling.h>
+#include <llvm/Support/SaveAndRestore.h>
 #include <llvm/Support/thread.h>
 #include <llvm/TargetParser/Host.h>
 
 #include <CompilerOutputWriter.hpp>
-#include <CodeGen/DiagnosticError.hpp>
-#include <CodeGen/Diagnostics.hpp>
 #include <CodeGen/CPP/CPPVisitor.hpp>
-#include <CodeGen/TaskProjectionBuilder.hpp>
+#include <CodeGen/Diagnostics.hpp>
 #include <CodeGen/GeneratedShaderArtifactSupport.hpp>
-#include <CodeGen/ShaderBackendRegistry.hpp>
-#include <CodeGen/SingleHeaderGenerator.hpp>
+#include <CodeGen/MSL/MSLPrelude.hpp>
 #include <CodeGen/ShaderEmitter/PreparedShaderTranslationUnit.hpp>
-#include <clang/Basic/Version.h>
-#include <clang/Sema/SemaConsumer.h>
-#include <clang/Sema/Sema.h>
-#include <clang/Sema/Scope.h>
-#include <llvm/Support/SaveAndRestore.h>
-#include <clang/Lex/PreprocessorOptions.h>
+#include <CodeGen/SingleHeaderGenerator.hpp>
+#include <CodeGen/TaskProjectionBuilder.hpp>
 #include <nlohmann/json.hpp>
 #include <spirv-tools/libspirv.h>
 
-
-int main(int argc, const char **argv);
-
 namespace
 {
-    constexpr char DebugPathSeparator =
-#if defined(_WIN32)
-        ';';
-#else
-        ':';
-#endif
-
     std::string trimAsciiWhitespace(std::string value)
     {
         const auto isNotWhitespace = [](unsigned char ch) {
             return !std::isspace(ch);
         };
-
         auto beginIt = std::find_if(value.begin(), value.end(), isNotWhitespace);
         if (beginIt == value.end())
         {
@@ -89,7 +68,6 @@ namespace
         {
             return;
         }
-
         const auto alreadyPresent = std::find_if(paths.begin(), paths.end(), [&](const std::string &existingPath) {
             return std::filesystem::path(existingPath).lexically_normal() == std::filesystem::path(normalizedPath).lexically_normal();
         });
@@ -99,47 +77,125 @@ namespace
         }
     }
 
-    /** Invalidates owned UGLIR shader outputs until the entire invocation succeeds. */
+    /** Invalidates owned UGLIR shader outputs on failure and prunes stale owned outputs on success. */
     class ArtifactPublication
     {
     public:
-        /** Removes previous shader artifacts from an explicitly supplied output directory. */
-        explicit ArtifactPublication(const std::filesystem::path &outputDir) : mOutputDir(outputDir)
+        /** Prepares publication tracking for an explicitly supplied output directory without wiping unchanged outputs upfront. */
+        static std::unique_ptr<ArtifactPublication> create(const std::filesystem::path &outputDir, std::string &errorOut)
         {
-            if (outputDir.empty()) { throw std::runtime_error("The UGLIR pipeline requires an output directory."); }
-            invalidate();
+            if (outputDir.empty())
+            {
+                errorOut = "The UGLIR pipeline requires an output directory.";
+                return nullptr;
+            }
+            return std::unique_ptr<ArtifactPublication>(new ArtifactPublication(outputDir));
         }
 
-        /** Removes partial outputs on any failed compilation or failed artifact write. */
+        /** Removes partial or stale outputs on any failed compilation or failed artifact write. */
         ~ArtifactPublication()
         {
             if (!mPublished)
             {
-                try { invalidate(); }
-                catch (const std::exception &error) { llvm::errs() << error.what() << '\n'; }
+                std::string error;
+                if (!invalidate(error))
+                {
+                    llvm::errs() << error << '\n';
+                }
             }
         }
 
-        /** Marks all shader artifacts as published only after every output write succeeds. */
-        void publish() { mPublished = true; }
+        /** Prunes stale compiler-owned outputs not written in this run, then marks the invocation published. */
+        bool publishKeeping(const std::vector<std::filesystem::path> &writtenRelativePaths, std::string &errorOut)
+        {
+            std::unordered_set<std::string> keep;
+            keep.reserve(writtenRelativePaths.size());
+            for (const auto &rel : writtenRelativePaths)
+            {
+                keep.insert(rel.lexically_normal().generic_string());
+            }
+            for (const char *name : {"dsl_single_header.hpp", "generate_result.hpp", "exports.hpp", "shader-compilation.json", "experimental-compilation.json", "constructor-arguments.json"})
+            {
+                if (!keep.contains(name))
+                {
+                    std::error_code ec;
+                    std::filesystem::remove_all(UGLC::App::toExtendedFilesystemPath(mOutputDir / name), ec);
+                    if (ec)
+                    {
+                        errorOut = "Failed to prune stale shader artifact \"" + (mOutputDir / name).string() + "\": " + ec.message();
+                        return false;
+                    }
+                }
+            }
+            for (const char *dirName : {"uglir", "msl", "hlsl", "spv"})
+            {
+                const std::filesystem::path dirPath = mOutputDir / dirName;
+                const std::filesystem::path extendedDir = UGLC::App::toExtendedFilesystemPath(dirPath);
+                std::error_code ec;
+                if (!std::filesystem::exists(extendedDir, ec) || ec)
+                {
+                    continue;
+                }
+                const std::string dirPrefix = std::string(dirName) + "/";
+                bool anyKept = false;
+                for (const auto &kept : keep)
+                {
+                    if (kept.starts_with(dirPrefix))
+                    {
+                        anyKept = true;
+                        break;
+                    }
+                }
+                if (!anyKept)
+                {
+                    std::filesystem::remove_all(extendedDir, ec);
+                    if (ec)
+                    {
+                        errorOut = "Failed to prune stale shader directory \"" + dirPath.string() + "\": " + ec.message();
+                        return false;
+                    }
+                    continue;
+                }
+                for (std::filesystem::directory_iterator it(extendedDir, ec), end; !ec && it != end; it.increment(ec))
+                {
+                    const std::string rel = (std::filesystem::path(dirName) / it->path().filename()).lexically_normal().generic_string();
+                    if (!keep.contains(rel))
+                    {
+                        std::error_code rmEc;
+                        std::filesystem::remove_all(it->path(), rmEc);
+                    }
+                }
+            }
+            mPublished = true;
+            return true;
+        }
 
     private:
-        std::filesystem::path mOutputDir;
-        bool mPublished = false;
+        explicit ArtifactPublication(const std::filesystem::path &outputDir)
+            : mOutputDir(outputDir)
+        {
+        }
 
         /** Removes only compiler-owned shader outputs and preserves unrelated output-directory files. */
-        void invalidate()
+        bool invalidate(std::string &errorOut)
         {
-            for (const char *name : {"generate_result.hpp", "exports.hpp", "shader-compilation.json", "experimental-compilation.json", "constructor-arguments.json", "uglir", "msl", "hlsl", "spv"})
+            for (const char *name : {"dsl_single_header.hpp", "generate_result.hpp", "exports.hpp", "shader-compilation.json", "experimental-compilation.json", "constructor-arguments.json", "uglir", "msl", "hlsl", "spv"})
             {
                 const std::filesystem::path artifact = mOutputDir / name;
                 std::error_code error;
                 std::filesystem::remove_all(UGLC::App::toExtendedFilesystemPath(artifact), error);
-                if (error) { throw std::runtime_error("Failed to invalidate shader artifact \"" + artifact.string() + "\": " + error.message()); }
+                if (error)
+                {
+                    errorOut = "Failed to invalidate shader artifact \"" + artifact.string() + "\": " + error.message();
+                    return false;
+                }
             }
+            return true;
         }
-    };
 
+        std::filesystem::path mOutputDir;
+        bool mPublished = false;
+    };
 
     std::optional<std::string> readEnvironmentPath(const char *name)
     {
@@ -148,7 +204,6 @@ namespace
         {
             return std::nullopt;
         }
-
         const std::string normalizedValue = trimAsciiWhitespace(value);
         if (normalizedValue.empty())
         {
@@ -157,31 +212,8 @@ namespace
         return normalizedValue;
     }
 
-    std::vector<std::string> readEnvironmentPathList(const char *name)
-    {
-        std::vector<std::string> paths;
-        const auto value = readEnvironmentPath(name);
-        if (!value)
-        {
-            return paths;
-        }
-
-        std::stringstream stream(*value);
-        std::string segment;
-        while (std::getline(stream, segment, DebugPathSeparator))
-        {
-            appendUniquePath(paths, segment);
-        }
-        return paths;
-    }
-
-    /**
-     * Parses the command-line switch that controls whether UGLC writes the pre-codegen merged DSL single-header artifact.
-     *
-     * Accepts only "on" and "off" case-insensitively so invalid command-line input fails explicitly instead of silently
-     * changing which generated artifacts are produced.
-     */
-    bool parseEmitDslSingleHeaderOption(std::string value)
+    /** Parses an explicit case-insensitive "on"/"off" CLI switch. */
+    std::optional<bool> parseOnOffOption(std::string value)
     {
         value = trimAsciiWhitespace(std::move(value));
         for (char &character : value)
@@ -191,7 +223,6 @@ namespace
                 character = static_cast<char>(character - 'A' + 'a');
             }
         }
-
         if (value == "on")
         {
             return true;
@@ -200,15 +231,13 @@ namespace
         {
             return false;
         }
-
-        throw std::runtime_error(UGLC::CodeGen::formatUnlocatedDiagnostic("Invalid value for --emit-dsl-single-header: \"" + value + "\". Expected on/off."));
+        return std::nullopt;
     }
 
     std::optional<std::string> captureCommandOutput(const char *command)
     {
         std::array<char, 256> buffer = {};
         std::string output;
-
 #if defined(_WIN32)
         FILE *pipe = _popen(command, "r");
 #else
@@ -218,23 +247,19 @@ namespace
         {
             return std::nullopt;
         }
-
         while (fgets(buffer.data(), static_cast<int>(buffer.size()), pipe) != nullptr)
         {
             output += buffer.data();
         }
-
-        int exitCode = 0;
 #if defined(_WIN32)
-        exitCode = _pclose(pipe);
+        const int exitCode = _pclose(pipe);
 #else
-        exitCode = pclose(pipe);
+        const int exitCode = pclose(pipe);
 #endif
         if (exitCode != 0)
         {
             return std::nullopt;
         }
-
         output = trimAsciiWhitespace(output);
         if (output.empty())
         {
@@ -256,110 +281,80 @@ namespace
 #endif
     }
 
+    std::optional<std::string> detectAppleMetalCompiler()
+    {
+#if defined(__APPLE__)
+        return captureCommandOutput("xcrun --sdk macosx --find metal 2>/dev/null");
+#else
+        return std::nullopt;
+#endif
+    }
+
+    bool fsExists(const std::filesystem::path &path) noexcept
+    {
+        std::error_code ec;
+        return std::filesystem::exists(path, ec) && !ec;
+    }
+
+    bool fsIsDirectory(const std::filesystem::path &path) noexcept
+    {
+        std::error_code ec;
+        return std::filesystem::is_directory(path, ec) && !ec;
+    }
+
+    bool fsIsRegularFile(const std::filesystem::path &path) noexcept
+    {
+        std::error_code ec;
+        return std::filesystem::is_regular_file(path, ec) && !ec;
+    }
+
     void *getExecutableAddressAnchor()
     {
         return reinterpret_cast<void *>(&getExecutableAddressAnchor);
     }
 
-    std::optional<std::string> findBundledClangResourceDirNearExecutable(const char *argv0)
-    {
-        if (argv0 == nullptr || std::string_view(argv0).empty())
-        {
-            return std::nullopt;
-        }
-
-        std::filesystem::path executablePath = std::filesystem::absolute(argv0);
-        executablePath = executablePath.lexically_normal();
-
-        std::filesystem::path searchRoot = executablePath.parent_path();
-        while (!searchRoot.empty())
-        {
-            const std::filesystem::path clangVersionRoot = searchRoot / "lib" / "clang";
-            if (std::filesystem::exists(clangVersionRoot) && std::filesystem::is_directory(clangVersionRoot))
-            {
-                for (const auto &entry : std::filesystem::directory_iterator(clangVersionRoot))
-                {
-                    if (!entry.is_directory())
-                    {
-                        continue;
-                    }
-
-                    const std::filesystem::path resourceCandidate = entry.path();
-                    if (std::filesystem::exists(resourceCandidate / "include")
-                        && std::filesystem::is_directory(resourceCandidate / "include"))
-                    {
-                        return resourceCandidate.string();
-                    }
-                }
-            }
-
-            const std::filesystem::path parent = searchRoot.parent_path();
-            if (parent == searchRoot)
-            {
-                break;
-            }
-            searchRoot = parent;
-        }
-
-        return std::nullopt;
-    }
-
-    std::string resolveClangResourceDir(const char *argv0)
+    std::optional<std::string> resolveClangResourceDir(const char *argv0, std::string &errorOut)
     {
         if (auto configuredResourceDir = readEnvironmentPath("UGLC_LLVM_RESOURCE_DIR"))
         {
             return *configuredResourceDir;
         }
-
         const std::string resourceDir = clang::CompilerInvocation::GetResourcesPath(argv0, getExecutableAddressAnchor());
-        if (!resourceDir.empty()
-            && std::filesystem::exists(resourceDir)
-            && std::filesystem::is_directory(resourceDir))
+        if (!resourceDir.empty() && fsExists(resourceDir) && fsIsDirectory(resourceDir))
         {
             return resourceDir;
         }
-
-        if (auto bundledResourceDir = findBundledClangResourceDirNearExecutable(argv0))
-        {
-            return *bundledResourceDir;
-        }
-
-        throw std::runtime_error(UGLC::CodeGen::formatUnlocatedDiagnostic("Unable to resolve clang resource directory automatically. Pass --resource-dir or set UGLC_LLVM_RESOURCE_DIR explicitly."));
+        errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic("Unable to resolve clang resource directory automatically. Pass --resource-dir or set UGLC_LLVM_RESOURCE_DIR explicitly.");
+        return std::nullopt;
     }
 
-    void applyDebugDefaultsFromEnvironment(std::string &sourcePath,
-                                           std::vector<std::string> &includePaths,
-                                           std::vector<std::string> &dslSourceRoots,
-                                           std::string &outputDir)
+    void printUsage()
     {
-        if (sourcePath.empty())
-        {
-            if (auto debugSource = readEnvironmentPath("UGLC_DEBUG_SOURCE"))
-            {
-                sourcePath = *debugSource;
-            }
-        }
-        if (outputDir.empty())
-        {
-            if (auto debugOutputDir = readEnvironmentPath("UGLC_DEBUG_OUTPUT_DIR"))
-            {
-                outputDir = *debugOutputDir;
-            }
-        }
-        for (const auto &includePath : readEnvironmentPathList("UGLC_DEBUG_INCLUDE_PATHS"))
-        {
-            appendUniquePath(includePaths, includePath);
-        }
-        for (const auto &dslSourceRoot : readEnvironmentPathList("UGLC_DEBUG_DSL_DIRS"))
-        {
-            appendUniquePath(dslSourceRoots, dslSourceRoot);
-        }
+        llvm::outs()
+            << "UGLC - Compiler for C++ Rendering System Development\n"
+            << "Usage:\n"
+            << "  UGLC -s <source> -o <output-dir> [options]\n\n"
+            << "Options:\n"
+            << "  -s, --source <file>                  Source DSL entry file\n"
+            << "  -I, --include <dir>                  Include search directory (repeatable)\n"
+            << "      --dsl-dir <dir>                  DSL source root eligible for inlining (repeatable)\n"
+            << "  -o, --output <dir>                   Output directory\n"
+            << "      --emit-dsl-single-header <on|off> Emit pre-codegen merged DSL header (default: on)\n"
+            << "      --resource-dir <dir>             Explicit clang resource directory\n"
+            << "      --sdkroot <dir>                  Explicit Apple SDK root\n"
+            << "      --target <triple>                Explicit target triple\n"
+            << "      --shader-pipeline <uglir>        Shader pipeline (must be uglir)\n"
+            << "      --emit-argument-contracts-only   Validate Args and export contracts only\n"
+            << "      --emit-metallib <on|off>         Embed precompiled Metal library\n"
+            << "      --metal-compiler <path>          Apple Metal compiler executable\n"
+            << "      --metal-target <triple>          Metal library target triple\n"
+            << "      --no-spirv-optimization          Emit unoptimized direct SPIR-V\n"
+            << "      --dump-debug-artifacts           Emit .uglir.txt, .msl, and .spvasm debug files\n"
+            << "  -v, --version                        Print version\n"
+            << "  -h, --help                           Print help\n";
     }
 } // namespace
 
-// -----------------------------------------------------------------------------
-// ASTConsumer – 驱动 RecursiveASTVisitor
-// -----------------------------------------------------------------------------
 /** Completes shader semantics inside an isolated Clang frontend. */
 class ShaderSemanticConsumer final : public clang::SemaConsumer
 {
@@ -369,13 +364,9 @@ public:
                                     bool argumentContractsOnly)
         : Result(result), ArgumentContractsOnly(argumentContractsOnly) {}
 
-    /** Attaches the Sema owned by this shader frontend. */
     void InitializeSema(clang::Sema &sema) override { Sema = &sema; }
-
-    /** Clears the borrowed Sema reference when Clang detaches it. */
     void ForgetSema() override { Sema = nullptr; }
 
-    /** Makes deferred record fields available while parsing graph expressions. */
     void HandleTagDeclDefinition(clang::TagDecl *declaration) override
     {
         if (Sema != nullptr)
@@ -384,35 +375,18 @@ public:
         }
     }
 
-    /** Instantiates shader entries before source verification and lowering. */
     void HandleTranslationUnit(clang::ASTContext &context) override
     {
-        try
+        if (Sema == nullptr || context.getDiagnostics().hasErrorOccurred())
         {
-            if (Sema == nullptr || context.getDiagnostics().hasErrorOccurred())
-                throw std::runtime_error("UGLIR Sema: shader frontend parsing failed.");
-            // ParseAST has already exited the parser's TU scope. Lazy builtins
-            // created by implicit special members still require a live TUScope.
-            clang::Scope translationUnitScope(nullptr, clang::Scope::DeclScope, context.getDiagnostics());
-            translationUnitScope.setEntity(context.getTranslationUnitDecl());
-            llvm::SaveAndRestore<clang::Scope *> scopeBinding(Sema->TUScope, &translationUnitScope);
-            Result = UGLC::CodeGen::ShaderEmitter::prepareShaderTranslationUnit(context, *Sema, ArgumentContractsOnly);
+            return;
         }
-        catch (const UGLC::CodeGen::DiagnosticError &error)
-        {
-            UGLC::CodeGen::reportDiagnosticRecords(context, error.getRecords());
-        }
-        catch (const std::exception &error)
-        {
-            if (UGLC::CodeGen::isFormattedClangStyleDiagnostic(error.what()))
-            {
-                llvm::errs() << error.what() << '\n';
-            }
-            else
-            {
-                llvm::WithColor::error(llvm::errs(), "uglc") << error.what() << '\n';
-            }
-        }
+        // ParseAST has already exited the parser's TU scope. Lazy builtins
+        // created by implicit special members still require a live TUScope.
+        clang::Scope translationUnitScope(nullptr, clang::Scope::DeclScope, context.getDiagnostics());
+        translationUnitScope.setEntity(context.getTranslationUnitDecl());
+        llvm::SaveAndRestore<clang::Scope *> scopeBinding(Sema->TUScope, &translationUnitScope);
+        Result = UGLC::CodeGen::ShaderEmitter::prepareShaderTranslationUnit(context, *Sema, ArgumentContractsOnly);
     }
 
 private:
@@ -425,12 +399,10 @@ private:
 class ShaderSemanticFrontendAction final : public clang::ASTFrontendAction
 {
 public:
-    /** Creates an isolated shader action with an invocation-wide preprocessing time. */
     ShaderSemanticFrontendAction(UGLC::CodeGen::ShaderEmitter::PreparedShaderTranslationUnit &result, uint64_t timestamp,
                                  bool argumentContractsOnly)
         : Result(result), Timestamp(timestamp), ArgumentContractsOnly(argumentContractsOnly) {}
 
-    /** Configures deterministic preprocessing and readonly Args only for shader semantic parsing. */
     bool BeginInvocation(clang::CompilerInstance &compiler) override
     {
         compiler.getPreprocessorOpts().SourceDateEpoch = Timestamp;
@@ -438,7 +410,6 @@ public:
         return true;
     }
 
-    /** Creates the Sema-aware consumer for this shader AST. */
     std::unique_ptr<clang::ASTConsumer> CreateASTConsumer(clang::CompilerInstance &, llvm::StringRef) override
     {
         return std::make_unique<ShaderSemanticConsumer>(Result, ArgumentContractsOnly);
@@ -450,49 +421,38 @@ private:
     bool ArgumentContractsOnly;
 };
 
-/** Creates shader actions that export owned modules into one TU result. */
-class ShaderSemanticActionFactory final : public clang::tooling::FrontendActionFactory
+/** Wraps any action-creating callable in a Clang FrontendActionFactory. */
+template <typename FactoryFn>
+class LambdaFrontendActionFactory final : public clang::tooling::FrontendActionFactory
 {
 public:
-    /** Retains only the output result and the common preprocessing timestamp. */
-    ShaderSemanticActionFactory(UGLC::CodeGen::ShaderEmitter::PreparedShaderTranslationUnit &result, uint64_t timestamp,
-                                bool argumentContractsOnly)
-        : Result(result), Timestamp(timestamp), ArgumentContractsOnly(argumentContractsOnly) {}
+    explicit LambdaFrontendActionFactory(FactoryFn fn)
+        : mCreate(std::move(fn))
+    {
+    }
 
-    /** Creates one independent shader frontend action. */
     std::unique_ptr<clang::FrontendAction> create() override
     {
-        return std::make_unique<ShaderSemanticFrontendAction>(Result, Timestamp, ArgumentContractsOnly);
+        return mCreate();
     }
 
 private:
-    UGLC::CodeGen::ShaderEmitter::PreparedShaderTranslationUnit &Result;
-    uint64_t Timestamp;
-    bool ArgumentContractsOnly;
+    FactoryFn mCreate;
 };
 
-/** Generates host code after any isolated shader frontend has been destroyed. */
+/** Generates host code after the isolated shader frontend has finished. */
 class BaseGeneratorASTConsumer : public clang::SemaConsumer
 {
 public:
-    /** Creates a host generator with optional prepared shader modules. */
     BaseGeneratorASTConsumer(clang::Rewriter *rewriter, clang::ASTContext *context,
                              UGLC::CodeGen::ShaderSourcePipelineOptions options = {})
-        : Visitor(rewriter, context, options), Options(options) {}
-
-    /** Borrows the frontend semantic analyzer for source-only task field generation. */
-    void InitializeSema(clang::Sema &sema) override
+        : Visitor(rewriter, context, options)
     {
-        Sema = &sema;
     }
 
-    /** Releases the semantic analyzer before its frontend is destroyed. */
-    void ForgetSema() override
-    {
-        Sema = nullptr;
-    }
+    void InitializeSema(clang::Sema &sema) override { Sema = &sema; }
+    void ForgetSema() override { Sema = nullptr; }
 
-    /** Makes deferred record fields available before host graph member lookup. */
     void HandleTagDeclDefinition(clang::TagDecl *declaration) override
     {
         if (Sema != nullptr)
@@ -501,58 +461,52 @@ public:
         }
     }
 
-    /** Rewrites the independent host AST using the prepared shader interface. */
     void HandleTranslationUnit(clang::ASTContext &context) override
     {
-        try
+        if (context.getDiagnostics().hasErrorOccurred())
         {
-            Visitor.collectStaticShaderVariants(context.getTranslationUnitDecl());
-            Visitor.TraverseDecl(context.getTranslationUnitDecl());
+            return;
         }
-        catch (const UGLC::CodeGen::DiagnosticError &error)
+        Visitor.collectStaticShaderVariants(context.getTranslationUnitDecl());
+        if (!Visitor.hasError())
         {
-            UGLC::CodeGen::reportDiagnosticRecords(context, error.getRecords());
+            Visitor.TraverseDecl(context.getTranslationUnitDecl());
         }
     }
 
 private:
     clang::Sema *Sema = nullptr;
     UGLC::CodeGen::CPP::CPPVisitor Visitor;
-    UGLC::CodeGen::ShaderSourcePipelineOptions Options;
 };
 
-// -----------------------------------------------------------------------------
-// FrontendAction – 绑定 Rewriter 并在 TU 结束时 flush
-// -----------------------------------------------------------------------------
+/** Binds a Clang Rewriter and flushes rewritten source buffers when the TU succeeds. */
 class BaseGeneratorFrontendAction : public clang::ASTFrontendAction
 {
 public:
-    /** Creates a frontend action that stores rewritten files and uses the selected shader source pipeline. */
-    BaseGeneratorFrontendAction(UGLC::App::SharedResults &S, UGLC::CodeGen::ShaderSourcePipelineOptions shaderSourcePipelineOptions = {})
-        : Store(S)
-        , ShaderSourcePipelineOptions(shaderSourcePipelineOptions)
+    BaseGeneratorFrontendAction(UGLC::App::SharedResults &store, UGLC::CodeGen::ShaderSourcePipelineOptions options = {})
+        : Store(store)
+        , ShaderSourcePipelineOptions(options)
     {
     }
 
-    /** Uses the same preprocessing time as the isolated shader frontend. */
     bool BeginInvocation(clang::CompilerInstance &compiler) override
     {
-        if (ShaderSourcePipelineOptions.pipelineKind == UGLC::CodeGen::ShaderSourcePipelineKind::UGLIR)
-            compiler.getPreprocessorOpts().SourceDateEpoch = ShaderSourcePipelineOptions.frontendTimestamp;
+        compiler.getPreprocessorOpts().SourceDateEpoch = ShaderSourcePipelineOptions.frontendTimestamp;
         return true;
     }
 
-    /** Creates the AST consumer that performs host rewriting for one translation unit. */
-    std::unique_ptr<clang::ASTConsumer> CreateASTConsumer(clang::CompilerInstance &CI, llvm::StringRef InFile) override
+    std::unique_ptr<clang::ASTConsumer> CreateASTConsumer(clang::CompilerInstance &compiler, llvm::StringRef) override
     {
-        (void)InFile;
-        TheRewriter.setSourceMgr(CI.getSourceManager(), CI.getLangOpts());
-        return std::make_unique<BaseGeneratorASTConsumer>(&TheRewriter, &CI.getASTContext(), ShaderSourcePipelineOptions);
+        TheRewriter.setSourceMgr(compiler.getSourceManager(), compiler.getLangOpts());
+        return std::make_unique<BaseGeneratorASTConsumer>(&TheRewriter, &compiler.getASTContext(), ShaderSourcePipelineOptions);
     }
 
-    /** Flushes all rewritten buffers into the shared result map at the end of a translation unit. */
     void EndSourceFileAction() override
     {
+        if (getCompilerInstance().getDiagnostics().hasErrorOccurred())
+        {
+            return;
+        }
         auto &SM = TheRewriter.getSourceMgr();
         auto storeBuffer = [&](clang::FileID fileId) {
             const clang::FileEntry *entry = SM.getFileEntryForID(fileId);
@@ -560,32 +514,27 @@ public:
             {
                 return;
             }
-
             llvm::StringRef path = entry->tryGetRealPathName();
             if (path.empty())
             {
                 return;
             }
-
             std::string rewritten;
             llvm::raw_string_ostream rewrittenStream(rewritten);
             TheRewriter.getEditBuffer(fileId).write(rewrittenStream);
             rewrittenStream.flush();
-
             llvm::outs() << "generated file: " << path.str() << '\n';
             Store.store(path.str(), std::move(rewritten));
         };
 
         const clang::FileID mainFileId = SM.getMainFileID();
         storeBuffer(mainFileId);
-
         for (auto it = TheRewriter.buffer_begin(); it != TheRewriter.buffer_end(); ++it)
         {
-            if (it->first == mainFileId)
+            if (it->first != mainFileId)
             {
-                continue;
+                storeBuffer(it->first);
             }
-            storeBuffer(it->first);
         }
     }
 
@@ -595,114 +544,62 @@ private:
     UGLC::CodeGen::ShaderSourcePipelineOptions ShaderSourcePipelineOptions;
 };
 
-/** Adapts UGLIR shader debug output writes to the app-level shared result store. */
+/** Adapts UGLIR shader debug output writes to the app-level result store. */
 class SharedResultsShaderDebugOutputSink final : public UGLC::CodeGen::IShaderDebugOutputSink
 {
 public:
-    /** Creates a sink that writes debug artifacts into the provided shared result store. */
     explicit SharedResultsShaderDebugOutputSink(UGLC::App::SharedResults &store)
         : Store(store)
     {
     }
 
-    /** Stores one UGLIR shader debug artifact at a path relative to the output directory. */
-    void storeShaderDebugOutput(const std::string &relativePath, std::string content) override
+    bool storeShaderDebugOutput(const std::string &relativePath, std::string content) override
     {
         if (!Store.storeUnique(relativePath, std::move(content)))
         {
-            throw std::runtime_error(UGLC::CodeGen::formatUnlocatedDiagnostic("UGLIR debug output: duplicate artifact path \"" + relativePath + "\"."));
+            llvm::errs() << UGLC::CodeGen::formatUnlocatedDiagnostic("UGLIR debug output: duplicate artifact path \"" + relativePath + "\".") << '\n';
+            return false;
         }
+        return true;
     }
 
 private:
     UGLC::App::SharedResults &Store;
 };
 
-// -----------------------------------------------------------------------------
-// 帮助函数：把公共编译参数注入 Tool
-// -----------------------------------------------------------------------------
-static void addCommonAdjusters(clang::tooling::ClangTool &Tool, const std::vector<std::string> &CommonArgs, const std::vector<std::filesystem::path> &IncludePaths)
+static void addCommonAdjusters(clang::tooling::ClangTool &tool, const std::vector<std::string> &commonArgs, const std::vector<std::filesystem::path> &includePaths)
 {
     using clang::tooling::ArgumentInsertPosition;
-    Tool.appendArgumentsAdjuster(clang::tooling::getInsertArgumentAdjuster("-std=c++20", ArgumentInsertPosition::BEGIN));
-    Tool.appendArgumentsAdjuster(getInsertArgumentAdjuster(CommonArgs, ArgumentInsertPosition::END));
-
-    // 动态 include
-    for (const auto &IP : IncludePaths)
+    tool.appendArgumentsAdjuster(clang::tooling::getInsertArgumentAdjuster("-std=c++20", ArgumentInsertPosition::BEGIN));
+    std::vector<std::string> includeArgs;
+    includeArgs.reserve(includePaths.size());
+    for (const auto &includePath : includePaths)
     {
-        Tool.appendArgumentsAdjuster(clang::tooling::getInsertArgumentAdjuster(("-I" + IP.string()).c_str(), ArgumentInsertPosition::BEGIN));
+        includeArgs.push_back("-I" + includePath.string());
     }
+    tool.appendArgumentsAdjuster(clang::tooling::getInsertArgumentAdjuster(includeArgs, ArgumentInsertPosition::END));
+    tool.appendArgumentsAdjuster(clang::tooling::getInsertArgumentAdjuster(commonArgs, ArgumentInsertPosition::END));
 }
 
-// -----------------------------------------------------------------------------
-// 简单线程池：固定 worker 数，循环领取任务索引
-// -----------------------------------------------------------------------------
-class StdThreadPool
+/** Runs a bool-returning compiler task on a dedicated thread with an 8 MiB stack. */
+template <typename Task>
+static bool runWithLargeStack(Task &&fn)
 {
-public:
-    explicit StdThreadPool(unsigned ThreadCount = llvm::thread::hardware_concurrency())
-        : NextIndex(0)
-        , Concurrency(std::max(1u, ThreadCount))
-    {
-    }
-
-    template <typename Task>
-    void run(const std::vector<std::string> &Tasks, Task &&Fn)
-    {
-        std::exception_ptr FirstException;
-        std::mutex ExceptionMtx;
-        std::atomic_bool StopRequested = false;
-        Workers.reserve(std::min<size_t>(Concurrency, Tasks.size()));
-        for (unsigned i = 0; i < Concurrency && i < Tasks.size(); ++i)
-        {
-            Workers.emplace_back(std::optional<unsigned>(8u * 1024u * 1024u), [&, Fn]() {
-                try
-                {
-                    size_t Idx;
-                    while (!StopRequested.load() && (Idx = NextIndex.fetch_add(1)) < Tasks.size())
-                    {
-                        Fn(Tasks[Idx]);
-                    }
-                }
-                catch (...)
-                {
-                    StopRequested.store(true);
-                    std::lock_guard<std::mutex> Lock(ExceptionMtx);
-                    if (!FirstException)
-                    {
-                        FirstException = std::current_exception();
-                    }
-                }
-            });
-        }
-        for (auto &T : Workers)
-            T.join();
-        Workers.clear();
-        if (FirstException)
-        {
-            std::rethrow_exception(FirstException);
-        }
-    }
-
-private:
-    std::atomic_size_t NextIndex;
-    unsigned Concurrency;
-    std::vector<llvm::thread> Workers;
-};
+    bool succeeded = false;
+    llvm::thread worker(std::optional<unsigned>(8u * 1024u * 1024u), [&]() {
+        succeeded = fn();
+    });
+    worker.join();
+    return succeeded;
+}
 
 static std::string MakeHostShaderOnlyStubs()
 {
-    // The generated single-header output does not include the external DSL headers.
-    // Keep shader-only helper names available in host builds, but model them as
-    // deleted declarations so merely including the header stays valid. Any real
-    // host-side use still fails at compile time at the exact call site.
     return R"UGL(
 #ifndef __UGLC_HOST_SHADER_ONLY_STUBS_HPP
 #define __UGLC_HOST_SHADER_ONLY_STUBS_HPP
 namespace UGL
 {
-// Keep generated host headers self-contained: ballot-style APIs need a visible
-// return type even when the external DSL vector aliases are not included.
 struct UGLC_HostWaveMask
 {
     unsigned int x = 0;
@@ -710,58 +607,26 @@ struct UGLC_HostWaveMask
     unsigned int z = 0;
     unsigned int w = 0;
 };
-
-template <class T>
-T WaveReadLaneAt(T value, unsigned int laneIndex) = delete;
-
-template <class T>
-T WaveReadLaneFirst(T value) = delete;
-
-template <class T>
-T WavePrefixSum(T value) = delete;
-
+template <class T> T WaveReadLaneAt(T value, unsigned int laneIndex) = delete;
+template <class T> T WaveReadLaneFirst(T value) = delete;
+template <class T> T WavePrefixSum(T value) = delete;
 inline unsigned int WaveActiveCountBits(bool predicate) = delete;
-
 inline unsigned int WavePrefixCountBits(bool predicate) = delete;
-
 inline UGLC_HostWaveMask WaveActiveBallot(bool predicate) = delete;
-
-template <class T>
-UGLC_HostWaveMask WaveMatch(T value) = delete;
-
-template <class T>
-T QuadReadLaneAt(T value, unsigned int laneIndex) = delete;
-
-template <class T>
-T QuadReadAcrossX(T value) = delete;
-
-template <class T>
-T QuadReadAcrossY(T value) = delete;
-
-template <class T>
-T QuadReadAcrossDiagonal(T value) = delete;
-
-template <class T>
-T WaveReadAcrossX(T value) = delete;
-
-template <class T>
-T WaveReadAcrossY(T value) = delete;
-
-template <class T>
-T WaveReadAcrossDiagonal(T value) = delete;
-
+template <class T> UGLC_HostWaveMask WaveMatch(T value) = delete;
+template <class T> T QuadReadLaneAt(T value, unsigned int laneIndex) = delete;
+template <class T> T QuadReadAcrossX(T value) = delete;
+template <class T> T QuadReadAcrossY(T value) = delete;
+template <class T> T QuadReadAcrossDiagonal(T value) = delete;
+template <class T> T WaveReadAcrossX(T value) = delete;
+template <class T> T WaveReadAcrossY(T value) = delete;
+template <class T> T WaveReadAcrossDiagonal(T value) = delete;
 inline unsigned int WaveGetLaneCount() = delete;
-
 inline unsigned int WaveGetLaneIndex() = delete;
 } // namespace UGL
 #endif
 )UGL";
 }
-
-// -----------------------------------------------------------------------------
-// -----------------------------------------------------------------------------
-// main – 命令行接口保持不变，但改用 StdThreadPool
-// -----------------------------------------------------------------------------
 
 /// Holds the parsed and normalized command-line values shared by every compile phase.
 struct CompilerCommandLine
@@ -773,9 +638,9 @@ struct CompilerCommandLine
     std::vector<std::filesystem::path> dslSourceRoots;
     std::string outputDir;
     bool emitDslSingleHeader = true;
-    bool useUGLIRShaderPipeline = true;
     bool argumentContractsOnly = false;
     bool optimizeSPIRV = true;
+    bool dumpDebugArtifacts = false;
     std::string emitMetallib;
     std::string metalCompilerExecutable;
     std::string metalCompilerTarget;
@@ -801,40 +666,13 @@ struct CompilerEnvironment
     std::vector<std::string> commonArgs;
 };
 
-/// Holds the shared result stores that survive from the compile phase to the merge phase.
+/// Holds the result stores that survive from the compile phase to the merge phase.
 struct CompilerOutputs
 {
     UGLC::App::SharedResults globalStore;
     UGLC::App::SharedResults uglirShaderDebugStore;
 };
 
-/// Builds the configured cxxopts option set shared by the command-line parse.
-static cxxopts::Options makeCommandLineOptions()
-{
-    const char *defaultEmitMetallib = std::string_view(UGLC_DEFAULT_METAL_COMPILER).empty() ? "off" : "on";
-    cxxopts::Options options("UGLC", "Compiler for C++ Rendering System Development");
-    options.add_options()
-        ("s,source", "source file", cxxopts::value<std::string>())
-        ("I,include", "include path", cxxopts::value<std::vector<std::string>>())
-        ("dsl-dir", "directory roots that contain DSL-authored headers UGLC is allowed to inline into the merged output", cxxopts::value<std::vector<std::string>>())
-        ("o,output", "output directory", cxxopts::value<std::string>())
-        ("emit-dsl-single-header", "write the pre-codegen merged DSL single-header artifact to the output directory (on/off, default: on)", cxxopts::value<std::string>()->default_value("on"))
-        ("resource-dir", "explicit clang resource directory", cxxopts::value<std::string>())
-        ("sdkroot", "explicit SDK root for Apple platforms", cxxopts::value<std::string>())
-        ("target", "explicit target triple", cxxopts::value<std::string>());
-    options.add_options()
-        ("shader-pipeline", "shader pipeline: uglir or legacy (default: uglir)", cxxopts::value<std::string>())
-        ("emit-argument-contracts-only", "validate constructor Args and execution calls, then export logical contracts without native shader artifacts")
-        ("emit-metallib", "embed a precompiled Metal library (on/off)", cxxopts::value<std::string>()->default_value(defaultEmitMetallib))
-        ("metal-compiler", "Apple Metal compiler executable", cxxopts::value<std::string>()->default_value(UGLC_DEFAULT_METAL_COMPILER))
-        ("metal-target", "Metal library target triple", cxxopts::value<std::string>()->default_value("air64-apple-macosx15.0.0"))
-        ("no-spirv-optimization", "validate and deliver unoptimized direct SPIR-V for explicit comparisons");
-    options.add_options()
-        ("h,help", "print help");
-    return options;
-}
-
-/// Deduplicates the path list in place and returns the matching filesystem paths.
 static std::vector<std::filesystem::path> normalizePathList(std::vector<std::string> &pathsStr)
 {
     std::vector<std::string> normalized;
@@ -853,113 +691,229 @@ static std::vector<std::filesystem::path> normalizePathList(std::vector<std::str
     return paths;
 }
 
-/// Parses the command line, validates pipeline flags, and returns the normalized compiler inputs.
-static std::optional<CompilerCommandLine> parseCommandLine(int argc, const char **argv)
+/// Parses command-line options without exceptions; sets printedHelp on -h/--help/-v/--version or errorOut on failure.
+static std::optional<CompilerCommandLine> parseCommandLine(int argc, const char **argv, bool &printedHelp, std::string &errorOut)
 {
-    cxxopts::Options options = makeCommandLineOptions();
-    auto argResult = options.parse(argc, argv);
+    CompilerCommandLine cmd;
+    cmd.metalCompilerExecutable = UGLC_DEFAULT_METAL_COMPILER;
+    bool emitMetallibSpecified = false;
+    cmd.emitMetallib = cmd.metalCompilerExecutable.empty() ? "off" : "on";
+    cmd.metalCompilerTarget = "air64-apple-macosx15.0.0";
+    std::string emitDslSingleHeaderValue = "on";
+    std::string selectedPipeline = "uglir";
+    int shaderPipelineCount = 0;
 
-    if (argResult.count("h") != 0)
+    auto consumeValue = [&](int &index, std::string_view flag, std::optional<std::string_view> inlineValue, std::string &out) -> bool {
+        if (inlineValue.has_value())
+        {
+            out = std::string(*inlineValue);
+            return true;
+        }
+        if (index + 1 >= argc)
+        {
+            errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic("Option " + std::string(flag) + " requires a value.");
+            return false;
+        }
+        out = argv[++index];
+        return true;
+    };
+
+    for (int i = 1; i < argc; ++i)
     {
-        llvm::outs() << options.help() << '\n';
+        const std::string_view arg = argv[i];
+        if (arg == "-h" || arg == "--help")
+        {
+            printUsage();
+            printedHelp = true;
+            return std::nullopt;
+        }
+        if (arg == "-v" || arg == "--version")
+        {
+#ifndef UGLC_VERSION_STRING
+#define UGLC_VERSION_STRING "1.0.0"
+#endif
+#ifndef UGLC_ABI_VERSION
+#define UGLC_ABI_VERSION 1
+#endif
+            llvm::outs() << "UGLC " << UGLC_VERSION_STRING << " (ABI " << UGLC_ABI_VERSION << ", " << clang::getClangFullVersion() << ")\n";
+            printedHelp = true;
+            return std::nullopt;
+        }
+        if (arg == "--emit-argument-contracts-only")
+        {
+            cmd.argumentContractsOnly = true;
+            continue;
+        }
+        if (arg == "--no-spirv-optimization")
+        {
+            cmd.optimizeSPIRV = false;
+            continue;
+        }
+        if (arg == "--dump-debug-artifacts")
+        {
+            cmd.dumpDebugArtifacts = true;
+            continue;
+        }
+        if (arg.starts_with("-I") && arg.size() > 2u)
+        {
+            cmd.includePathsStr.emplace_back(arg.substr(2u));
+            continue;
+        }
+
+        std::string_view key = arg;
+        std::optional<std::string_view> inlineVal;
+        if (const size_t eq = arg.find('='); eq != std::string_view::npos && arg.starts_with("--"))
+        {
+            key = arg.substr(0, eq);
+            inlineVal = arg.substr(eq + 1u);
+        }
+
+        std::string value;
+        if (key == "-s" || key == "--source")
+        {
+            if (!consumeValue(i, key, inlineVal, cmd.sourcePath)) { return std::nullopt; }
+        }
+        else if (key == "-I" || key == "--include")
+        {
+            if (!consumeValue(i, key, inlineVal, value)) { return std::nullopt; }
+            cmd.includePathsStr.push_back(std::move(value));
+        }
+        else if (key == "--dsl-dir")
+        {
+            if (!consumeValue(i, key, inlineVal, value)) { return std::nullopt; }
+            cmd.dslSourceRootsStr.push_back(std::move(value));
+        }
+        else if (key == "-o" || key == "--output")
+        {
+            if (!consumeValue(i, key, inlineVal, cmd.outputDir)) { return std::nullopt; }
+        }
+        else if (key == "--emit-dsl-single-header")
+        {
+            if (!consumeValue(i, key, inlineVal, emitDslSingleHeaderValue)) { return std::nullopt; }
+        }
+        else if (key == "--resource-dir")
+        {
+            if (!consumeValue(i, key, inlineVal, value)) { return std::nullopt; }
+            cmd.resourceDirOverride = std::move(value);
+        }
+        else if (key == "--sdkroot")
+        {
+            if (!consumeValue(i, key, inlineVal, value)) { return std::nullopt; }
+            cmd.sdkRootOverride = std::move(value);
+        }
+        else if (key == "--target")
+        {
+            if (!consumeValue(i, key, inlineVal, value)) { return std::nullopt; }
+            cmd.targetTripleOverride = std::move(value);
+        }
+        else if (key == "--shader-pipeline")
+        {
+            if (!consumeValue(i, key, inlineVal, selectedPipeline)) { return std::nullopt; }
+            ++shaderPipelineCount;
+        }
+        else if (key == "--emit-metallib")
+        {
+            if (!consumeValue(i, key, inlineVal, cmd.emitMetallib)) { return std::nullopt; }
+            emitMetallibSpecified = true;
+        }
+        else if (key == "--metal-compiler")
+        {
+            if (!consumeValue(i, key, inlineVal, cmd.metalCompilerExecutable)) { return std::nullopt; }
+        }
+        else if (key == "--metal-target")
+        {
+            if (!consumeValue(i, key, inlineVal, cmd.metalCompilerTarget)) { return std::nullopt; }
+        }
+        else
+        {
+            errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic("Option '" + std::string(arg) + "' does not exist");
+            return std::nullopt;
+        }
+    }
+
+    if (shaderPipelineCount > 1)
+    {
+        errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic("Specify --shader-pipeline only once.");
         return std::nullopt;
     }
+    if (selectedPipeline != "uglir")
+    {
+        errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic("Legacy shader pipeline has been removed; --shader-pipeline must be uglir.");
+        return std::nullopt;
+    }
+    llvm::outs() << "UGLC shader pipeline: UGLIR\n";
 
-    if (argResult.count("shader-pipeline") > 1)
+    const auto emitSingleHeader = parseOnOffOption(emitDslSingleHeaderValue);
+    if (!emitSingleHeader.has_value())
     {
-        throw std::runtime_error("Specify --shader-pipeline only once.");
+        errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic("Invalid value for --emit-dsl-single-header: \"" + emitDslSingleHeaderValue + "\". Expected on/off.");
+        return std::nullopt;
     }
-
-    const std::string selectedPipeline = argResult.count("shader-pipeline") != 0
-        ? argResult["shader-pipeline"].as<std::string>()
-        : "uglir";
-    if (selectedPipeline != "uglir" && selectedPipeline != "legacy")
-    {
-        throw std::runtime_error("--shader-pipeline must be uglir or legacy.");
-    }
-    CompilerCommandLine cmd;
-    cmd.useUGLIRShaderPipeline = selectedPipeline == "uglir";
-    cmd.argumentContractsOnly = argResult.count("emit-argument-contracts-only") != 0;
-    if (cmd.argumentContractsOnly && !cmd.useUGLIRShaderPipeline)
-    {
-        throw std::runtime_error("--emit-argument-contracts-only requires --shader-pipeline=uglir.");
-    }
-    if (!cmd.useUGLIRShaderPipeline && !UGLC_ENABLE_LEGACY)
-    {
-        throw std::runtime_error("Legacy shader pipeline is not built; enable UGLC_ENABLE_LEGACY.");
-    }
-    if (argResult.count("no-spirv-optimization") != 0 && !cmd.useUGLIRShaderPipeline)
-    {
-        throw std::runtime_error("--no-spirv-optimization requires --shader-pipeline=uglir.");
-    }
-    llvm::outs() << "UGLC shader pipeline: " << (cmd.useUGLIRShaderPipeline ? "UGLIR" : "LegacyAST") << '\n';
-
-    cmd.optimizeSPIRV = argResult.count("no-spirv-optimization") == 0;
-    cmd.emitMetallib = argResult["emit-metallib"].as<std::string>();
-    cmd.metalCompilerExecutable = argResult["metal-compiler"].as<std::string>();
-    cmd.metalCompilerTarget = argResult["metal-target"].as<std::string>();
-    if (argResult.count("resource-dir") != 0) { cmd.resourceDirOverride = argResult["resource-dir"].as<std::string>(); }
-    if (argResult.count("sdkroot") != 0) { cmd.sdkRootOverride = argResult["sdkroot"].as<std::string>(); }
-    if (argResult.count("target") != 0) { cmd.targetTripleOverride = argResult["target"].as<std::string>(); }
-
-    cmd.sourcePath = argResult.count("s") != 0 ? argResult["s"].as<std::string>() : std::string {};
-    cmd.includePathsStr = argResult.count("I") != 0 ? argResult["I"].as<std::vector<std::string>>() : std::vector<std::string> {};
-    cmd.dslSourceRootsStr = argResult.count("dsl-dir") != 0 ? argResult["dsl-dir"].as<std::vector<std::string>>() : std::vector<std::string> {};
-    cmd.outputDir = argResult.count("o") != 0 ? argResult["o"].as<std::string>() : std::string {};
-    const std::string emitDslSingleHeaderValue = argResult.count("emit-dsl-single-header") != 0 ? argResult["emit-dsl-single-header"].as<std::string>() : std::string("on");
-    cmd.emitDslSingleHeader = parseEmitDslSingleHeaderOption(emitDslSingleHeaderValue);
-    applyDebugDefaultsFromEnvironment(cmd.sourcePath, cmd.includePathsStr, cmd.dslSourceRootsStr, cmd.outputDir);
+    cmd.emitDslSingleHeader = *emitSingleHeader;
 
     if (cmd.sourcePath.empty())
     {
-        throw std::runtime_error(UGLC::CodeGen::formatUnlocatedDiagnostic("Missing required option --source/-s. Pass the DSL entry file explicitly, or set UGLC_DEBUG_SOURCE for a local debug shell profile."));
+        errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic("Missing required option --source/-s.");
+        return std::nullopt;
     }
     if (cmd.outputDir.empty())
     {
-        throw std::runtime_error(UGLC::CodeGen::formatUnlocatedDiagnostic("Missing required option --output/-o. Pass the generated output directory explicitly, or set UGLC_DEBUG_OUTPUT_DIR for a local debug shell profile."));
+        errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic("Missing required option --output/-o.");
+        return std::nullopt;
     }
 
     cmd.includePaths = normalizePathList(cmd.includePathsStr);
     cmd.dslSourceRoots = normalizePathList(cmd.dslSourceRootsStr);
-
-    if (cmd.useUGLIRShaderPipeline) { cmd.publication = std::make_unique<ArtifactPublication>(cmd.outputDir); }
+    if (!emitMetallibSpecified)
+    {
+        if (!cmd.metalCompilerExecutable.empty())
+        {
+            cmd.emitMetallib = "on";
+        }
+        else if (auto detectedMetal = detectAppleMetalCompiler())
+        {
+            cmd.metalCompilerExecutable = std::move(*detectedMetal);
+            cmd.emitMetallib = "on";
+        }
+    }
     return cmd;
 }
 
-/// Validates the resolved input paths and creates the output directory; returns false on a directory failure.
-static bool validateInputPaths(const CompilerCommandLine &cmd)
+static bool validateDirectoryList(const std::vector<std::filesystem::path> &paths, const char *label, std::string &errorOut)
 {
-    if (!std::filesystem::exists(cmd.sourcePath))
+    for (const auto &path : paths)
     {
-        throw std::runtime_error(UGLC::CodeGen::formatUnlocatedDiagnostic("Source file does not exist: " + cmd.sourcePath));
-    }
-    if (!std::filesystem::is_regular_file(cmd.sourcePath))
-    {
-        throw std::runtime_error(UGLC::CodeGen::formatUnlocatedDiagnostic("Source path must be a file: " + cmd.sourcePath));
-    }
-    for (const auto &includePath : cmd.includePaths)
-    {
-        if (!std::filesystem::exists(includePath))
+        if (!fsExists(path))
         {
-            throw std::runtime_error(UGLC::CodeGen::formatUnlocatedDiagnostic("Include path does not exist: " + includePath.string()));
+            errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic(std::string(label) + " does not exist: " + path.string());
+            return false;
         }
-        if (!std::filesystem::is_directory(includePath))
+        if (!fsIsDirectory(path))
         {
-            throw std::runtime_error(UGLC::CodeGen::formatUnlocatedDiagnostic("Include path must be a directory: " + includePath.string()));
+            errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic(std::string(label) + " must be a directory: " + path.string());
+            return false;
         }
     }
-    for (const auto &rootPath : cmd.dslSourceRoots)
-    {
-        if (!std::filesystem::exists(rootPath))
-        {
-            throw std::runtime_error(UGLC::CodeGen::formatUnlocatedDiagnostic("DSL source root does not exist: " + rootPath.string()));
-        }
-        if (!std::filesystem::is_directory(rootPath))
-        {
-            throw std::runtime_error(UGLC::CodeGen::formatUnlocatedDiagnostic("DSL source root must be a directory: " + rootPath.string()));
-        }
-    }
+    return true;
+}
 
+static bool validateInputPaths(const CompilerCommandLine &cmd, std::string &errorOut)
+{
+    if (!fsExists(cmd.sourcePath))
+    {
+        errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic("Source file does not exist: " + cmd.sourcePath);
+        return false;
+    }
+    if (!fsIsRegularFile(cmd.sourcePath))
+    {
+        errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic("Source path must be a file: " + cmd.sourcePath);
+        return false;
+    }
+    if (!validateDirectoryList(cmd.includePaths, "Include path", errorOut) ||
+        !validateDirectoryList(cmd.dslSourceRoots, "DSL source root", errorOut))
+    {
+        return false;
+    }
     for (const auto &includePath : cmd.includePaths)
     {
         llvm::outs() << "UGLC: found include path: " << includePath.string() << '\n';
@@ -968,47 +922,60 @@ static bool validateInputPaths(const CompilerCommandLine &cmd)
     {
         llvm::outs() << "UGLC: found DSL source root: " << rootPath.string() << '\n';
     }
-    llvm::outs() << "UGLC: MSL PixelLocal implementation: framebuffer_fetch" << '\n';
+    llvm::outs() << "UGLC: MSL PixelLocal implementation: framebuffer_fetch\n";
     llvm::outs() << "UGLC: found output path: " << cmd.outputDir << '\n';
     return UGLC::App::ensureOutputDirectory(cmd.outputDir);
 }
 
-/// Runs the DSL single-header discovery pass and reports the canonical source path.
-static TranslationUnitDiscovery runDiscoveryPass(const CompilerCommandLine &cmd)
+static std::optional<TranslationUnitDiscovery> runDiscoveryPass(const CompilerCommandLine &cmd, std::string &errorOut)
 {
     UGLC::CodeGen::SingleHeaderGenerator discoverPass;
-    discoverPass.init(cmd.sourcePath, cmd.includePaths, cmd.dslSourceRoots);
-    discoverPass.create({});
-    const std::filesystem::path canonicalSourcePath = std::filesystem::weakly_canonical(cmd.sourcePath);
-    llvm::outs() << "found translation unit: " << canonicalSourcePath.string() << '\n';
-    return {discoverPass.getResult(), canonicalSourcePath.string()};
+    if (!discoverPass.init(cmd.sourcePath, cmd.includePaths, cmd.dslSourceRoots, errorOut) ||
+        !discoverPass.create({}, errorOut))
+    {
+        return std::nullopt;
+    }
+    std::error_code canonicalEc;
+    const std::filesystem::path canonicalSourcePath = std::filesystem::weakly_canonical(cmd.sourcePath, canonicalEc);
+    const std::string resolvedSource = canonicalEc ? std::filesystem::path(cmd.sourcePath).lexically_normal().string() : canonicalSourcePath.string();
+    llvm::outs() << "found translation unit: " << resolvedSource << '\n';
+    return TranslationUnitDiscovery{discoverPass.getResult(), resolvedSource};
 }
 
-/// Resolves the Clang resource directory, SDK root, and target triple into shared compile arguments.
-static CompilerEnvironment resolveCompilerArguments(const CompilerCommandLine &cmd, const char *argv0)
+static std::optional<CompilerEnvironment> resolveCompilerArguments(const CompilerCommandLine &cmd, const char *argv0, std::string &errorOut)
 {
     CompilerEnvironment env;
-    env.clangResourceDir = cmd.resourceDirOverride.has_value()
-                               ? *cmd.resourceDirOverride
-                               : resolveClangResourceDir(argv0);
-    if (!std::filesystem::exists(env.clangResourceDir) || !std::filesystem::is_directory(env.clangResourceDir))
+    if (cmd.resourceDirOverride.has_value())
     {
-        throw std::runtime_error(UGLC::CodeGen::formatUnlocatedDiagnostic("Clang resource directory does not exist or is not a directory: " + env.clangResourceDir));
+        env.clangResourceDir = *cmd.resourceDirOverride;
+    }
+    else
+    {
+        auto resolved = resolveClangResourceDir(argv0, errorOut);
+        if (!resolved.has_value())
+        {
+            return std::nullopt;
+        }
+        env.clangResourceDir = std::move(*resolved);
+    }
+    if (!fsExists(env.clangResourceDir) || !fsIsDirectory(env.clangResourceDir))
+    {
+        errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic("Clang resource directory does not exist or is not a directory: " + env.clangResourceDir);
+        return std::nullopt;
     }
 
     env.appleSdkRoot = cmd.sdkRootOverride.has_value() ? cmd.sdkRootOverride : detectAppleSdkRoot();
-    if (env.appleSdkRoot.has_value()
-        && (!std::filesystem::exists(*env.appleSdkRoot) || !std::filesystem::is_directory(*env.appleSdkRoot)))
+    if (env.appleSdkRoot.has_value() && (!fsExists(*env.appleSdkRoot) || !fsIsDirectory(*env.appleSdkRoot)))
     {
-        throw std::runtime_error(UGLC::CodeGen::formatUnlocatedDiagnostic("SDK root does not exist or is not a directory: " + *env.appleSdkRoot));
+        errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic("SDK root does not exist or is not a directory: " + *env.appleSdkRoot);
+        return std::nullopt;
     }
 
-    env.targetTriple = cmd.targetTripleOverride.has_value()
-                           ? *cmd.targetTripleOverride
-                           : llvm::sys::getDefaultTargetTriple();
+    env.targetTriple = cmd.targetTripleOverride.has_value() ? *cmd.targetTripleOverride : llvm::sys::getDefaultTargetTriple();
     if (env.targetTriple.empty())
     {
-        throw std::runtime_error(UGLC::CodeGen::formatUnlocatedDiagnostic("Unable to determine a target triple automatically. Pass --target explicitly."));
+        errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic("Unable to determine a target triple automatically. Pass --target explicitly.");
+        return std::nullopt;
     }
 
     env.commonArgs = {
@@ -1028,130 +995,149 @@ static CompilerEnvironment resolveCompilerArguments(const CompilerCommandLine &c
         env.commonArgs.emplace_back(*env.appleSdkRoot);
     }
     env.commonArgs.emplace_back("-stdlib=libc++");
+#elif defined(_WIN32)
+    // UGLC embeds a pinned Clang frontend (LLVM 20.x) that parses -std=c++20 DSL headers
+    // against whichever Visual Studio / MSVC STL toolset is installed on the host.
+    env.commonArgs.emplace_back("-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH");
 #endif
     return env;
 }
 
-/// Builds the shader-source pipeline options shared by every translation-unit invocation.
-static UGLC::CodeGen::ShaderSourcePipelineOptions makeShaderSourcePipelineOptions(const CompilerCommandLine &cmd)
+static std::optional<UGLC::CodeGen::ShaderSourcePipelineOptions> makeShaderSourcePipelineOptions(const CompilerCommandLine &cmd, std::string &errorOut)
 {
     UGLC::CodeGen::ShaderSourcePipelineOptions options;
     if (cmd.emitMetallib != "on" && cmd.emitMetallib != "off")
     {
-        throw std::runtime_error("--emit-metallib must be on or off.");
+        errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic("--emit-metallib must be on or off.");
+        return std::nullopt;
     }
     options.metalCompiler.enabled = cmd.emitMetallib == "on" && !cmd.argumentContractsOnly;
     options.metalCompiler.executable = cmd.metalCompilerExecutable;
-    options.metalCompiler.target = cmd.metalCompilerTarget;
-    UGLC::CodeGen::validateMetalCompilerOptions(options.metalCompiler);
-    options.pipelineKind = cmd.useUGLIRShaderPipeline ? UGLC::CodeGen::ShaderSourcePipelineKind::UGLIR : UGLC::CodeGen::ShaderSourcePipelineKind::LegacyAST;
-    if (cmd.useUGLIRShaderPipeline)
+    if (options.metalCompiler.enabled && options.metalCompiler.executable.empty())
     {
-        options.optimizeSPIRV = cmd.optimizeSPIRV;
+        if (auto detectedMetal = detectAppleMetalCompiler())
+        {
+            options.metalCompiler.executable = std::move(*detectedMetal);
+        }
     }
+    options.metalCompiler.target = cmd.metalCompilerTarget;
+    std::string metalError;
+    if (!UGLC::CodeGen::validateMetalCompilerOptions(options.metalCompiler, metalError))
+    {
+        errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic(metalError);
+        return std::nullopt;
+    }
+    options.optimizeSPIRV = cmd.optimizeSPIRV;
     options.frontendTimestamp = static_cast<uint64_t>(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
     return options;
 }
 
-// 定义自制 FrontendActionFactory，能够把 GlobalStore 传入 Action
-/// Creates host-code frontend actions that share output storage and shader source pipeline selection.
-class UGLCActionFactory : public clang::tooling::FrontendActionFactory
-{
-public:
-    /** Creates host-code frontend actions that share output storage and shader source pipeline selection. */
-    UGLCActionFactory(UGLC::App::SharedResults &S, UGLC::CodeGen::ShaderSourcePipelineOptions shaderSourcePipelineOptions)
-        : Store(S)
-        , ShaderSourcePipelineOptions(shaderSourcePipelineOptions)
-    {
-    }
-    /** Creates one frontend action for the current translation-unit invocation. */
-    std::unique_ptr<clang::FrontendAction> create() override
-    {
-        return std::make_unique<BaseGeneratorFrontendAction>(Store, ShaderSourcePipelineOptions);
-    }
-
-private:
-    UGLC::App::SharedResults &Store;
-    UGLC::CodeGen::ShaderSourcePipelineOptions ShaderSourcePipelineOptions;
-};
-
-/// Runs the thread-pool translation-unit compiles that fill the shared result stores.
-static void compileTranslationUnits(
+static bool compileTranslationUnits(
     const CompilerCommandLine &cmd,
     clang::tooling::CommonOptionsParser &optionsParser,
     const CompilerEnvironment &env,
     const UGLC::CodeGen::ShaderSourcePipelineOptions &pipelineOptions,
-    CompilerOutputs &outputs)
+    CompilerOutputs &outputs,
+    std::string &errorOut)
 {
     SharedResultsShaderDebugOutputSink uglirShaderDebugSink(outputs.uglirShaderDebugStore);
     UGLC::CodeGen::ShaderSourcePipelineOptions baseOptions = pipelineOptions;
-    if (cmd.useUGLIRShaderPipeline)
-    {
-        baseOptions.debugOutputSink = &uglirShaderDebugSink;
-    }
+    baseOptions.debugOutputSink = cmd.dumpDebugArtifacts ? &uglirShaderDebugSink : nullptr;
 
     const std::vector<std::string> &tuList = optionsParser.getSourcePathList();
-    StdThreadPool pool; // 默认硬件并发
-    pool.run(tuList, [&](const std::string &TU) {
+    return runWithLargeStack([&]() -> bool {
+        for (const std::string &tu : tuList)
+        {
             auto tuOptions = baseOptions;
             UGLC::CodeGen::ShaderEmitter::PreparedShaderTranslationUnit preparedShaders;
-            if (tuOptions.pipelineKind == UGLC::CodeGen::ShaderSourcePipelineKind::UGLIR)
             {
+                clang::tooling::ClangTool shaderTool(optionsParser.getCompilations(), {tu});
+                addCommonAdjusters(shaderTool, env.commonArgs, cmd.includePaths);
+                LambdaFrontendActionFactory shaderFactory([&]() {
+                    return std::make_unique<ShaderSemanticFrontendAction>(preparedShaders, tuOptions.frontendTimestamp, cmd.argumentContractsOnly);
+                });
+                if (shaderTool.run(&shaderFactory) != 0)
                 {
-                    clang::tooling::ClangTool shaderTool(optionsParser.getCompilations(), {TU});
-                    addCommonAdjusters(shaderTool, env.commonArgs, cmd.includePaths);
-                    ShaderSemanticActionFactory shaderFactory(preparedShaders, tuOptions.frontendTimestamp, cmd.argumentContractsOnly);
-                    if (shaderTool.run(&shaderFactory) != 0)
-                        throw std::runtime_error("Failed to prepare shader translation unit \"" + TU + "\".");
-                }
-                if (cmd.argumentContractsOnly)
-                {
-                    outputs.globalStore.store("constructor-arguments.json", UGLC::CodeGen::dumpConstructorArgumentContracts(preparedShaders.argumentContracts));
-                    return;
-                }
-                tuOptions.preparedShaders = &preparedShaders;
-                if (tuOptions.debugOutputSink != nullptr)
-                {
-                    UGLC::CodeGen::ShaderEmitter::storePreparedShaderDebugOutputs(preparedShaders, *tuOptions.debugOutputSink);
+                    errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic("Failed to prepare shader translation unit \"" + tu + "\".");
+                    return false;
                 }
             }
-            clang::tooling::ClangTool tool(optionsParser.getCompilations(), {TU});
+            if (cmd.argumentContractsOnly)
+            {
+                outputs.globalStore.store("constructor-arguments.json", UGLC::CodeGen::dumpConstructorArgumentContracts(preparedShaders.argumentContracts));
+                continue;
+            }
+            tuOptions.preparedShaders = &preparedShaders;
+            if (tuOptions.debugOutputSink != nullptr &&
+                !UGLC::CodeGen::ShaderEmitter::storePreparedShaderDebugOutputs(preparedShaders, *tuOptions.debugOutputSink))
+            {
+                return false;
+            }
+            clang::tooling::ClangTool tool(optionsParser.getCompilations(), {tu});
             addCommonAdjusters(tool, env.commonArgs, cmd.includePaths);
-
-            UGLCActionFactory factory(outputs.globalStore, tuOptions);
+            LambdaFrontendActionFactory factory([&]() {
+                return std::make_unique<BaseGeneratorFrontendAction>(outputs.globalStore, tuOptions);
+            });
             if (tool.run(&factory) != 0)
             {
-                throw std::runtime_error("Failed to process translation unit \"" + TU + "\".");
+                errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic("Failed to process translation unit \"" + tu + "\".");
+                return false;
             }
-        });
+        }
+        return true;
+    });
 }
 
-/// Writes the argument-contract artifact and publishes it; returns whether the write succeeded.
-static bool writeArgumentContracts(const CompilerCommandLine &cmd, CompilerOutputs &outputs)
+static bool writeArgumentContracts(const CompilerCommandLine &cmd, CompilerOutputs &outputs, std::string &errorOut)
 {
-    if (!UGLC::App::writeResult(cmd.outputDir + "/constructor-arguments.json", outputs.globalStore.Map.at("constructor-arguments.json")))
+    const auto it = outputs.globalStore.Map.find("constructor-arguments.json");
+    if (it == outputs.globalStore.Map.end() ||
+        !UGLC::App::writeResult(cmd.outputDir + "/constructor-arguments.json", it->second))
     {
-        throw std::runtime_error("Failed to write constructor argument contracts.");
+        errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic("Failed to write constructor argument contracts.");
+        return false;
     }
-    cmd.publication->publish();
+    if (!cmd.publication->publishKeeping({"constructor-arguments.json"}, errorOut))
+    {
+        errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic(errorOut);
+        return false;
+    }
     llvm::outs() << "UGLC: constructor argument contracts validated and exported.\n";
     return true;
 }
 
-/// Writes the UGLIR debug artifacts and the shader-compilation manifest, then publishes the outputs.
 static bool writeShaderCompilationArtifacts(
     const CompilerCommandLine &cmd,
     const CompilerEnvironment &env,
     CompilerOutputs &outputs,
     const UGLC::CodeGen::ShaderSourcePipelineOptions &pipelineOptions,
     nlohmann::json &artifacts,
-    int argc, const char **argv)
+    std::vector<std::filesystem::path> &writtenPaths,
+    bool previousWritesSucceeded,
+    int argc, const char **argv,
+    std::string &errorOut)
 {
-    bool writeSucceeded = true;
-    for (const auto &[relativePath, content] : outputs.uglirShaderDebugStore.Map)
+    bool writeSucceeded = previousWritesSucceeded;
+    std::vector<std::string> sortedDebugKeys;
+    sortedDebugKeys.reserve(outputs.uglirShaderDebugStore.Map.size());
+    for (const auto &[relativePath, _] : outputs.uglirShaderDebugStore.Map)
     {
-        writeSucceeded = UGLC::App::writeResult(std::filesystem::path(cmd.outputDir) / relativePath, content) && writeSucceeded;
+        sortedDebugKeys.push_back(relativePath);
+    }
+    std::sort(sortedDebugKeys.begin(), sortedDebugKeys.end());
+    for (const std::string &relativePath : sortedDebugKeys)
+    {
+        const auto debugIt = outputs.uglirShaderDebugStore.Map.find(relativePath);
+        if (debugIt == outputs.uglirShaderDebugStore.Map.end())
+        {
+            writeSucceeded = false;
+            continue;
+        }
+        writeSucceeded = UGLC::App::writeResult(
+            std::filesystem::path(cmd.outputDir) / relativePath,
+            debugIt->second) && writeSucceeded;
         artifacts.push_back(relativePath);
+        writtenPaths.emplace_back(relativePath);
     }
     const nlohmann::json compilation = {
         {"schemaVersion", 1}, {"pipeline", "UGLIR"},
@@ -1167,58 +1153,66 @@ static bool writeShaderCompilationArtifacts(
         {"artifacts", artifacts},
     };
     writeSucceeded = UGLC::App::writeResult(std::filesystem::path(cmd.outputDir) / "shader-compilation.json", compilation.dump(2) + "\n") && writeSucceeded;
+    writtenPaths.emplace_back("shader-compilation.json");
     if (writeSucceeded)
     {
-        cmd.publication->publish();
+        if (!cmd.publication->publishKeeping(writtenPaths, errorOut))
+        {
+            errorOut = UGLC::CodeGen::formatUnlocatedDiagnostic(errorOut);
+            return false;
+        }
     }
     return writeSucceeded;
 }
 
-/// Merges the shared results and writes the generated headers, debug artifacts, and compilation manifest.
 static bool writeGeneratedOutputs(
     const CompilerCommandLine &cmd,
     const TranslationUnitDiscovery &discovery,
     const CompilerEnvironment &env,
     CompilerOutputs &outputs,
     const UGLC::CodeGen::ShaderSourcePipelineOptions &pipelineOptions,
-    int argc, const char **argv)
+    int argc, const char **argv,
+    std::string &errorOut)
 {
     UGLC::CodeGen::SingleHeaderGenerator generator;
-    generator.init(cmd.sourcePath, cmd.includePaths, cmd.dslSourceRoots);
-    generator.create(outputs.globalStore.Map);
+    if (!generator.init(cmd.sourcePath, cmd.includePaths, cmd.dslSourceRoots, errorOut) ||
+        !generator.create(outputs.globalStore.Map, errorOut))
+    {
+        return false;
+    }
     bool writeSucceeded = true;
     nlohmann::json artifacts = nlohmann::json::array();
+    std::vector<std::filesystem::path> writtenPaths;
 
     if (cmd.emitDslSingleHeader)
     {
         writeSucceeded = UGLC::App::writeResult(cmd.outputDir + "/dsl_single_header.hpp", discovery.dslSingleHeader) && writeSucceeded;
+        writtenPaths.emplace_back("dsl_single_header.hpp");
     }
     {
-
         std::string finalHeader;
         finalHeader += "#pragma once\n";
         finalHeader += "// clang-format off\n";
         finalHeader += "#include <cstdint>\n";
         finalHeader += "#include <GVMRHI/GVMRHI.hpp>\n";
+        finalHeader += "#include <GVMRHI/GVMVersion.hpp>\n";
+#ifndef UGLC_ABI_VERSION
+#define UGLC_ABI_VERSION 1
+#endif
+        finalHeader += "static_assert(GVM_UGLC_ABI_VERSION == " + std::to_string(UGLC_ABI_VERSION) +
+            ", \"Generated UGL headers do not match the installed GVM runtime ABI version.\");\n";
         finalHeader += "#include <EASTL/array.h>\n";
         finalHeader += "#include <GVMCore/Private/GVMCore.Private.hpp>\n";
         finalHeader += "#include <GVMCore/GVMCore.Public.hpp>\n";
         finalHeader += "#include \"exports.hpp\"\n";
-
         finalHeader += "using namespace GVM::Core::Math;\n";
         finalHeader += UGLC::CodeGen::MakeGeneratedShaderArtifactSupport();
         finalHeader += MakeHostShaderOnlyStubs();
-        for (const auto &shaderPrelude : UGLC::CodeGen::collectRegisteredShaderBackendPreludes())
-        {
-            // Keep backend shader preludes centralized in the registry so final
-            // single-header assembly does not need to know which concrete
-            // backends are currently participating in code generation.
-            finalHeader += "static const eastl::string " + shaderPrelude.variableName + " = " + UGLC::CodeGen::FormatShaderTextExpression(shaderPrelude.sourceText) + ";\n";
-        }
+        finalHeader += "inline const eastl::string __UGL__Global__MSLHeader = " + UGLC::CodeGen::FormatShaderTextExpression(UGLC::CodeGen::MSL::MakeMSLPreludeSource()) + ";\n";
         finalHeader += generator.getResult();
-
         writeSucceeded = UGLC::App::writeResult(cmd.outputDir + "/generate_result.hpp", finalHeader) && writeSucceeded;
-        if (cmd.useUGLIRShaderPipeline) { artifacts.push_back("generate_result.hpp"); }
+        artifacts.push_back("generate_result.hpp");
+        writtenPaths.emplace_back("generate_result.hpp");
     }
     {
         std::string finalHeader;
@@ -1227,69 +1221,108 @@ static bool writeGeneratedOutputs(
         finalHeader += generator.getExportResult();
         finalHeader += "\n#endif\n";
         writeSucceeded = UGLC::App::writeResult(cmd.outputDir + "/exports.hpp", finalHeader) && writeSucceeded;
-        if (cmd.useUGLIRShaderPipeline) { artifacts.push_back("exports.hpp"); }
+        artifacts.push_back("exports.hpp");
+        writtenPaths.emplace_back("exports.hpp");
     }
-    if (cmd.useUGLIRShaderPipeline)
-    {
-        writeSucceeded = writeShaderCompilationArtifacts(cmd, env, outputs, pipelineOptions, artifacts, argc, argv) && writeSucceeded;
-    }
-    return writeSucceeded;
+    return writeShaderCompilationArtifacts(cmd, env, outputs, pipelineOptions, artifacts, writtenPaths, writeSucceeded, argc, argv, errorOut);
 }
 
 int main(int argc, const char **argv)
 {
-    try
+    std::string error;
+    bool printedHelp = false;
+    std::optional<CompilerCommandLine> parsedCommandLine = parseCommandLine(argc, argv, printedHelp, error);
+    if (printedHelp)
     {
-        llvm::outs() << "====================UGLC executes started=====================================\n";
-
-        std::optional<CompilerCommandLine> parsedCommandLine = parseCommandLine(argc, argv);
-        if (!parsedCommandLine.has_value())
-        {
-            return 0;
-        }
-        CompilerCommandLine &cmd = *parsedCommandLine;
-        if (!validateInputPaths(cmd))
-        {
-            return 1;
-        }
-
-        const TranslationUnitDiscovery discovery = runDiscoveryPass(cmd);
-        std::vector<std::string> inputFiles = {discovery.canonicalSourcePath};
-        std::vector<const char *> newArgv = {"", inputFiles.front().c_str()};
-
-        int newArgc = static_cast<int>(newArgv.size());
-        llvm::cl::OptionCategory category("UGLC options");
-        auto expectedParser = clang::tooling::CommonOptionsParser::create(newArgc, newArgv.data(), category);
-        if (!expectedParser)
-        {
-            llvm::errs() << expectedParser.takeError();
-            return 1;
-        }
-        clang::tooling::CommonOptionsParser &optionsParser = expectedParser.get();
-
-        const CompilerEnvironment env = resolveCompilerArguments(cmd, argv[0]);
-        const UGLC::CodeGen::ShaderSourcePipelineOptions pipelineOptions = makeShaderSourcePipelineOptions(cmd);
-        CompilerOutputs outputs;
-        compileTranslationUnits(cmd, optionsParser, env, pipelineOptions, outputs);
-
-        if (cmd.argumentContractsOnly)
-        {
-            return writeArgumentContracts(cmd, outputs) ? 0 : 1;
-        }
-        const bool writeSucceeded = writeGeneratedOutputs(cmd, discovery, env, outputs, pipelineOptions, argc, argv);
-        llvm::outs() << "====================UGLC executes ended=====================================\n";
-        return writeSucceeded ? 0 : 1;
+        return 0;
     }
-    catch (const std::exception &Ex)
+    if (!parsedCommandLine.has_value())
     {
-        if (UGLC::CodeGen::isFormattedClangStyleDiagnostic(Ex.what()))
+        if (!error.empty())
         {
-            llvm::errs() << Ex.what() << '\n';
-        }
-        else
-        {
-            llvm::errs() << UGLC::CodeGen::formatUnlocatedDiagnostic(Ex.what()) << '\n';
+            llvm::errs() << error << '\n';
         }
         return 1;
     }
+
+    llvm::outs() << "====================UGLC executes started=====================================\n";
+
+    CompilerCommandLine &cmd = *parsedCommandLine;
+    if (!validateInputPaths(cmd, error))
+    {
+        if (!error.empty())
+        {
+            llvm::errs() << error << '\n';
+        }
+        return 1;
+    }
+
+    const auto env = resolveCompilerArguments(cmd, argv[0], error);
+    if (!env.has_value())
+    {
+        llvm::errs() << error << '\n';
+        return 1;
+    }
+    const auto pipelineOptions = makeShaderSourcePipelineOptions(cmd, error);
+    if (!pipelineOptions.has_value())
+    {
+        llvm::errs() << error << '\n';
+        return 1;
+    }
+
+    cmd.publication = ArtifactPublication::create(cmd.outputDir, error);
+    if (!cmd.publication)
+    {
+        llvm::errs() << UGLC::CodeGen::formatUnlocatedDiagnostic(error) << '\n';
+        return 1;
+    }
+
+    const auto discovery = runDiscoveryPass(cmd, error);
+    if (!discovery.has_value())
+    {
+        if (!error.empty())
+        {
+            llvm::errs() << error << '\n';
+        }
+        return 1;
+    }
+
+    std::vector<std::string> inputFiles = {discovery->canonicalSourcePath};
+    std::vector<const char *> newArgv = {"", inputFiles.front().c_str(), "--"};
+    int newArgc = static_cast<int>(newArgv.size());
+    llvm::cl::OptionCategory category("UGLC options");
+    auto expectedParser = clang::tooling::CommonOptionsParser::create(newArgc, newArgv.data(), category);
+    if (!expectedParser)
+    {
+        llvm::errs() << expectedParser.takeError();
+        return 1;
+    }
+    clang::tooling::CommonOptionsParser &optionsParser = expectedParser.get();
+
+    CompilerOutputs outputs;
+    if (!compileTranslationUnits(cmd, optionsParser, *env, *pipelineOptions, outputs, error))
+    {
+        if (!error.empty())
+        {
+            llvm::errs() << error << '\n';
+        }
+        return 1;
+    }
+    if (cmd.argumentContractsOnly)
+    {
+        if (!writeArgumentContracts(cmd, outputs, error))
+        {
+            llvm::errs() << error << '\n';
+            return 1;
+        }
+        return 0;
+    }
+
+    const bool writeSucceeded = writeGeneratedOutputs(cmd, *discovery, *env, outputs, *pipelineOptions, argc, argv, error);
+    if (!writeSucceeded && !error.empty())
+    {
+        llvm::errs() << error << '\n';
+    }
+    llvm::outs() << "====================UGLC executes ended=====================================\n";
+    return writeSucceeded ? 0 : 1;
 }

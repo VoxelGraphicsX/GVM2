@@ -3,6 +3,7 @@
 #include <CodeGen/BaseASTVisitor.hpp>
 #include <CodeGen/Diagnostics.hpp>
 #include <CodeGen/UGLC.Constants.hpp>
+#include <CodeGen/UGLIR/UGLIRTextureFormatTable.hpp>
 #include <CodeGen/UGLIR/UGLIRTypeUtils.hpp>
 #include <clang/AST/Attr.h>
 #include <clang/AST/DeclTemplate.h>
@@ -31,38 +32,23 @@ namespace UGLC::CodeGen
             ConstructorArgumentAttribute()
             {
                 static constexpr Spelling Names[] = {
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args0"}, {clang::AttributeCommonInfo::AS_CXX11, "Args1"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args2"}, {clang::AttributeCommonInfo::AS_CXX11, "Args3"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args4"}, {clang::AttributeCommonInfo::AS_CXX11, "Args5"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args6"}, {clang::AttributeCommonInfo::AS_CXX11, "Args7"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args8"}, {clang::AttributeCommonInfo::AS_CXX11, "Args9"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args10"}, {clang::AttributeCommonInfo::AS_CXX11, "Args11"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args12"}, {clang::AttributeCommonInfo::AS_CXX11, "Args13"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args14"}, {clang::AttributeCommonInfo::AS_CXX11, "Args15"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args16"}, {clang::AttributeCommonInfo::AS_CXX11, "Args17"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args18"}, {clang::AttributeCommonInfo::AS_CXX11, "Args19"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args20"}, {clang::AttributeCommonInfo::AS_CXX11, "Args21"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args22"}, {clang::AttributeCommonInfo::AS_CXX11, "Args23"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args24"}, {clang::AttributeCommonInfo::AS_CXX11, "Args25"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args26"}, {clang::AttributeCommonInfo::AS_CXX11, "Args27"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args28"}, {clang::AttributeCommonInfo::AS_CXX11, "Args29"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args30"}, {clang::AttributeCommonInfo::AS_CXX11, "Args31"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args32"}, {clang::AttributeCommonInfo::AS_CXX11, "Args33"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args34"}, {clang::AttributeCommonInfo::AS_CXX11, "Args35"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args36"}, {clang::AttributeCommonInfo::AS_CXX11, "Args37"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args38"}, {clang::AttributeCommonInfo::AS_CXX11, "Args39"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args40"}, {clang::AttributeCommonInfo::AS_CXX11, "Args41"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args42"}, {clang::AttributeCommonInfo::AS_CXX11, "Args43"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args44"}, {clang::AttributeCommonInfo::AS_CXX11, "Args45"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args46"}, {clang::AttributeCommonInfo::AS_CXX11, "Args47"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args48"}, {clang::AttributeCommonInfo::AS_CXX11, "Args49"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args50"}, {clang::AttributeCommonInfo::AS_CXX11, "Args51"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args52"}, {clang::AttributeCommonInfo::AS_CXX11, "Args53"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args54"}, {clang::AttributeCommonInfo::AS_CXX11, "Args55"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args56"}, {clang::AttributeCommonInfo::AS_CXX11, "Args57"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args58"}, {clang::AttributeCommonInfo::AS_CXX11, "Args59"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args60"}, {clang::AttributeCommonInfo::AS_CXX11, "Args61"},
-                    {clang::AttributeCommonInfo::AS_CXX11, "Args62"}, {clang::AttributeCommonInfo::AS_CXX11, "Args63"}};
+                    {clang::AttributeCommonInfo::AS_CXX11, "Args0"},  {clang::AttributeCommonInfo::AS_CXX11, "Args1"},  {clang::AttributeCommonInfo::AS_CXX11, "Args2"},  {clang::AttributeCommonInfo::AS_CXX11, "Args3"},
+                    {clang::AttributeCommonInfo::AS_CXX11, "Args4"},  {clang::AttributeCommonInfo::AS_CXX11, "Args5"},  {clang::AttributeCommonInfo::AS_CXX11, "Args6"},  {clang::AttributeCommonInfo::AS_CXX11, "Args7"},
+                    {clang::AttributeCommonInfo::AS_CXX11, "Args8"},  {clang::AttributeCommonInfo::AS_CXX11, "Args9"},  {clang::AttributeCommonInfo::AS_CXX11, "Args10"}, {clang::AttributeCommonInfo::AS_CXX11, "Args11"},
+                    {clang::AttributeCommonInfo::AS_CXX11, "Args12"}, {clang::AttributeCommonInfo::AS_CXX11, "Args13"}, {clang::AttributeCommonInfo::AS_CXX11, "Args14"}, {clang::AttributeCommonInfo::AS_CXX11, "Args15"},
+                    {clang::AttributeCommonInfo::AS_CXX11, "Args16"}, {clang::AttributeCommonInfo::AS_CXX11, "Args17"}, {clang::AttributeCommonInfo::AS_CXX11, "Args18"}, {clang::AttributeCommonInfo::AS_CXX11, "Args19"},
+                    {clang::AttributeCommonInfo::AS_CXX11, "Args20"}, {clang::AttributeCommonInfo::AS_CXX11, "Args21"}, {clang::AttributeCommonInfo::AS_CXX11, "Args22"}, {clang::AttributeCommonInfo::AS_CXX11, "Args23"},
+                    {clang::AttributeCommonInfo::AS_CXX11, "Args24"}, {clang::AttributeCommonInfo::AS_CXX11, "Args25"}, {clang::AttributeCommonInfo::AS_CXX11, "Args26"}, {clang::AttributeCommonInfo::AS_CXX11, "Args27"},
+                    {clang::AttributeCommonInfo::AS_CXX11, "Args28"}, {clang::AttributeCommonInfo::AS_CXX11, "Args29"}, {clang::AttributeCommonInfo::AS_CXX11, "Args30"}, {clang::AttributeCommonInfo::AS_CXX11, "Args31"},
+                    {clang::AttributeCommonInfo::AS_CXX11, "Args32"}, {clang::AttributeCommonInfo::AS_CXX11, "Args33"}, {clang::AttributeCommonInfo::AS_CXX11, "Args34"}, {clang::AttributeCommonInfo::AS_CXX11, "Args35"},
+                    {clang::AttributeCommonInfo::AS_CXX11, "Args36"}, {clang::AttributeCommonInfo::AS_CXX11, "Args37"}, {clang::AttributeCommonInfo::AS_CXX11, "Args38"}, {clang::AttributeCommonInfo::AS_CXX11, "Args39"},
+                    {clang::AttributeCommonInfo::AS_CXX11, "Args40"}, {clang::AttributeCommonInfo::AS_CXX11, "Args41"}, {clang::AttributeCommonInfo::AS_CXX11, "Args42"}, {clang::AttributeCommonInfo::AS_CXX11, "Args43"},
+                    {clang::AttributeCommonInfo::AS_CXX11, "Args44"}, {clang::AttributeCommonInfo::AS_CXX11, "Args45"}, {clang::AttributeCommonInfo::AS_CXX11, "Args46"}, {clang::AttributeCommonInfo::AS_CXX11, "Args47"},
+                    {clang::AttributeCommonInfo::AS_CXX11, "Args48"}, {clang::AttributeCommonInfo::AS_CXX11, "Args49"}, {clang::AttributeCommonInfo::AS_CXX11, "Args50"}, {clang::AttributeCommonInfo::AS_CXX11, "Args51"},
+                    {clang::AttributeCommonInfo::AS_CXX11, "Args52"}, {clang::AttributeCommonInfo::AS_CXX11, "Args53"}, {clang::AttributeCommonInfo::AS_CXX11, "Args54"}, {clang::AttributeCommonInfo::AS_CXX11, "Args55"},
+                    {clang::AttributeCommonInfo::AS_CXX11, "Args56"}, {clang::AttributeCommonInfo::AS_CXX11, "Args57"}, {clang::AttributeCommonInfo::AS_CXX11, "Args58"}, {clang::AttributeCommonInfo::AS_CXX11, "Args59"},
+                    {clang::AttributeCommonInfo::AS_CXX11, "Args60"}, {clang::AttributeCommonInfo::AS_CXX11, "Args61"}, {clang::AttributeCommonInfo::AS_CXX11, "Args62"}, {clang::AttributeCommonInfo::AS_CXX11, "Args63"},
+                };
                 Spellings = Names;
             }
 
@@ -110,8 +96,16 @@ namespace UGLC::CodeGen
             ArgumentControlKind kind;
         };
 
-        /** Returns the fixed operation suffix for a supported shader-class execution entry. */
-        llvm::ArrayRef<ArgumentControl> operationControls(UGLIR::ShaderClassKind kind, llvm::StringRef operation)
+        /** Maps one shader class kind and execution method name to its trailing control table. */
+        struct OperationControlEntry
+        {
+            UGLIR::ShaderClassKind kind;
+            llvm::StringRef operation;
+            llvm::ArrayRef<ArgumentControl> controls;
+        };
+
+        /** Returns the fixed operation suffix for a supported shader-class execution entry, or nullopt if unsupported. */
+        std::optional<llvm::ArrayRef<ArgumentControl>> operationControls(UGLIR::ShaderClassKind kind, llvm::StringRef operation)
         {
             static constexpr ArgumentControl Draw[] = {
                 {"vertexCount", ArgumentControlKind::Unsigned}, {"instanceCount", ArgumentControlKind::Unsigned},
@@ -138,49 +132,25 @@ namespace UGLC::CodeGen
             static constexpr ArgumentControl Dispatch[] = {
                 {"x", ArgumentControlKind::Unsigned}, {"y", ArgumentControlKind::Unsigned}, {"z", ArgumentControlKind::Unsigned}};
             static constexpr ArgumentControl DispatchIndirect[] = {{"indirectBuffer", ArgumentControlKind::IndirectBuffer}};
-            if (kind == UGLIR::ShaderClassKind::PixelLocal && operation == "draw")
+            static const OperationControlEntry kEntries[] = {
+                {UGLIR::ShaderClassKind::PixelLocal, "draw", {}},
+                {UGLIR::ShaderClassKind::Render, "draw", Draw},
+                {UGLIR::ShaderClassKind::Render, "drawIndexed", Indexed},
+                {UGLIR::ShaderClassKind::Render, "drawIndirect", Indirect},
+                {UGLIR::ShaderClassKind::Render, "drawIndexedIndirect", IndexedIndirect},
+                {UGLIR::ShaderClassKind::Render, "drawIndirectCount", IndirectCount},
+                {UGLIR::ShaderClassKind::Render, "drawIndexedIndirectCount", IndexedIndirectCount},
+                {UGLIR::ShaderClassKind::Compute, "dispatchThreads", Dispatch},
+                {UGLIR::ShaderClassKind::Compute, "dispatchWorkgroupsIndirect", DispatchIndirect},
+            };
+            for (const OperationControlEntry &entry : kEntries)
             {
-                return {};
-            }
-            if (kind == UGLIR::ShaderClassKind::Render)
-            {
-                if (operation == "draw")
+                if (entry.kind == kind && entry.operation == operation)
                 {
-                    return Draw;
-                }
-                if (operation == "drawIndexed")
-                {
-                    return Indexed;
-                }
-                if (operation == "drawIndirect")
-                {
-                    return Indirect;
-                }
-                if (operation == "drawIndexedIndirect")
-                {
-                    return IndexedIndirect;
-                }
-                if (operation == "drawIndirectCount")
-                {
-                    return IndirectCount;
-                }
-                if (operation == "drawIndexedIndirectCount")
-                {
-                    return IndexedIndirectCount;
+                    return entry.controls;
                 }
             }
-            if (kind == UGLIR::ShaderClassKind::Compute)
-            {
-                if (operation == "dispatchThreads")
-                {
-                    return Dispatch;
-                }
-                if (operation == "dispatchWorkgroupsIndirect")
-                {
-                    return DispatchIndirect;
-                }
-            }
-            throw std::runtime_error("Unsupported constructor-argument execution operation: " + operation.str());
+            return std::nullopt;
         }
 
         /** Returns a public DSL spelling for an operation control, including constrained buffer types. */
@@ -194,8 +164,20 @@ namespace UGLC::CodeGen
             case ArgumentControlKind::IndexBuffer: return "IsIndexBuffer";
             case ArgumentControlKind::IndirectBuffer: return "IsIndirectBuffer";
             }
-            throw std::runtime_error("Unknown argument control kind.");
+            return "unknown";
         }
+
+        /** Erases a visited record from the active recursion guard set on scope exit. */
+        struct ScopedActiveRecordGuard final
+        {
+            llvm::SmallPtrSetImpl<const clang::CXXRecordDecl *> &records;
+            const clang::CXXRecordDecl *record;
+
+            ~ScopedActiveRecordGuard()
+            {
+                records.erase(record);
+            }
+        };
 
         /** Returns a stable source coordinate without retaining Clang source objects. */
         UGLIR::SourceLocation argumentLocation(const clang::ASTContext &context, clang::SourceLocation location)
@@ -209,26 +191,11 @@ namespace UGLC::CodeGen
             return {presumed.getFilename(), presumed.getLine(), presumed.getColumn()};
         }
 
-        /** Carries one Args contract failure from a validator to the nearest analysis-unit boundary. */
-        struct ArgumentContractError final : public std::runtime_error
+        /** Reports one Args contract error directly through Clang Sema diagnostics and marks the unit failed. */
+        void reportArgumentDiag(clang::Sema &sema, clang::SourceLocation location, const std::string &message, bool &failed)
         {
-            /** Captures the diagnostic location and raw message for one analysis-unit failure. */
-            ArgumentContractError(clang::SourceLocation location, std::string message, const std::string &formatted)
-                : std::runtime_error(formatted), location(location), message(std::move(message))
-            {
-            }
-
-            clang::SourceLocation location;
-            std::string message;
-        };
-
-        /** Stops the current Args analysis unit; the analyzer reports it through Clang diagnostics. */
-        [[noreturn]] void argumentError(const clang::ASTContext &context, clang::SourceLocation location,
-                                       const std::string &message)
-        {
-            const auto source = argumentLocation(context, location);
-            throw ArgumentContractError(location, message, formatClangStyleDiagnostic(source.file, source.line,
-                source.column, "UGLC Args: " + message));
+            sema.Diag(location, sema.getDiagnostics().getCustomDiagID(clang::DiagnosticsEngine::Error, "UGLC Args: %0")) << message;
+            failed = true;
         }
 
         /** Returns true when an annotation with the requested exact spelling is present. */
@@ -257,9 +224,9 @@ namespace UGLC::CodeGen
             return false;
         }
 
-        /** Validates one unique indexed annotation and returns its index, or minus one when absent. */
-        int32_t indexedAnnotation(const clang::ASTContext &context, const clang::Decl &declaration,
-                                  llvm::StringRef prefix, uint32_t limit)
+        /** Validates one unique indexed annotation and returns its index, or minus one when absent/invalid. */
+        int32_t indexedAnnotation(clang::Sema &sema, const clang::Decl &declaration,
+                                  llvm::StringRef prefix, uint32_t limit, bool &failed)
         {
             int32_t result = -1;
             for (const auto *attribute : declaration.specific_attrs<clang::AnnotateAttr>())
@@ -272,19 +239,21 @@ namespace UGLC::CodeGen
                 uint32_t index = 0;
                 if (spelling.drop_front(prefix.size()).getAsInteger(10, index) || index >= limit)
                 {
-                    argumentError(context, declaration.getLocation(), "invalid " + prefix.str() + " annotation: " + spelling.str());
+                    reportArgumentDiag(sema, declaration.getLocation(), "invalid " + prefix.str() + " annotation: " + spelling.str(), failed);
+                    return -1;
                 }
                 if (result >= 0)
                 {
-                    argumentError(context, declaration.getLocation(), "multiple " + prefix.str() + " annotations on one declaration.");
+                    reportArgumentDiag(sema, declaration.getLocation(), "multiple " + prefix.str() + " annotations on one declaration.", failed);
+                    return -1;
                 }
                 result = static_cast<int32_t>(index);
             }
             return result;
         }
 
-        /** Finds the sole concrete constructor macro expansion used by a shader class. */
-        clang::CXXMethodDecl &argumentConstructor(clang::ASTContext &context, const clang::CXXRecordDecl &record)
+        /** Finds the sole concrete constructor macro expansion used by a shader class, or nullptr on error. */
+        clang::CXXMethodDecl *argumentConstructor(clang::Sema &sema, const clang::CXXRecordDecl &record, bool &failed)
         {
             clang::CXXMethodDecl *result = nullptr;
             for (auto *method : record.methods())
@@ -295,15 +264,17 @@ namespace UGLC::CodeGen
                 }
                 if (result != nullptr)
                 {
-                    argumentError(context, method->getLocation(), record.getNameAsString() + " requires one unambiguous constructor.");
+                    reportArgumentDiag(sema, method->getLocation(), record.getNameAsString() + " requires one unambiguous constructor.", failed);
+                    return nullptr;
                 }
                 result = method;
             }
             if (result == nullptr || !hasAnnotation(*result, mUGLCTORName) || result->getDescribedFunctionTemplate() != nullptr)
             {
-                argumentError(context, record.getLocation(), record.getNameAsString() + " requires its own non-templated constructor declaration.");
+                reportArgumentDiag(sema, record.getLocation(), record.getNameAsString() + " requires its own non-templated constructor declaration.", failed);
+                return nullptr;
             }
-            return *result;
+            return result;
         }
 
         /** Detects a class that opts into Args, including annotations copied onto macro-generated fields. */
@@ -401,12 +372,16 @@ namespace UGLC::CodeGen
             /** Borrows one shader class and one entry-use result during shader semantic preparation. */
             ConstructorArgumentUsage(clang::ASTContext &context, clang::Sema &sema,
                                      const clang::CXXRecordDecl &record, const ConstructorArgumentContract &contract,
-                                     ConstructorArgumentEntryUsage &usage)
-                : mContext(context), mSema(sema), mRecord(record), mContract(contract), mUsage(usage) {}
+                                     ConstructorArgumentEntryUsage &usage, bool &failed)
+                : mContext(context), mSema(sema), mRecord(record), mContract(contract), mUsage(usage), mFailed(failed) {}
 
             /** Records an Args read or diagnoses a runtime member that cannot follow per-call replacement. */
             bool VisitMemberExpr(clang::MemberExpr *expression)
             {
+                if (mFailed)
+                {
+                    return false;
+                }
                 const auto *field = llvm::dyn_cast<clang::FieldDecl>(expression->getMemberDecl());
                 if (field == nullptr || field->getParent()->getCanonicalDecl() != mRecord.getCanonicalDecl())
                 {
@@ -428,12 +403,17 @@ namespace UGLC::CodeGen
                 {
                     return true;
                 }
-                argumentError(mContext, expression->getExprLoc(), "shader reads creation-only member " + field->getNameAsString() + "; declare it as a constructor Args parameter or use a supported compile-time constant.");
+                reportArgumentDiag(mSema, expression->getExprLoc(), "shader reads creation-only member " + field->getNameAsString() + "; declare it as a constructor Args parameter or use a supported compile-time constant.", mFailed);
+                return false;
             }
 
             /** Checks output destinations and follows user helpers for entry-use metadata; Clang checks const writes. */
             bool VisitCallExpr(clang::CallExpr *expression)
             {
+                if (mFailed)
+                {
+                    return false;
+                }
                 auto *callee = expression->getDirectCallee();
                 if (callee != nullptr)
                 {
@@ -449,7 +429,8 @@ namespace UGLC::CodeGen
                         const auto *destination = expression->getArg(index + argumentOffset)->IgnoreParenImpCasts();
                         if (destination->isModifiableLvalue(mContext) != clang::Expr::MLV_Valid)
                         {
-                            argumentError(mContext, destination->getExprLoc(), "OUT and INOUT require a modifiable lvalue; Args values and resource handles are readonly.");
+                            reportArgumentDiag(mSema, destination->getExprLoc(), "OUT and INOUT require a modifiable lvalue; Args values and resource handles are readonly.", mFailed);
+                            return false;
                         }
                     }
                 }
@@ -469,7 +450,7 @@ namespace UGLC::CodeGen
                 {
                     TraverseStmt(callee->getBody());
                 }
-                return true;
+                return !mFailed;
             }
 
         private:
@@ -478,6 +459,7 @@ namespace UGLC::CodeGen
             const clang::CXXRecordDecl &mRecord;
             const ConstructorArgumentContract &mContract;
             ConstructorArgumentEntryUsage &mUsage;
+            bool &mFailed;
             llvm::SmallPtrSet<const clang::FunctionDecl *, 16> mVisited;
         };
 
@@ -488,7 +470,7 @@ namespace UGLC::CodeGen
             /** Borrows frontend state only for the duration of one contract preparation pass. */
             ConstructorArgumentAnalyzer(clang::ASTContext &context, clang::Sema &sema,
                                         llvm::ArrayRef<UGLIR::ShaderClassRoot> roots)
-                : mContext(context), mSema(sema), mQueries(&context, nullptr, nullptr, nullptr)
+                : mContext(context), mSema(sema), mQueries(&context, nullptr, nullptr)
             {
                 for (const auto &root : roots)
                 {
@@ -513,32 +495,42 @@ namespace UGLC::CodeGen
             /** Rejects Args on parameters outside a concrete shader constructor. */
             bool VisitParmVarDecl(clang::ParmVarDecl *parameter)
             {
-                try
-                {
-                    checkParameterDeclaration(parameter);
-                }
-                catch (const ArgumentContractError &error)
-                {
-                    reportArgumentError(error);
-                }
+                mUnitFailed = false;
+                checkParameterDeclaration(parameter);
                 return true;
             }
 
             /** Rejects Args fields that do not correspond to a constructor parameter. */
             bool VisitFieldDecl(clang::FieldDecl *field)
             {
-                try
-                {
-                    checkFieldDeclaration(field);
-                }
-                catch (const ArgumentContractError &error)
-                {
-                    reportArgumentError(error);
-                }
+                mUnitFailed = false;
+                checkFieldDeclaration(field);
+                return true;
+            }
+
+            /** Splits a concrete execution call into constructor arguments and operation controls. */
+            bool VisitCXXMemberCallExpr(clang::CXXMemberCallExpr *call)
+            {
+                mUnitFailed = false;
+                checkMemberCallExpr(call);
+                return true;
+            }
+
+            /** Prevents legacy wrapper calls from omitting Args on a class using the new contract. */
+            bool VisitCXXOperatorCallExpr(clang::CXXOperatorCallExpr *call)
+            {
+                mUnitFailed = false;
+                checkOperatorCallExpr(call);
                 return true;
             }
 
         private:
+            /** Reports an Args error through Clang Sema and flags the active validation unit as failed. */
+            void reportError(clang::SourceLocation location, const std::string &message)
+            {
+                reportArgumentDiag(mSema, location, message, mUnitFailed);
+            }
+
             /** Validates one parameter declaration as an independent Args analysis unit. */
             void checkParameterDeclaration(clang::ParmVarDecl *parameter)
             {
@@ -549,7 +541,7 @@ namespace UGLC::CodeGen
                 const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(parameter->getDeclContext());
                 if (method == nullptr || !mRoots.count(method->getParent()->getCanonicalDecl()) || !hasAnnotation(*method, mUGLCTORName))
                 {
-                    argumentError(mContext, parameter->getLocation(), "Args annotations are only valid on shader constructor parameters.");
+                    reportError(parameter->getLocation(), "Args annotations are only valid on shader constructor parameters.");
                 }
             }
 
@@ -563,11 +555,16 @@ namespace UGLC::CodeGen
                 const auto *record = llvm::dyn_cast<clang::CXXRecordDecl>(field->getDeclContext());
                 if (record == nullptr || !mIndices.count(record->getCanonicalDecl()))
                 {
-                    argumentError(mContext, field->getLocation(), "Args fields must be produced by a shader constructor.");
+                    reportError(field->getLocation(), "Args fields must be produced by a shader constructor.");
+                    return;
                 }
-                auto &constructor = argumentConstructor(mContext, *record);
+                auto *constructor = argumentConstructor(mSema, *record, mUnitFailed);
+                if (constructor == nullptr || mUnitFailed)
+                {
+                    return;
+                }
                 bool matched = false;
-                for (const auto *parameter : constructor.parameters())
+                for (const auto *parameter : constructor->parameters())
                 {
                     if (parameter->getName() == field->getName())
                     {
@@ -576,26 +573,10 @@ namespace UGLC::CodeGen
                 }
                 if (!matched)
                 {
-                    argumentError(mContext, field->getLocation(), "Args field has no matching constructor parameter.");
+                    reportError(field->getLocation(), "Args field has no matching constructor parameter.");
                 }
             }
 
-        public:
-            /** Splits a concrete execution call into constructor arguments and operation controls. */
-            bool VisitCXXMemberCallExpr(clang::CXXMemberCallExpr *call)
-            {
-                try
-                {
-                    checkMemberCallExpr(call);
-                }
-                catch (const ArgumentContractError &error)
-                {
-                    reportArgumentError(error);
-                }
-                return true;
-            }
-
-        private:
             /** Validates one execution call site as an independent Args analysis unit. */
             void checkMemberCallExpr(clang::CXXMemberCallExpr *call)
             {
@@ -616,7 +597,7 @@ namespace UGLC::CodeGen
                         (receiver == "UGL::IRenderClass" && operation == "drawIndirect");
                     if (placeholder || interfaceExecution)
                     {
-                        argumentError(mContext, call->getExprLoc(), "execution arguments require a concrete shader-class receiver with a constructor contract.");
+                        reportError(call->getExprLoc(), "execution arguments require a concrete shader-class receiver with a constructor contract.");
                     }
                     return;
                 }
@@ -639,52 +620,55 @@ namespace UGLC::CodeGen
                 }
                 if (operation == "setBindGroup")
                 {
-                    argumentError(mContext, call->getExprLoc(), "Args classes receive bindings through their complete execution argument prefix.");
+                    reportError(call->getExprLoc(), "Args classes receive bindings through their complete execution argument prefix.");
+                    return;
                 }
                 if (!placeholder && operation != "drawIndirect" && operation != "dispatchWorkgroupsIndirect")
                 {
                     return;
                 }
-                auto &constructor = argumentConstructor(mContext, *root->second.recordDecl);
-                const auto controls = operationControls(root->second.kind, operation);
-                const uint32_t prefixCount = mIndices.count(record) ? constructor.getNumParams() : 0;
+                auto *constructor = argumentConstructor(mSema, *root->second.recordDecl, mUnitFailed);
+                if (constructor == nullptr || mUnitFailed)
+                {
+                    return;
+                }
+                const auto controlsOpt = operationControls(root->second.kind, operation);
+                if (!controlsOpt.has_value())
+                {
+                    reportError(call->getExprLoc(), "Unsupported constructor-argument execution operation: " + operation);
+                    return;
+                }
+                const auto controls = *controlsOpt;
+                const uint32_t prefixCount = mIndices.count(record) ? constructor->getNumParams() : 0;
                 const size_t expectedCount = prefixCount + controls.size();
                 if (call->getNumArgs() != expectedCount && (!counted || call->getNumArgs() + 1 != expectedCount))
                 {
-                    argumentError(mContext, call->getExprLoc(), root->second.recordDecl->getNameAsString() + "." + operation +
+                    reportError(call->getExprLoc(), root->second.recordDecl->getNameAsString() + "." + operation +
                         " requires " + std::to_string(prefixCount) + " constructor arguments followed by " +
                         std::to_string(controls.size()) + " operation controls" + (counted ? " (stride may be omitted)" : "") +
                         "; got " + std::to_string(call->getNumArgs()) + " arguments.");
+                    return;
                 }
                 for (uint32_t index = 0; index < prefixCount; ++index)
                 {
-                    validateInitialization(*call->getArg(index), constructor.getParamDecl(index)->getType(),
+                    validateInitialization(*call->getArg(index), constructor->getParamDecl(index)->getType(),
                         root->second.recordDecl->getNameAsString() + "." + operation + " argument " + std::to_string(index) +
                         " must initialize constructor Args" + std::to_string(index));
+                    if (mUnitFailed)
+                    {
+                        return;
+                    }
                 }
                 for (uint32_t index = 0; index < controls.size() && prefixCount + index < call->getNumArgs(); ++index)
                 {
                     validateControl(*call->getArg(prefixCount + index), controls[index]);
+                    if (mUnitFailed)
+                    {
+                        return;
+                    }
                 }
-                return;
             }
 
-        public:
-            /** Prevents legacy wrapper calls from omitting Args on a class using the new contract. */
-            bool VisitCXXOperatorCallExpr(clang::CXXOperatorCallExpr *call)
-            {
-                try
-                {
-                    checkOperatorCallExpr(call);
-                }
-                catch (const ArgumentContractError &error)
-                {
-                    reportArgumentError(error);
-                }
-                return true;
-            }
-
-        private:
             /** Validates one legacy wrapper call site as an independent Args analysis unit. */
             void checkOperatorCallExpr(clang::CXXOperatorCallExpr *call)
             {
@@ -705,7 +689,7 @@ namespace UGLC::CodeGen
                 const auto *record = argumentRecord(arguments[0].getAsType());
                 if (mIndices.count(record))
                 {
-                    argumentError(mContext, call->getExprLoc(), "Args classes require an explicit draw or dispatch with the complete constructor argument prefix.");
+                    reportError(call->getExprLoc(), "Args classes require an explicit draw or dispatch with the complete constructor argument prefix.");
                 }
             }
 
@@ -737,27 +721,18 @@ namespace UGLC::CodeGen
             }
 
         private:
-            /** Emits one Args contract failure as a Clang error diagnostic so later analysis units still run. */
-            void reportArgumentError(const ArgumentContractError &error)
-            {
-                mSema.Diag(error.location,
-                    mSema.getDiagnostics().getCustomDiagID(clang::DiagnosticsEngine::Error, "UGLC Args: %0"))
-                    << error.message;
-            }
-
             /** Validates one shader-class contract; a failed unit reports its error and contributes no contract. */
             void validateClassContract(const UGLIR::ShaderClassRoot &root)
             {
-                try
+                const bool savedFailed = mUnitFailed;
+                mUnitFailed = false;
+                ensureContract(root);
+                if (mUnitFailed)
                 {
-                    ensureContract(root);
-                }
-                catch (const ArgumentContractError &error)
-                {
-                    reportArgumentError(error);
                     mIndices.erase(root.recordDecl->getCanonicalDecl());
                     mFailedContracts.insert(root.recordDecl->getCanonicalDecl());
                 }
+                mUnitFailed = savedFailed;
             }
 
             /** Prints a complete canonical C++ type, retaining qualifiers needed for contract diagnostics. */
@@ -770,12 +745,14 @@ namespace UGLC::CodeGen
             }
 
             /** Completes one record or array before examining its fields, including unused template types. */
-            void completeType(clang::QualType type, clang::SourceLocation location)
+            bool completeType(clang::QualType type, clang::SourceLocation location)
             {
                 if (type->isDependentType() || mSema.RequireCompleteType(location, type, clang::diag::err_incomplete_type))
                 {
-                    argumentError(mContext, location, "constructor arguments require a complete concrete type.");
+                    reportError(location, "constructor arguments require a complete concrete type.");
+                    return false;
                 }
+                return true;
             }
 
             /** Resolves the first type template argument of a supported DSL resource wrapper. */
@@ -784,7 +761,8 @@ namespace UGLC::CodeGen
                 const auto arguments = mQueries.getTemplateArgumentsFromType(type);
                 if (arguments.empty() || arguments[0].getKind() != clang::TemplateArgument::Type)
                 {
-                    argumentError(mContext, location, "resource requires a concrete element type.");
+                    reportError(location, "resource requires a concrete element type.");
+                    return {};
                 }
                 return arguments[0].getAsType();
             }
@@ -794,7 +772,8 @@ namespace UGLC::CodeGen
             {
                 if (argument.getKind() != clang::TemplateArgument::Integral || argument.getAsIntegral().isNegative() || argument.getAsIntegral().getActiveBits() > 32 || argument.getAsIntegral().getZExtValue() == 0)
                 {
-                    argumentError(mContext, location, "argument arrays and math dimensions require a positive 32-bit constant.");
+                    reportError(location, "argument arrays and math dimensions require a positive 32-bit constant.");
+                    return 0;
                 }
                 return static_cast<uint32_t>(argument.getAsIntegral().getZExtValue());
             }
@@ -815,12 +794,15 @@ namespace UGLC::CodeGen
                 {
                     scalar = arguments[0].getAsType();
                     width = templateDimension(arguments[1], record->getLocation());
+                    if (mUnitFailed) { return true; }
                 }
                 else if (name == "UGL::Matrix" && arguments.size() == 3 && arguments[0].getKind() == clang::TemplateArgument::Type)
                 {
                     scalar = arguments[0].getAsType();
                     rows = templateDimension(arguments[1], record->getLocation());
+                    if (mUnitFailed) { return true; }
                     columns = templateDimension(arguments[2], record->getLocation());
+                    if (mUnitFailed) { return true; }
                 }
                 else
                 {
@@ -848,16 +830,19 @@ namespace UGLC::CodeGen
                 if (!scalar.isNull())
                 {
                     auto component = exportField(scalar, "$scalar", field.path + ".$scalar", record->getLocation());
+                    if (mUnitFailed) { return true; }
                     if (component.kind != UGLIR::TypeKind::Int && component.kind != UGLIR::TypeKind::UInt && component.kind != UGLIR::TypeKind::Float && component.kind != UGLIR::TypeKind::Half && component.kind != UGLIR::TypeKind::Bool)
                     {
-                        argumentError(mContext, record->getLocation(), field.path + " has an unsupported math scalar.");
+                        reportError(record->getLocation(), field.path + " has an unsupported math scalar.");
+                        return true;
                     }
                     field.scalarKind = component.scalarKind;
                     field.bitWidth = component.bitWidth;
                 }
                 if ((rows == 0 && (width < 2 || width > 4)) || (rows != 0 && (rows < 2 || rows > 4 || columns < 2 || columns > 4)))
                 {
-                    argumentError(mContext, record->getLocation(), field.path + " has an unsupported math dimension.");
+                    reportError(record->getLocation(), field.path + " has an unsupported math dimension.");
+                    return true;
                 }
                 field.kind = rows == 0 ? UGLIR::TypeKind::Vector : UGLIR::TypeKind::Matrix;
                 field.vectorWidth = width;
@@ -868,7 +853,8 @@ namespace UGLC::CodeGen
 
             /** Recursively exports values and resource leaves without copying CPU wrapper representations. */
             ConstructorArgumentField exportField(clang::QualType type, const std::string &name,
-                                                  const std::string &path, clang::SourceLocation location)
+                                                  const std::string &path, clang::SourceLocation location,
+                                                  bool allowTopLevelRenderSet = false)
             {
                 ConstructorArgumentField field;
                 field.name = name;
@@ -877,12 +863,21 @@ namespace UGLC::CodeGen
                 field.sourceLocation = argumentLocation(mContext, location);
                 if (type->isPointerType() || type->isMemberPointerType() || type->isReferenceType() || type.isVolatileQualified())
                 {
-                    argumentError(mContext, location, path + " contains an unsupported pointer, reference, or volatile value.");
+                    reportError(location, path + " contains an unsupported pointer, reference, or volatile value.");
+                    return field;
                 }
-                completeType(type, location);
+                if (!completeType(type, location))
+                {
+                    return field;
+                }
                 type = type.getUnqualifiedType();
                 if (type->isBooleanType())
-                { field.kind = UGLIR::TypeKind::Bool; field.scalarKind = UGLIR::ScalarKind::Bool; field.bitWidth = 1; return field; }
+                {
+                    field.kind = UGLIR::TypeKind::Bool;
+                    field.scalarKind = UGLIR::ScalarKind::Bool;
+                    field.bitWidth = 1;
+                    return field;
+                }
                 if (type->isIntegerType() || type->isEnumeralType())
                 {
                     field.scalarKind = type->isSignedIntegerOrEnumerationType() ? UGLIR::ScalarKind::Int : UGLIR::ScalarKind::UInt;
@@ -890,7 +885,7 @@ namespace UGLC::CodeGen
                     field.bitWidth = static_cast<uint32_t>(mContext.getTypeSize(type));
                     if (field.bitWidth > 64)
                     {
-                        argumentError(mContext, location, path + " has an unsupported integer width.");
+                        reportError(location, path + " has an unsupported integer width.");
                     }
                     return field;
                 }
@@ -899,7 +894,8 @@ namespace UGLC::CodeGen
                     field.bitWidth = mQueries.checkTypeCanonicalName(type, "UGL::half") ? 16 : static_cast<uint32_t>(mContext.getTypeSize(type));
                     if (field.bitWidth != 16 && field.bitWidth != 32)
                     {
-                        argumentError(mContext, location, path + " requires a supported half or 32-bit floating-point type.");
+                        reportError(location, path + " requires a supported half or 32-bit floating-point type.");
+                        return field;
                     }
                     field.kind = field.bitWidth == 16 ? UGLIR::TypeKind::Half : UGLIR::TypeKind::Float;
                     field.scalarKind = field.bitWidth == 16 ? UGLIR::ScalarKind::Half : UGLIR::ScalarKind::Float;
@@ -909,7 +905,8 @@ namespace UGLC::CodeGen
                 {
                     if (array->getSize().getActiveBits() > 32 || array->getSize().isZero())
                     {
-                        argumentError(mContext, location, path + " requires a positive 32-bit array length.");
+                        reportError(location, path + " requires a positive 32-bit array length.");
+                        return field;
                     }
                     field.kind = UGLIR::TypeKind::Array;
                     field.arrayCount = static_cast<uint32_t>(array->getSize().getZExtValue());
@@ -918,7 +915,8 @@ namespace UGLC::CodeGen
                 }
                 if (type->isArrayType())
                 {
-                    argumentError(mContext, location, path + " requires a fixed-size array.");
+                    reportError(location, path + " requires a fixed-size array.");
+                    return field;
                 }
                 if (exportMathType(type, field))
                 {
@@ -927,7 +925,8 @@ namespace UGLC::CodeGen
                 const auto *record = type->getAsCXXRecordDecl();
                 if (record == nullptr)
                 {
-                    argumentError(mContext, location, path + " has no supported shader argument layout.");
+                    reportError(location, path + " has no supported shader argument layout.");
+                    return field;
                 }
                 record = record->getDefinition();
                 const auto primary = mQueries.getClassCanonicalName(record);
@@ -935,10 +934,15 @@ namespace UGLC::CodeGen
                 {
                     if (primary == mUGLShaderLegacyStorageBufferName)
                     {
-                        argumentError(mContext, location, path + " uses deprecated StorageBuffer; use StructuredBuffer or RWStructuredBuffer.");
+                        reportError(location, path + " uses deprecated StorageBuffer; use StructuredBuffer or RWStructuredBuffer.");
+                        return field;
                     }
                     if (primary == mUGLShaderSamplerName)
-                    { field.kind = UGLIR::TypeKind::Sampler; field.resourceKind = UGLIR::ResourceKind::Sampler; return field; }
+                    {
+                        field.kind = UGLIR::TypeKind::Sampler;
+                        field.resourceKind = UGLIR::ResourceKind::Sampler;
+                        return field;
+                    }
                     const bool buffer = primary == mUGLShaderUniformBufferName || primary == mUGLShaderStructuredBufferName || primary == mUGLShaderRWStructuredBufferName;
                     const bool writable = primary == mUGLShaderRWStructuredBufferName || primary == mUGLShaderRWTexture2DName ||
                         primary == mUGLShaderRWTexture2DArrayName || primary == mUGLShaderRWTexture3DName;
@@ -947,6 +951,10 @@ namespace UGLC::CodeGen
                     field.resourceKind = buffer ? (primary == mUGLShaderUniformBufferName ? UGLIR::ResourceKind::UniformBuffer : UGLIR::ResourceKind::StorageBuffer)
                                                 : (writable ? UGLIR::ResourceKind::StorageTexture : UGLIR::ResourceKind::Texture);
                     auto payload = elementType(type, location);
+                    if (payload.isNull() || mUnitFailed)
+                    {
+                        return field;
+                    }
                     if (!buffer)
                     {
                         field.textureDimension = primary == mUGLShaderTexture3DName || primary == mUGLShaderRWTexture3DName ? UGLIR::TextureDimension::Texture3D :
@@ -954,67 +962,115 @@ namespace UGLC::CodeGen
                         const auto payloadName = mQueries.generateTypeCanonicalName(payload);
                         const auto separator = payloadName.rfind("::");
                         field.textureFormat = UGLIR::textureFormatFromToken(separator == std::string::npos ? payloadName : payloadName.substr(separator + 2));
+                        if (writable)
+                        {
+                            if (!payloadName.starts_with("UGL::TextureFormat::"))
+                            {
+                                reportError(location, path + " requires a UGL::TextureFormat::* storage texture format, found \"" + payloadName + "\".");
+                                return field;
+                            }
+                            if (!UGLIR::isSupportedStorageTextureFormat(field.textureFormat))
+                            {
+                                reportError(location, path + " uses unsupported storage texture format \"" + payloadName + "\".");
+                                return field;
+                            }
+                        }
                         if (const auto underlying = mQueries.resolveRecordNestedTrueType(payload))
                         {
                             payload = *underlying;
                         }
                     }
                     field.fields.push_back(exportField(payload, "$element", path + ".$element", location));
+                    if (mUnitFailed)
+                    {
+                        return field;
+                    }
                     if (!buffer && field.fields.back().kind != UGLIR::TypeKind::Bool && field.fields.back().kind != UGLIR::TypeKind::Int && field.fields.back().kind != UGLIR::TypeKind::UInt && field.fields.back().kind != UGLIR::TypeKind::Float && field.fields.back().kind != UGLIR::TypeKind::Half && field.fields.back().kind != UGLIR::TypeKind::Vector)
                     {
-                        argumentError(mContext, location, path + " requires a scalar or vector texture element type.");
+                        reportError(location, path + " requires a scalar or vector texture element type.");
+                        return field;
                     }
                     if (containsResource(field.fields.back()))
                     {
-                        argumentError(mContext, location, path + " cannot contain GPU-side resource pointer graphs.");
+                        reportError(location, path + " cannot contain GPU-side resource pointer graphs.");
+                        return field;
                     }
                     return field;
                 }
                 if (mQueries.isBindGroupHandleType(type))
                 {
-                    argumentError(mContext, location, path + " cannot be a BindGroup; Args carry only values and direct resources. Declare bind groups on a Slot class with [[SlotN]] parameters and bind them with setBindGroup.");
+                    reportError(location, path + " cannot be a BindGroup; Args carry only values and direct resources. Declare bind groups on a Slot class with [[SlotN]] parameters and bind them with setBindGroup.");
+                    return field;
+                }
+                if (mQueries.isRenderSetHandleType(type))
+                {
+                    reportError(location, path + " cannot be a mutable RenderSet<T> in Args; declare an immutable UGL::RenderSetView<T> parameter instead, or use [[SlotN]] on a bind-group shader class.");
+                    return field;
+                }
+                if (mQueries.checkTypeCanonicalName(type, mUGLRenderSetViewName))
+                {
+                    if (!allowTopLevelRenderSet)
+                    {
+                        reportError(location, path + " cannot nest RenderSetView inside an array or aggregate; declare at most one top-level RenderSetView<T> constructor Args parameter.");
+                        return field;
+                    }
+                    const clang::QualType renderSetType = elementType(type, location);
+                    if (renderSetType.isNull() || mUnitFailed || !completeType(renderSetType, location))
+                    {
+                        return field;
+                    }
+                    const auto *renderSetRecord = renderSetType->getAsCXXRecordDecl();
+                    if (renderSetRecord == nullptr || !mQueries.checkDerivedClassByName(renderSetRecord, mUGLRenderSetBaseName))
+                    {
+                        reportError(location, path + " requires a concrete RenderSetView<T> specialization where T derives from UGL::IRenderSet.");
+                        return field;
+                    }
+                    field.kind = UGLIR::TypeKind::Resource;
+                    field.isRenderSetView = true;
+                    return field;
                 }
                 if (primary == "eastl::array" || primary == "std::array")
                 {
                     const auto arguments = mQueries.getTemplateArgumentsFromType(type);
                     if (arguments.size() != 2)
                     {
-                        argumentError(mContext, location, path + " has an unsupported array declaration.");
+                        reportError(location, path + " has an unsupported array declaration.");
+                        return field;
                     }
                     field.kind = UGLIR::TypeKind::Array;
                     field.arrayCount = templateDimension(arguments[1], location);
-                    field.fields.push_back(exportField(elementType(type, location), "$element", path + "[]", location));
+                    if (mUnitFailed) { return field; }
+                    const clang::QualType elem = elementType(type, location);
+                    if (elem.isNull() || mUnitFailed) { return field; }
+                    field.fields.push_back(exportField(elem, "$element", path + "[]", location));
                     return field;
                 }
                 if (record->isUnion() || record->isPolymorphic() || record->getNumBases() != 0 || !record->isTriviallyCopyable())
                 {
-                    argumentError(mContext, location, path + " requires a trivially copyable record without unions, base classes, or virtual state.");
+                    reportError(location, path + " requires a trivially copyable record without unions, base classes, or virtual state.");
+                    return field;
                 }
                 if (!mActiveRecords.insert(record).second)
                 {
-                    argumentError(mContext, location, path + " has a recursive argument layout.");
+                    reportError(location, path + " has a recursive argument layout.");
+                    return field;
                 }
-                try
+                ScopedActiveRecordGuard activeRecordGuard{mActiveRecords, record};
+                for (const auto *member : record->fields())
                 {
-                    for (const auto *member : record->fields())
+                    if (member->isMutable())
                     {
-                        if (member->isMutable())
-                        {
-                            argumentError(mContext, member->getLocation(), path + "." + member->getNameAsString() + " cannot be a mutable Args field.");
-                        }
-                        if (member->isBitField() || member->isAnonymousStructOrUnion() || member->getAccess() == clang::AS_private || member->getAccess() == clang::AS_protected)
-                        {
-                            argumentError(mContext, member->getLocation(), path + "." + member->getNameAsString() + " requires an ordinary public field.");
-                        }
-                        field.fields.push_back(exportField(member->getType(), member->getNameAsString(), path + "." + member->getNameAsString(), member->getLocation()));
+                        reportError(member->getLocation(), path + "." + member->getNameAsString() + " cannot be a mutable Args field.");
+                        return field;
                     }
+                    if (member->isBitField() || member->isAnonymousStructOrUnion() || member->getAccess() == clang::AS_private || member->getAccess() == clang::AS_protected)
+                    {
+                        reportError(member->getLocation(), path + "." + member->getNameAsString() + " requires an ordinary public field.");
+                        return field;
+                    }
+                    field.fields.push_back(exportField(member->getType(), member->getNameAsString(), path + "." + member->getNameAsString(), member->getLocation()));
+                    if (mUnitFailed) { return field; }
                 }
-                catch (...)
-                {
-                    mActiveRecords.erase(record);
-                    throw;
-                }
-                mActiveRecords.erase(record);
                 return field;
             }
 
@@ -1043,26 +1099,35 @@ namespace UGLC::CodeGen
                 {
                     return;
                 }
-                auto &constructor = argumentConstructor(mContext, *record);
+                auto *constructor = argumentConstructor(mSema, *record, mUnitFailed);
+                if (constructor == nullptr || mUnitFailed)
+                {
+                    return;
+                }
                 ConstructorArgumentContract contract;
                 contract.className = mQueries.generateTypeCanonicalName(mContext.getRecordType(record));
                 contract.classKind = root.kind;
                 contract.sourceLocation = argumentLocation(mContext, record->getLocation());
-                for (uint32_t index = 0; index < constructor.getNumParams(); ++index)
+                uint32_t renderSetParameterCount = 0;
+                for (uint32_t index = 0; index < constructor->getNumParams(); ++index)
                 {
-                    const auto *parameter = constructor.getParamDecl(index);
-                    const auto annotation = indexedAnnotation(mContext, *parameter, "Args", 64);
+                    const auto *parameter = constructor->getParamDecl(index);
+                    const auto annotation = indexedAnnotation(mSema, *parameter, "Args", 64, mUnitFailed);
+                    if (mUnitFailed) { return; }
                     if (annotation != static_cast<int32_t>(index))
                     {
-                        argumentError(mContext, parameter->getLocation(), contract.className + " constructor argument " + std::to_string(index) + " must declare Args" + std::to_string(index) + (annotation < 0 ? "; annotation is missing." : "; found Args" + std::to_string(annotation) + "."));
+                        reportError(parameter->getLocation(), contract.className + " constructor argument " + std::to_string(index) + " must declare Args" + std::to_string(index) + (annotation < 0 ? "; annotation is missing." : "; found Args" + std::to_string(annotation) + "."));
+                        return;
                     }
                     if (hasAnnotationPrefix(*parameter, "Slot") || parameter->hasDefaultArg())
                     {
-                        argumentError(mContext, parameter->getLocation(), "Args constructor parameters cannot use Slot annotations or default arguments.");
+                        reportError(parameter->getLocation(), "Args constructor parameters cannot use Slot annotations or default arguments.");
+                        return;
                     }
                     if (parameter->getType()->isReferenceType())
                     {
-                        argumentError(mContext, parameter->getLocation(), "Args constructor parameters cannot use reference types.");
+                        reportError(parameter->getLocation(), "Args constructor parameters cannot use reference types.");
+                        return;
                     }
                     const clang::FieldDecl *member = nullptr;
                     for (const auto *field : record->fields())
@@ -1072,15 +1137,29 @@ namespace UGLC::CodeGen
                             member = field;
                         }
                     }
-                    if (member == nullptr || !mContext.hasSameType(member->getType().getUnqualifiedType(), parameter->getType().getUnqualifiedType()) || indexedAnnotation(mContext, *member, "Args", 64) != annotation || hasAnnotationPrefix(*member, "Slot"))
+                    const int32_t memberAnnotation = member == nullptr ? -1 : indexedAnnotation(mSema, *member, "Args", 64, mUnitFailed);
+                    if (mUnitFailed) { return; }
+                    if (member == nullptr || !mContext.hasSameType(member->getType().getUnqualifiedType(), parameter->getType().getUnqualifiedType()) || memberAnnotation != annotation || hasAnnotationPrefix(*member, "Slot"))
                     {
-                        argumentError(mContext, parameter->getLocation(), "Args parameter requires a matching constructor-generated member.");
+                        reportError(parameter->getLocation(), "Args parameter requires a matching constructor-generated member.");
+                        return;
                     }
                     if (!member->getType().isConstQualified() || member->isMutable())
                     {
-                        argumentError(mContext, member->getLocation(), "Args members must be readonly in the shader semantic frontend.");
+                        reportError(member->getLocation(), "Args members must be readonly in the shader semantic frontend.");
+                        return;
                     }
-                    auto field = exportField(parameter->getType(), parameter->getNameAsString(), parameter->getNameAsString(), parameter->getLocation());
+                    auto field = exportField(parameter->getType(), parameter->getNameAsString(), parameter->getNameAsString(), parameter->getLocation(), true);
+                    if (mUnitFailed) { return; }
+                    if (field.isRenderSetView)
+                    {
+                        ++renderSetParameterCount;
+                        if (renderSetParameterCount > 1u)
+                        {
+                            reportError(parameter->getLocation(), contract.className + " declares multiple RenderSetView parameters; at most one RenderSetView<T> parameter may appear in Args.");
+                            return;
+                        }
+                    }
                     field.canonicalType = canonicalType(parameter->getType().getUnqualifiedType());
                     contract.parameters.push_back(std::move(field));
                 }
@@ -1112,8 +1191,9 @@ namespace UGLC::CodeGen
                     ConstructorArgumentEntryUsage usage;
                     usage.name = name;
                     usage.entryKind = entryKind;
-                    ConstructorArgumentUsage visitor(mContext, mSema, *record, contract, usage);
+                    ConstructorArgumentUsage visitor(mContext, mSema, *record, contract, usage, mUnitFailed);
                     visitor.TraverseStmt(method->getBody());
+                    if (mUnitFailed) { return; }
                     std::sort(usage.argumentIndices.begin(), usage.argumentIndices.end());
                     contract.entries.push_back(std::move(usage));
                 }
@@ -1130,11 +1210,12 @@ namespace UGLC::CodeGen
                 clang::InitializationSequence sequence(mSema, entity, kind, arguments);
                 if (sequence.Failed())
                 {
-                    argumentError(mContext, expression.getExprLoc(), description + ": expected " + canonicalType(expected) + ", got " + canonicalType(expression.getType()) + ".");
+                    reportError(expression.getExprLoc(), description + ": expected " + canonicalType(expected) + ", got " + canonicalType(expression.getType()) + ".");
+                    return;
                 }
                 if (sequence.Perform(mSema, entity, kind, arguments).isInvalid())
                 {
-                    argumentError(mContext, expression.getExprLoc(), description + ": C++ initialization is invalid.");
+                    reportError(expression.getExprLoc(), description + ": C++ initialization is invalid.");
                 }
             }
 
@@ -1147,20 +1228,24 @@ namespace UGLC::CodeGen
                     const auto usage = control.kind == ArgumentControlKind::IndexBuffer ? "UGL::Index" : "UGL::Indirect";
                     if (record == nullptr || !hasBufferUsage(*record, usage))
                     {
-                        argumentError(mContext, expression.getExprLoc(), std::string(control.name) + " must satisfy " + controlTypeName(control.kind) + ".");
+                        reportError(expression.getExprLoc(), std::string(control.name) + " must satisfy " + controlTypeName(control.kind) + ".");
                     }
                     return;
                 }
                 clang::QualType expected = control.kind == ArgumentControlKind::Signed ? mContext.IntTy : mContext.UnsignedIntTy;
                 if (control.kind == ArgumentControlKind::IndexFormat)
                 {
-                    expected = findIndexFormat();
+                    expected = findIndexFormat(expression.getExprLoc());
+                    if (expected.isNull() || mUnitFailed)
+                    {
+                        return;
+                    }
                 }
                 validateInitialization(expression, expected, std::string("operation control ") + control.name);
             }
 
             /** Resolves the existing UGL index-format enum instead of comparing an actual type's spelling. */
-            clang::QualType findIndexFormat()
+            clang::QualType findIndexFormat(clang::SourceLocation location)
             {
                 const clang::DeclarationName uglName(&mContext.Idents.get("UGL"));
                 for (const auto *declaration : mContext.getTranslationUnitDecl()->lookup(uglName))
@@ -1176,12 +1261,14 @@ namespace UGLC::CodeGen
                         }
                     }
                 }
-                throw std::runtime_error("UGLC Args: the UGL IndexFormat declaration is missing.");
+                reportError(location, "the UGL IndexFormat declaration is missing.");
+                return {};
             }
 
             clang::ASTContext &mContext;
             clang::Sema &mSema;
             BaseASTVisitor mQueries;
+            bool mUnitFailed = false;
             llvm::DenseMap<const clang::CXXRecordDecl *, UGLIR::ShaderClassRoot> mRoots;
             llvm::DenseMap<const clang::CXXRecordDecl *, size_t> mIndices;
             llvm::SmallPtrSet<const clang::CXXRecordDecl *, 16> mFailedContracts;
@@ -1224,7 +1311,7 @@ namespace UGLC::CodeGen
                 {
                     parameters.push_back({{"name", parameter.name}, {"type", parameter.canonicalType}});
                 }
-                for (const auto &control : operationControls(contract.classKind, operation))
+                for (const auto &control : operationControls(contract.classKind, operation).value_or(llvm::ArrayRef<ArgumentControl>{}))
                 {
                     parameters.push_back({{"name", control.name}, {"type", controlTypeName(control.kind)}});
                     if ((operation == "drawIndirectCount" || operation == "drawIndexedIndirectCount") &&

@@ -80,10 +80,9 @@ int main()
     SDL_Window *window = SDL_CreateWindow("SDL Metal", -1, -1, screen_width, screen_height, SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE);
     SDL_Renderer *renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
     GVM::RHI::Instance instance = GVM::RHI::createInstance({
-        .diagnosticsOverlay = {.enabled = GVM::RHI::True},
     });
     GVM::RHI::Device device = instance->createDevice();
-    GVM::RHI::Swapchain swapchain = instance->createSwapchain({.A = SDL_RenderGetMetalLayer(renderer)});
+    GVM::RHI::Swapchain swapchain = instance->createSwapchain({.nativeSurface = {.kind = GVM::RHI::NativeSurfaceKind::MetalLayer, .surface = SDL_RenderGetMetalLayer(renderer)}});
 
     eastl::vector<uint32_t> texturePixels = makeCheckerTexture(texture_width, texture_height);
     const uint64_t textureBytes = texturePixels.size() * sizeof(texturePixels[0]);
@@ -169,12 +168,12 @@ int main()
             swapchain->present();
         }
     }
-    device->freeBuffer(vertexBuffer);
-    device->freeBuffer(indexBuffer);
-    device->freeSampler(sampler);
+    vertexBuffer.reset();
+    indexBuffer.reset();
+    sampler.reset();
 
-    device->freeBuffer(buffer);
-    device->freeTexture(texture);
+    buffer.reset();
+    texture.reset();
 
     instance->destroy();
     SDL_DestroyRenderer(renderer);

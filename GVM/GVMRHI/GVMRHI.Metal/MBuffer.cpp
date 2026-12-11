@@ -1,205 +1,155 @@
 #include "MBuffer.hpp"
 #include "MDevice.hpp"
-
 #include <GVMRHI/Private/RHIBufferContracts.hpp>
-
-#include <cassert>
 #include <cstring>
-#include <stdexcept>
+
 namespace GVM::RHI::Metal
 {
     MBuffer &resolveBufferRange(MDevice &device, BufferRange &range, BufferUsageFlags usage, uint32_t alignment)
     {
-        auto *source = dynamic_cast<MBuffer *>(range.buffer.get());
-        if (source == nullptr || source->getNativeBuffer() == nullptr || &source->getDevice() != &device)
-        {
-            throw std::invalid_argument("Buffer operation requires a live buffer from the same device.");
-        }
-        GVM::RHI::Detail::validateEncoderBufferRange(source->getUsage(), source->getStorageSize(), range, usage, alignment);
+        auto *source = static_cast<MBuffer *>(range.buffer.get());
+        GVM_REQUIRE(source != nullptr && source->getNativeBuffer() != nullptr && &source->getDevice() == &device,
+            "Buffer operation requires a live buffer from the same device.");
+        Detail::validateEncoderBufferRange(source->getUsage(), source->getStorageSize(), range, usage, alignment);
         return *source;
     }
 
-    MBuffer::MBuffer()
-    {
-    }
-    MBuffer::~MBuffer()
-    {
-    }
     namespace
     {
-        MTL::ResourceOptions translateBufferUsageToResourceOptionMTL(BufferUsageFlags usage)
+        /** Validates mappability, liveness, and expected mapping state for map/unmap/getMappedRange calls. */
+        void validateMapPreconditions(const BufferDescriptor &desc, const MTL::Buffer *native, bool isMapped, bool expectMapped)
         {
-            MTL::ResourceOptions mtlUsage = MTL::ResourceStorageModePrivate;
-            if (usage & BufferUsage::MapRead || usage & BufferUsage::MapWrite)
-            {
-                mtlUsage = MTL::ResourceStorageModeShared;
-            }
-            return mtlUsage;
+            GVM_REQUIRE(Detail::isBufferMappable(desc.usage),
+                "Buffer map operation requires MapRead or MapWrite usage.");
+            GVM_REQUIRE(native != nullptr,
+                "Buffer map operation called after native Metal buffer was destroyed.");
+            GVM_REQUIRE(isMapped == expectMapped,
+                expectMapped ? "Buffer must be mapped before accessing or unmapping." : "Buffer is already mapped.");
         }
 
-        /** Allocates exactly the command capacity needed by one cached conversion slot and reports allocation failure. */
-        NS::SharedPtr<MTL::IndirectCommandBuffer> createIndirectRenderCommand(MDevice &device, MTL::IndirectCommandType type, uint32_t commandCount)
+        NS::SharedPtr<MTL::IndirectCommandBuffer> createIndirectRenderCommand(MDevice &device, MTL::IndirectCommandType type, uint32_t count)
         {
-            const auto commandDescriptor = NS::TransferPtr(MTL::IndirectCommandBufferDescriptor::alloc()->init());
-            commandDescriptor->setCommandTypes(type);
-            commandDescriptor->setInheritBuffers(true);
-            commandDescriptor->setInheritPipelineState(true);
-            commandDescriptor->setMaxFragmentBufferBindCount(MBuffer::MaxIndirectBufferBindingCount);
-            commandDescriptor->setMaxMeshBufferBindCount(MBuffer::MaxIndirectBufferBindingCount);
-            commandDescriptor->setMaxObjectBufferBindCount(MBuffer::MaxIndirectBufferBindingCount);
-            commandDescriptor->setMaxVertexBufferBindCount(MBuffer::MaxIndirectBufferBindingCount);
-
-            auto commands = NS::TransferPtr(device.getNativeDevice()->newIndirectCommandBuffer(commandDescriptor.get(), commandCount, 0));
-            if (!commands)
-            {
-                throw std::runtime_error("Metal indirect command buffer allocation failed.");
-            }
+            const auto d = NS::TransferPtr(MTL::IndirectCommandBufferDescriptor::alloc()->init());
+            d->setCommandTypes(type);
+            d->setInheritBuffers(true);
+            d->setInheritPipelineState(true);
+            d->setMaxFragmentBufferBindCount(MBuffer::MaxIndirectBufferBindingCount);
+            d->setMaxMeshBufferBindCount(MBuffer::MaxIndirectBufferBindingCount);
+            d->setMaxObjectBufferBindCount(MBuffer::MaxIndirectBufferBindingCount);
+            d->setMaxVertexBufferBindCount(MBuffer::MaxIndirectBufferBindingCount);
+            auto commands = NS::TransferPtr(device.getNativeDevice()->newIndirectCommandBuffer(d.get(), count, 0));
+            GVM_REQUIRE(commands.get() != nullptr, "Metal indirect command buffer allocation failed.");
             return commands;
         }
-        /** Encodes a live ICB resource ID into its owned conversion argument buffer. */
+
         NS::SharedPtr<MTL::Buffer> createArgumentBufferForICB(MDevice &device, MTL::IndirectCommandBuffer &icb)
         {
             const uint64_t address = icb.gpuResourceID()._impl;
-            auto result = NS::TransferPtr(device.getNativeDevice()->newBuffer(sizeof(address) + sizeof(MTL::IndirectCommandBufferExecutionRange), MTL::ResourceStorageModeShared));
-            if (!result)
-            {
-                throw std::runtime_error("Metal indirect conversion argument buffer allocation failed.");
-            }
-            memcpy(result->contents(), &address, sizeof(address));
+            auto result = NS::TransferPtr(device.getNativeDevice()->newBuffer(
+                sizeof(address) + sizeof(MTL::IndirectCommandBufferExecutionRange), MTL::ResourceStorageModeShared));
+            GVM_REQUIRE(result.get() != nullptr, "Metal indirect conversion argument buffer allocation failed.");
+            std::memcpy(result->contents(), &address, sizeof(address));
             return result;
         }
-
-        void validateMappedRangeAccess(const BufferDescriptor &descriptor, const MTL::Buffer *nativeBuffer, bool isMapped, uint64_t offset, uint64_t size, const char *operationName)
-        {
-            if (!Detail::isBufferMappable(descriptor.usage))
-            {
-                throw std::logic_error(std::string(operationName) + " was called on a buffer that was not created with MapRead or MapWrite usage.");
-            }
-            if (nativeBuffer == nullptr)
-            {
-                throw std::logic_error(std::string(operationName) + " was called after the native Metal buffer had been destroyed.");
-            }
-            if (!isMapped)
-            {
-                throw std::logic_error(std::string(operationName) + " requires map() to be called before accessing a mapped range.");
-            }
-
-            const auto resolvedRange = Detail::resolveMappedRange(descriptor.size, offset, size);
-            if (!resolvedRange.valid)
-            {
-                throw std::out_of_range(std::string(operationName) + " requested a range outside the buffer storage.");
-            }
-        }
     } // namespace
+
+    MBuffer::MBuffer() = default;
+
+    MBuffer::~MBuffer()
+    {
+        if (mDevice != nullptr)
+        {
+            mDevice->getResourceSnapshotTracker().remove(mSnapshotSlot);
+        }
+        if (mNativeBuffer != nullptr)
+        {
+            mNativeBuffer->release();
+            mNativeBuffer = nullptr;
+        }
+        {
+            std::lock_guard lock(mICBMutex);
+            mICBs.reset();
+        }
+        mIsMapped = false;
+        mDevice = nullptr;
+    }
+
     void MBuffer::init(MDevice *device, const BufferDescriptor &descriptor)
     {
         const auto autoreleasePool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-        this->mDevice = device;
-        this->mLabelName = descriptor.label;
-        this->mDescriptor = descriptor;
-        this->mIsMapped = false;
+        mDevice = device;
+        mLabelName = descriptor.label;
+        mDescriptor = descriptor;
+        mIsMapped = false;
         if (device != nullptr)
         {
-            const auto resourceOptions = translateBufferUsageToResourceOptionMTL(descriptor.usage);
-            // Resources keep Metal's default tracked hazard mode: GVM relies on Metal's automatic hazard tracking within and across queues (paired with MTLSharedEvent) rather than manual MTLFence/memoryBarrier tracking.
-            assert((resourceOptions & MTL::ResourceHazardTrackingModeUntracked) == 0 &&
+#if TARGET_OS_OSX
+            const bool useShared = (descriptor.usage & (BufferUsage::MapRead | BufferUsage::MapWrite)) != 0u;
+#else
+            const bool useShared = (descriptor.usage & (BufferUsage::MapRead | BufferUsage::MapWrite | BufferUsage::QueryResolve)) != 0u;
+#endif
+            const MTL::ResourceOptions opts = useShared
+                ? MTL::ResourceStorageModeShared
+                : MTL::ResourceStorageModePrivate;
+            GVM_ASSERT((opts & MTL::ResourceHazardTrackingModeUntracked) == 0,
                 "Metal buffers must remain hazard-tracked unless explicit untracked barrier synthesis is implemented.");
-            this->mNativeBuffer = device->getNativeDevice()->newBuffer(descriptor.size, resourceOptions);
+            const uint64_t nativeSize = (descriptor.usage & BufferUsage::Storage) != 0u
+                ? ((descriptor.size + 3u) & ~uint64_t(3u))
+                : descriptor.size;
+            mNativeBuffer = device->getNativeDevice()->newBuffer(nativeSize, opts);
         }
-
-        if (this->mNativeBuffer == nullptr)
+        GVM_REQUIRE(mNativeBuffer != nullptr, "MBuffer::init failed to create a native Metal buffer.");
+        mNativeBuffer->setLabel(NS::String::string(descriptor.label.c_str(), NS::UTF8StringEncoding));
+        if (device != nullptr)
         {
-            throw std::runtime_error(std::string("MBuffer::init failed to create a native Metal buffer for label: ") + descriptor.label.c_str());
-        }
-
-        if (this->mNativeBuffer != nullptr)
-        {
-            this->mNativeBuffer->setLabel(NS::String::string(descriptor.label.c_str(), NS::UTF8StringEncoding));
+            device->getResourceSnapshotTracker().add(mSnapshotSlot, Private::makeBufferSnapshotEntry(descriptor.label, descriptor.size));
         }
     }
 
-    uint64_t MBuffer::getStorageSize() const
-    {
-        return this->mDescriptor.size;
-    }
+    uint64_t MBuffer::getStorageSize() const { return mDescriptor.size; }
+    MTL::Buffer *MBuffer::getNativeBuffer() const { return mNativeBuffer; }
+    BufferUsageFlags MBuffer::getUsage() const { return mDescriptor.usage; }
+    bool MBuffer::isMapped() const { return mIsMapped; }
 
     void MBuffer::map()
     {
-        if (!Detail::isBufferMappable(mDescriptor.usage))
-        {
-            throw std::logic_error("MBuffer::map was called on a buffer that was not created with MapRead or MapWrite usage.");
-        }
-        if (mNativeBuffer == nullptr)
-        {
-            throw std::logic_error("MBuffer::map was called after the native Metal buffer had been destroyed.");
-        }
-        if (mIsMapped)
-        {
-            throw std::logic_error("MBuffer::map was called while the buffer was already mapped.");
-        }
+        validateMapPreconditions(mDescriptor, mNativeBuffer, mIsMapped, false);
         mIsMapped = true;
     }
 
     void const *MBuffer::getConstMappedRange(uint64_t offset, uint64_t size) const
     {
-        validateMappedRangeAccess(mDescriptor, mNativeBuffer, mIsMapped, offset, size, "MBuffer::getConstMappedRange");
+        validateMapPreconditions(mDescriptor, mNativeBuffer, mIsMapped, true);
+        GVM_REQUIRE(Detail::resolveMappedRange(mDescriptor.size, offset, size).valid,
+            "MBuffer::getConstMappedRange requested a range outside the buffer storage.");
         return static_cast<const uint8_t *>(mNativeBuffer->contents()) + offset;
     }
 
     void *MBuffer::getMappedRange(uint64_t offset, uint64_t size) const
     {
-        validateMappedRangeAccess(mDescriptor, mNativeBuffer, mIsMapped, offset, size, "MBuffer::getMappedRange");
+        validateMapPreconditions(mDescriptor, mNativeBuffer, mIsMapped, true);
+        GVM_REQUIRE(Detail::resolveMappedRange(mDescriptor.size, offset, size).valid,
+            "MBuffer::getMappedRange requested a range outside the buffer storage.");
         return static_cast<uint8_t *>(mNativeBuffer->contents()) + offset;
     }
 
     void MBuffer::unmap()
     {
-        if (!Detail::isBufferMappable(mDescriptor.usage))
-        {
-            throw std::logic_error("MBuffer::unmap was called on a buffer that was not created with MapRead or MapWrite usage.");
-        }
-        if (mNativeBuffer == nullptr)
-        {
-            throw std::logic_error("MBuffer::unmap was called after the native Metal buffer had been destroyed.");
-        }
-        if (!mIsMapped)
-        {
-            throw std::logic_error("MBuffer::unmap was called while the buffer was not mapped.");
-        }
+        validateMapPreconditions(mDescriptor, mNativeBuffer, mIsMapped, true);
         mIsMapped = false;
     }
 
-    MTL::Buffer *MBuffer::getNativeBuffer() const
+    NativeIndirectCommandBuffer MBuffer::getOrCreateNativeICB(
+        MTL::IndirectCommandType type, const MTL::CommandQueue &commandQueue, uint32_t conversionSlot, uint32_t commandCount)
     {
-        return this->mNativeBuffer;
-    }
-
-    BufferUsageFlags MBuffer::getUsage() const
-    {
-        return mDescriptor.usage;
-    }
-
-    bool MBuffer::isMapped() const
-    {
-        return mIsMapped;
-    }
-
-    const NativeIndirectCommandBuffer &MBuffer::getOrCreateNativeICB(
-        MTL::IndirectCommandType type,
-        const MTL::CommandQueue &commandQueue,
-        uint32_t conversionSlot, uint32_t commandCount)
-    {
-        if (!(mDescriptor.usage & GVM::RHI::BufferUsage::Indirect))
-        {
-            throw std::runtime_error(std::string("buffer: ") + this->getLabelName().c_str() + " is not created with indirect");
-        }
-
-        return Metal::getOrCreateNativeICB(*mDevice, *getIndirectCommandCache(), commandCount,
-            type, commandQueue, conversionSlot);
+        GVM_REQUIRE((mDescriptor.usage & BufferUsage::Indirect) != 0u,
+            "MBuffer::getOrCreateNativeICB requires BufferUsage::Indirect.");
+        return Metal::getOrCreateNativeICB(*mDevice, *getIndirectCommandCache(), commandCount, type, commandQueue, conversionSlot);
     }
 
     eastl::shared_ptr<NativeIndirectCommandBufferCache> MBuffer::getIndirectCommandCache()
     {
+        std::lock_guard lock(mICBMutex);
         if (!mICBs)
         {
             mICBs = eastl::make_shared<NativeIndirectCommandBufferCache>();
@@ -207,44 +157,33 @@ namespace GVM::RHI::Metal
         return mICBs;
     }
 
-    const NativeIndirectCommandBuffer &getOrCreateNativeICB(MDevice &device,
+    NativeIndirectCommandBuffer getOrCreateNativeICB(MDevice &device,
         NativeIndirectCommandBufferCache &cache, uint32_t commandCount,
         MTL::IndirectCommandType type, const MTL::CommandQueue &queue, uint32_t slot)
     {
-        if (commandCount == 0)
-        {
-            throw std::invalid_argument("Metal indirect conversion storage requires at least one command.");
-        }
+        GVM_REQUIRE(commandCount != 0u, "Metal indirect conversion storage requires at least one command.");
         const NativeIndirectCommandBufferKey key{&queue, type, slot};
-        const auto existing = cache.find(key);
-        if (existing != cache.end() && existing->second.commandCapacity >= commandCount)
         {
-            return existing->second;
+            std::lock_guard lock(cache.mutex);
+            if (const auto it = cache.entries.find(key); it != cache.entries.end() && it->second.commandCapacity >= commandCount)
+            {
+                return it->second;
+            }
         }
-        NativeIndirectCommandBuffer allocation;
-        allocation.commands = createIndirectRenderCommand(device, type, commandCount);
-        allocation.argumentBuffer = createArgumentBufferForICB(device, *allocation.commands.get());
-        allocation.commandCapacity = commandCount;
-        if (existing != cache.end())
+        NativeIndirectCommandBuffer alloc;
+        alloc.commands = createIndirectRenderCommand(device, type, commandCount);
+        alloc.argumentBuffer = createArgumentBufferForICB(device, *alloc.commands.get());
+        alloc.commandCapacity = commandCount;
+        std::lock_guard lock(cache.mutex);
+        if (const auto it = cache.entries.find(key); it != cache.entries.end())
         {
-            existing->second = eastl::move(allocation);
-            return existing->second;
+            if (it->second.commandCapacity < commandCount)
+            {
+                it->second = eastl::move(alloc);
+            }
+            return it->second;
         }
-        return cache.emplace(key, eastl::move(allocation)).first->second;
+        return cache.entries.emplace(key, eastl::move(alloc)).first->second;
     }
-
-    /** Releases source storage and every cached native conversion allocation. */
-    void MBuffer::destroy()
-    {
-        if (mNativeBuffer != nullptr)
-        {
-            mNativeBuffer->release();
-            mNativeBuffer = nullptr;
-        }
-        mICBs.reset();
-        mIsMapped = false;
-        mDevice = nullptr;
-    }
-
 
 } // namespace GVM::RHI::Metal

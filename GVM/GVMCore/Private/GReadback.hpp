@@ -1,9 +1,10 @@
 #pragma once
 
+#include <GVMRHI/GVMAssert.hpp>
 #include <GVMRHI/GVMRHI.hpp>
 #include <EASTL/span.h>
 #include <cstdint>
-#include <stdexcept>
+#include <type_traits>
 
 namespace GVM::Core
 {
@@ -27,31 +28,33 @@ namespace GVM::Core
             return mReadback != nullptr && mReadback->isReady();
         }
 
-        /// Blocks until the executing submission completes; throws std::logic_error if the queue has not submitted the read yet.
+        /// Blocks until the executing submission completes; aborts if empty or if the queue has not submitted the read yet.
         void wait()
         {
-            if (mReadback == nullptr)
-            {
-                throw std::logic_error("GpuReadback::wait called on an empty readback.");
-            }
+            GVM_REQUIRE(mReadback != nullptr, "GpuReadback::wait called on an empty readback.");
             mReadback->wait();
         }
 
-        /// Returns the readback bytes reinterpreted as a single T; throws std::logic_error before isReady() or when the byte count is smaller than sizeof(T).
+        /// Returns the readback bytes reinterpreted as a single T; aborts if empty, not ready, misaligned, or smaller than sizeof(T).
         const T &get() const
         {
+            static_assert(std::is_trivially_copyable_v<T>, "GpuReadback<T> requires a trivially copyable T.");
+            GVM_REQUIRE(mReadback != nullptr, "GpuReadback::get called on an empty readback.");
             const auto bytes = mReadback->getData();
-            if (bytes.size() < sizeof(T))
-            {
-                throw std::logic_error("GpuReadback::get requires at least sizeof(T) bytes.");
-            }
+            GVM_REQUIRE(bytes.size() >= sizeof(T), "GpuReadback::get requires at least sizeof(T) bytes.");
+            GVM_REQUIRE((reinterpret_cast<std::uintptr_t>(bytes.data()) % alignof(T)) == 0u,
+                        "GpuReadback::get backing storage does not satisfy alignof(T).");
             return *reinterpret_cast<const T *>(bytes.data());
         }
 
-        /// Returns the readback bytes reinterpreted as a span of T; the element count is bytes.size() / sizeof(T). Throws std::logic_error before isReady().
+        /// Returns the readback bytes reinterpreted as a span of T; aborts if empty, not ready, or misaligned.
         eastl::span<const T> elements() const
         {
+            static_assert(std::is_trivially_copyable_v<T>, "GpuReadback<T> requires a trivially copyable T.");
+            GVM_REQUIRE(mReadback != nullptr, "GpuReadback::elements called on an empty readback.");
             const auto bytes = mReadback->getData();
+            GVM_REQUIRE(bytes.empty() || (reinterpret_cast<std::uintptr_t>(bytes.data()) % alignof(T)) == 0u,
+                        "GpuReadback::elements backing storage does not satisfy alignof(T).");
             return eastl::span<const T>(reinterpret_cast<const T *>(bytes.data()), bytes.size() / sizeof(T));
         }
 

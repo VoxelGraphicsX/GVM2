@@ -2,6 +2,24 @@
 
 namespace GVM::Core
 {
+    namespace
+    {
+        /** Destroys type-erased ExecutorTask callable storage when execute() exits. */
+        struct ExecutorTaskDestroyGuard
+        {
+            void (*destroy)(void *) noexcept = nullptr;
+            void *storage = nullptr;
+
+            ~ExecutorTaskDestroyGuard()
+            {
+                if (destroy != nullptr)
+                {
+                    destroy(storage);
+                }
+            }
+        };
+    } // namespace
+
     ExecutorTask::ExecutorTask() noexcept = default;
     ExecutorTask::ExecutorTask(std::nullptr_t) noexcept {}
 
@@ -58,18 +76,7 @@ namespace GVM::Core
         ExecutorTask local(std::move(*this));
         const Ops *ops = local.mOps;
         local.mOps = nullptr;
-        struct Guard
-        {
-            const Ops *ops;
-            void *storage;
-            ~Guard()
-            {
-                if (ops != nullptr)
-                {
-                    ops->destroy(storage);
-                }
-            }
-        } guard{ops, local.mStorage};
+        ExecutorTaskDestroyGuard guard{ops->destroy, local.mStorage};
         ops->invoke(local.mStorage);
     }
 }

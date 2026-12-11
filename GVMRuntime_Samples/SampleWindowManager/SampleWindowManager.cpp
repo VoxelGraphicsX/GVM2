@@ -1,6 +1,11 @@
 #include "SampleWindowManager.hpp"
 
-#if !defined(__ANDROID__) && !defined(__OHOS__)
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+#if !defined(__ANDROID__) && !defined(__OHOS__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
+#define GVM_SAMPLE_DESKTOP_SDL 1
 #include <SDL.h>
 #include <SDL_syswm.h>
 #if defined(__APPLE__)
@@ -8,6 +13,8 @@
 #else
 #include <SDL_vulkan.h>
 #endif
+#else
+#define GVM_SAMPLE_DESKTOP_SDL 0
 #endif
 
 #include <imgui.h>
@@ -27,7 +34,7 @@ namespace GVM::Samples
         GVM::RHI::NativeSurfaceDescriptor nativeSurface = {};
         eastl::deque<SampleWindowEvent> queuedEvents;
         bool ownsSdlVideo = false;
-#if !defined(__ANDROID__) && !defined(__OHOS__)
+#if GVM_SAMPLE_DESKTOP_SDL
         SDL_Window *window = nullptr;
 #if defined(__APPLE__)
         SDL_MetalView metalView = nullptr;
@@ -35,7 +42,7 @@ namespace GVM::Samples
 #endif
     };
 
-#if !defined(__ANDROID__) && !defined(__OHOS__)
+#if GVM_SAMPLE_DESKTOP_SDL
     /// Converts the sample window creation request into SDL window flags.
     static uint32_t buildSdlWindowFlags(const SampleWindowCreateInfo &createInfo)
     {
@@ -80,6 +87,8 @@ namespace GVM::Samples
             return GVM::RHI::NativeSurfaceKind::AndroidWindow;
         case SampleWindowBackend::OhosXComponent:
             return GVM::RHI::NativeSurfaceKind::OhosWindow;
+        case SampleWindowBackend::IosMetalLayer:
+            return GVM::RHI::NativeSurfaceKind::MetalLayer;
         case SampleWindowBackend::DesktopSdl:
         default:
             return GVM::RHI::NativeSurfaceKind::Undefined;
@@ -121,7 +130,7 @@ namespace GVM::Samples
     /// Maps a sample key code to the nearest Dear ImGui key identifier.
     static ImGuiKey toImGuiKey(int key)
     {
-#if !defined(__ANDROID__) && !defined(__OHOS__)
+#if GVM_SAMPLE_DESKTOP_SDL
         switch (key)
         {
         case SDLK_TAB: return ImGuiKey_Tab;
@@ -169,7 +178,7 @@ namespace GVM::Samples
             return;
         }
 
-#if defined(__ANDROID__) || defined(__OHOS__)
+#if !GVM_SAMPLE_DESKTOP_SDL
         throw std::runtime_error("SampleWindowManager desktop SDL backend is not available on this platform.");
 #else
         mImpl->ownsSdlVideo = (SDL_WasInit(SDL_INIT_VIDEO) == 0);
@@ -204,7 +213,7 @@ namespace GVM::Samples
 
     SampleWindowManager::~SampleWindowManager()
     {
-#if !defined(__ANDROID__) && !defined(__OHOS__)
+#if GVM_SAMPLE_DESKTOP_SDL
 #if defined(__APPLE__)
         if (mImpl->metalView != nullptr)
         {
@@ -233,7 +242,7 @@ namespace GVM::Samples
             return true;
         }
 
-#if defined(__ANDROID__) || defined(__OHOS__)
+#if !GVM_SAMPLE_DESKTOP_SDL
         (void)event;
         return false;
 #else
@@ -305,7 +314,7 @@ namespace GVM::Samples
 
     void SampleWindowManager::setTitle(const char *title)
     {
-#if !defined(__ANDROID__) && !defined(__OHOS__)
+#if GVM_SAMPLE_DESKTOP_SDL
         if (mImpl->window != nullptr)
         {
             SDL_SetWindowTitle(mImpl->window, title != nullptr ? title : "");
@@ -326,7 +335,7 @@ namespace GVM::Samples
             height = eastl::max(mImpl->nativeSurface.extentHint.height, 1u);
             return;
         }
-#if !defined(__ANDROID__) && !defined(__OHOS__)
+#if GVM_SAMPLE_DESKTOP_SDL
         if (mImpl->window == nullptr)
         {
             return;
@@ -348,7 +357,7 @@ namespace GVM::Samples
     {
         width = eastl::max(mImpl->createInfo.width, 1u);
         height = eastl::max(mImpl->createInfo.height, 1u);
-#if !defined(__ANDROID__) && !defined(__OHOS__)
+#if GVM_SAMPLE_DESKTOP_SDL
         if (mImpl->createInfo.backend != SampleWindowBackend::DesktopSdl || mImpl->window == nullptr)
         {
             return;
@@ -364,7 +373,7 @@ namespace GVM::Samples
 
     bool SampleWindowManager::isKeyDown(int key) const
     {
-#if !defined(__ANDROID__) && !defined(__OHOS__)
+#if GVM_SAMPLE_DESKTOP_SDL
         if (mImpl->createInfo.backend != SampleWindowBackend::DesktopSdl || mImpl->window == nullptr)
         {
             return false;
@@ -394,7 +403,7 @@ namespace GVM::Samples
         surface.extentHint = {drawableWidth, drawableHeight, 1u};
         surface.hasExtentHint = GVM::RHI::True;
 
-#if !defined(__ANDROID__) && !defined(__OHOS__)
+#if GVM_SAMPLE_DESKTOP_SDL
         if (mImpl->window == nullptr)
         {
             return surface;

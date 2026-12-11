@@ -69,8 +69,6 @@ namespace
             EXPECT_EQ(observations[base + 2u], invocation % 32u + invocation / 32u + 21u) << invocation;
             EXPECT_EQ(observations[base + 3u], 1u) << invocation;
         }
-        device->freeBuffer(buffers[1]);
-        device->freeBuffer(buffers[0]);
     }
 
     /** Verifies payload visibility after release publication and explicit fences, with finite GPU polling. */
@@ -108,7 +106,5 @@ namespace
         EXPECT_GT(fenceObservations, 0u);
         RecordProperty("releasePublicationsObserved", releaseObservations);
         RecordProperty("fencePublicationsObserved", fenceObservations);
-        device->freeBuffer(buffers[1]);
-        device->freeBuffer(buffers[0]);
     }
 }

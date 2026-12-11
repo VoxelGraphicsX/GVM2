@@ -12,7 +12,6 @@ namespace UGL
         Outdated = 0x00000002,
         Lost = 0x00000003,
         OutOfMemory = 0x00000004,
-        DeviceLost = 0x00000005,
         Force32 = 0x7FFFFFFF
     };
 

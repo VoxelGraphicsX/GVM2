@@ -11,31 +11,35 @@ namespace GVM::RHI::Private
 {
     namespace
     {
-        /** Appends the bytes of a scalar, enum, bool, float or small flags field to the key; never a whole struct, so padding stays out. */
-        template <typename T>
-        void appendPod(DeviceObjectKey &key, const T &value)
+        /** Appends the bytes of one or more scalar/enum/flags fields without struct padding. */
+        template <typename... Ts>
+        void appendPods(DeviceObjectKey &key, const Ts &...values)
         {
-            static_assert(std::is_trivially_copyable_v<T> && sizeof(T) <= 8,
-                "appendPod only encodes scalar, enum, bool, float and small flags fields");
-            const auto *data = reinterpret_cast<const uint8_t *>(&value);
-            key.bytes.insert(key.bytes.end(), data, data + sizeof(T));
+            auto appendOne = [&](const auto &v)
+            {
+                using T = std::decay_t<decltype(v)>;
+                static_assert(std::is_trivially_copyable_v<T> && sizeof(T) <= 8,
+                    "appendPods only encodes scalar, enum, bool, float and small flags fields");
+                const auto *data = reinterpret_cast<const uint8_t *>(&v);
+                key.bytes.insert(key.bytes.end(), data, data + sizeof(T));
+            };
+            (appendOne(values), ...);
         }
 
-        /** Appends raw bytes to the key; empty input writes nothing (a count was already written by the caller). */
+        /** Appends raw bytes to the key when non-empty. */
         void appendBytes(DeviceObjectKey &key, const void *data, size_t size)
         {
-            if (data == nullptr || size == 0u)
+            if (data != nullptr && size != 0u)
             {
-                return;
+                const auto *bytes = static_cast<const uint8_t *>(data);
+                key.bytes.insert(key.bytes.end(), bytes, bytes + size);
             }
-            const auto *bytes = static_cast<const uint8_t *>(data);
-            key.bytes.insert(key.bytes.end(), bytes, bytes + size);
         }
 
         /** Appends a length-prefixed string to the key. */
-        void appendString(DeviceObjectKey &key, const eastl::string_view value)
+        void appendString(DeviceObjectKey &key, eastl::string_view value)
         {
-            appendPod(key, static_cast<uint64_t>(value.size()));
+            appendPods(key, static_cast<uint64_t>(value.size()));
             appendBytes(key, value.data(), value.size());
         }
 
@@ -43,245 +47,119 @@ namespace GVM::RHI::Private
         template <typename Handle>
         void appendChild(DeviceObjectKey &key, const Handle &handle)
         {
-            appendPod(key, reinterpret_cast<uintptr_t>(handle.get()));
+            appendPods(key, reinterpret_cast<uintptr_t>(handle.get()));
             key.children.emplace_back(handle.get());
         }
 
-        void appendKey(DeviceObjectKey &key, const BufferBindingLayout &layout)
+        /** Appends a length-prefixed sequence using a per-element callback. */
+        template <typename Container, typename Fn>
+        void appendSequence(DeviceObjectKey &key, const Container &items, Fn &&fn)
         {
-            appendPod(key, layout.type);
-            appendPod(key, layout.access);
-        }
-
-        void appendKey(DeviceObjectKey &key, const SamplerBindingLayout &layout)
-        {
-            appendPod(key, layout.type);
-        }
-
-        void appendKey(DeviceObjectKey &key, const TextureBindingLayout &layout)
-        {
-            appendPod(key, layout.sampleType);
-            appendPod(key, layout.viewDimension);
-        }
-
-        void appendKey(DeviceObjectKey &key, const StorageTextureBindingLayout &layout)
-        {
-            appendPod(key, layout.access);
-            appendPod(key, layout.format);
-            appendPod(key, layout.viewDimension);
-        }
-
-        void appendKey(DeviceObjectKey &key, const BindGroupLayoutEntry &entry)
-        {
-            appendPod(key, entry.binding);
-            appendPod(key, entry.maxCount);
-            appendPod(key, entry.visibility);
-            appendKey(key, entry.buffer);
-            appendKey(key, entry.sampler);
-            appendKey(key, entry.texture);
-            appendKey(key, entry.storageTexture);
-        }
-
-        void appendKey(DeviceObjectKey &key, const VertexAttribute &attribute)
-        {
-            appendPod(key, attribute.format);
-            appendPod(key, attribute.offset);
-            appendPod(key, attribute.shaderLocation);
-        }
-
-        void appendKey(DeviceObjectKey &key, const VertexBufferLayout &layout)
-        {
-            appendPod(key, layout.arrayStride);
-            appendPod(key, layout.stepMode);
-            appendPod(key, static_cast<uint64_t>(layout.attributes.size()));
-            for (const VertexAttribute &attribute : layout.attributes)
+            appendPods(key, static_cast<uint64_t>(items.size()));
+            for (const auto &item : items)
             {
-                appendKey(key, attribute);
+                fn(item);
             }
         }
 
-        void appendKey(DeviceObjectKey &key, const BlendComponent &component)
+        void appendKey(DeviceObjectKey &key, const BindGroupLayoutEntry &e)
         {
-            appendPod(key, component.operation);
-            appendPod(key, component.srcFactor);
-            appendPod(key, component.dstFactor);
+            appendPods(key, e.binding, e.maxCount, e.visibility,
+                e.buffer.type, e.buffer.access, e.sampler.type,
+                e.texture.sampleType, e.texture.viewDimension,
+                e.storageTexture.access, e.storageTexture.format, e.storageTexture.viewDimension);
         }
 
-        void appendKey(DeviceObjectKey &key, const BlendState &blend)
+        void appendKey(DeviceObjectKey &key, const ArgumentLayoutDescriptor &l)
         {
-            appendKey(key, blend.color);
-            appendKey(key, blend.alpha);
-        }
-
-        void appendKey(DeviceObjectKey &key, const ColorTargetState &target)
-        {
-            appendPod(key, target.format);
-            appendKey(key, target.blend);
-            appendPod(key, target.blendEnabled);
-            appendPod(key, target.writeMask);
-            appendPod(key, target.pixelLocal);
-        }
-
-        void appendKey(DeviceObjectKey &key, const DepthStencilState &state)
-        {
-            appendPod(key, state.format);
-            appendPod(key, state.depthTestEnabled);
-            appendPod(key, state.depthWriteEnabled);
-            appendPod(key, state.depthCompare);
-            appendPod(key, state.depthBias);
-            appendPod(key, state.depthBiasSlopeScale);
-            appendPod(key, state.depthBiasClamp);
-            appendPod(key, state.pixelLocal);
-        }
-
-        void appendKey(DeviceObjectKey &key, const PrimitiveState &state)
-        {
-            appendPod(key, state.topology);
-            appendPod(key, state.stripIndexFormat);
-            appendPod(key, state.frontFace);
-            appendPod(key, state.cullMode);
-        }
-
-        void appendKey(DeviceObjectKey &key, const TessellationStageDescriptor &stage)
-        {
-            appendChild(key, stage.module);
-            appendString(key, stage.entryPoint);
-        }
-
-        void appendKey(DeviceObjectKey &key, const TessellationState &state)
-        {
-            appendKey(key, state.control);
-            appendKey(key, state.evaluation);
-            appendPod(key, state.patchControlPoints);
-            appendPod(key, state.partitionMode);
-            appendPod(key, state.outputTopology);
-            appendPod(key, state.maxTessellationFactor);
-        }
-
-        void appendKey(DeviceObjectKey &key, const VertexState &state)
-        {
-            appendChild(key, state.module);
-            appendString(key, state.entryPoint);
-            appendPod(key, static_cast<uint64_t>(state.buffers.size()));
-            for (const VertexBufferLayout &buffer : state.buffers)
+            appendPods(key, l.byteSize, l.usesBindlessResourceTable);
+            appendSequence(key, l.buffers, [&](const ArgumentBufferLayout &b)
             {
-                appendKey(key, buffer);
-            }
-        }
-
-        void appendKey(DeviceObjectKey &key, const FragmentState &state)
-        {
-            appendChild(key, state.module);
-            appendString(key, state.entryPoint);
-            appendPod(key, static_cast<uint64_t>(state.targets.size()));
-            for (const ColorTargetState &target : state.targets)
-            {
-                appendKey(key, target);
-            }
-        }
-
-        void appendKey(DeviceObjectKey &key, const ComputeStageDescriptor &stage)
-        {
-            appendChild(key, stage.module);
-            appendString(key, stage.entryPoint);
-            appendPod(key, stage.workgroupX);
-            appendPod(key, stage.workgroupY);
-            appendPod(key, stage.workgroupZ);
-        }
-
-        void appendKey(DeviceObjectKey &key, const PixelLocalPassAttachmentAccess &access)
-        {
-            appendPod(key, access.colorReadMask);
-            appendPod(key, access.colorWriteMask);
-            appendPod(key, access.depthWrite);
-        }
-
-        void appendKey(DeviceObjectKey &key, const ArgumentBufferLayout &layout)
-        {
-            appendPod(key, layout.addressOffset);
-            appendPod(key, layout.lengthOffset);
-            appendPod(key, layout.type);
-            appendPod(key, layout.visibility);
-        }
-
-        void appendKey(DeviceObjectKey &key, const ArgumentResourceLayout &layout)
-        {
-            appendPod(key, layout.offset);
-            appendKey(key, layout.entry);
-        }
-
-        void appendKey(DeviceObjectKey &key, const ArgumentLayoutDescriptor &layout)
-        {
-            appendPod(key, layout.byteSize);
-            appendPod(key, static_cast<uint64_t>(layout.buffers.size()));
-            for (const ArgumentBufferLayout &buffer : layout.buffers)
-            {
-                appendKey(key, buffer);
-            }
-            appendPod(key, static_cast<uint64_t>(layout.resources.size()));
-            for (const ArgumentResourceLayout &resource : layout.resources)
-            {
-                appendKey(key, resource);
-            }
-        }
-
-        void appendKey(DeviceObjectKey &key, const ShaderModuleDescriptor &descriptor)
-        {
-            appendString(key, descriptor.code);
-            appendPod(key, static_cast<uint64_t>(descriptor.spirv.size()));
-            appendBytes(key, descriptor.spirv.data(), descriptor.spirv.size() * sizeof(uint32_t));
-            appendPod(key, static_cast<uint64_t>(descriptor.metallib.size()));
-            appendBytes(key, descriptor.metallib.data(), descriptor.metallib.size());
-        }
-
-        void appendKey(DeviceObjectKey &key, const BindGroupLayoutDescriptor &descriptor)
-        {
-            eastl::vector<BindGroupLayoutEntry> entries = descriptor.entries;
-            eastl::sort(entries.begin(), entries.end(), [](const BindGroupLayoutEntry &lhs, const BindGroupLayoutEntry &rhs)
-            {
-                return lhs.binding < rhs.binding;
+                appendPods(key, b.addressOffset, b.lengthOffset, b.type, b.visibility);
             });
-            appendPod(key, static_cast<uint64_t>(entries.size()));
-            for (const BindGroupLayoutEntry &entry : entries)
+            appendSequence(key, l.resources, [&](const ArgumentResourceLayout &r)
             {
-                appendKey(key, entry);
-            }
+                appendPods(key, r.offset);
+                appendKey(key, r.entry);
+            });
         }
 
-        void appendKey(DeviceObjectKey &key, const PipelineLayoutDescriptor &descriptor)
+        void appendKey(DeviceObjectKey &key, const ShaderModuleDescriptor &d)
         {
-            appendPod(key, static_cast<uint64_t>(descriptor.bindGroupLayouts.size()));
-            for (const BindGroupLayout &layout : descriptor.bindGroupLayouts)
-            {
-                appendChild(key, layout);
-            }
-            appendKey(key, descriptor.arguments);
+            appendString(key, d.code);
+            appendPods(key, static_cast<uint64_t>(d.spirv.size()));
+            appendBytes(key, d.spirv.data(), d.spirv.size() * sizeof(uint32_t));
+            appendPods(key, static_cast<uint64_t>(d.metallib.size()));
+            appendBytes(key, d.metallib.data(), d.metallib.size());
         }
 
-        void appendKey(DeviceObjectKey &key, const ComputePipelineDescriptor &descriptor)
+        void appendKey(DeviceObjectKey &key, const BindGroupLayoutDescriptor &d)
         {
-            appendChild(key, descriptor.layout);
-            appendKey(key, descriptor.compute);
+            eastl::vector<BindGroupLayoutEntry> entries = d.entries;
+            eastl::sort(entries.begin(), entries.end(), [](const BindGroupLayoutEntry &a, const BindGroupLayoutEntry &b)
+            {
+                return a.binding < b.binding;
+            });
+            appendSequence(key, entries, [&](const BindGroupLayoutEntry &e) { appendKey(key, e); });
         }
 
-        void appendKey(DeviceObjectKey &key, const RenderPipelineDescriptor &descriptor)
+        void appendKey(DeviceObjectKey &key, const PipelineLayoutDescriptor &d)
         {
-            appendChild(key, descriptor.layout);
-            appendKey(key, descriptor.vertex);
-            appendPod(key, descriptor.tessellation.has_value());
-            if (descriptor.tessellation.has_value())
+            appendSequence(key, d.bindGroupLayouts, [&](const BindGroupLayout &layout) { appendChild(key, layout); });
+            appendKey(key, d.arguments);
+        }
+
+        void appendKey(DeviceObjectKey &key, const ComputePipelineDescriptor &d)
+        {
+            appendChild(key, d.layout);
+            appendChild(key, d.compute.module);
+            appendString(key, d.compute.entryPoint);
+            appendPods(key, d.compute.workgroupX, d.compute.workgroupY, d.compute.workgroupZ);
+        }
+
+        void appendKey(DeviceObjectKey &key, const RenderPipelineDescriptor &d)
+        {
+            appendChild(key, d.layout);
+            appendChild(key, d.vertex.module);
+            appendString(key, d.vertex.entryPoint);
+            appendSequence(key, d.vertex.buffers, [&](const VertexBufferLayout &vb)
             {
-                appendKey(key, descriptor.tessellation.value());
+                appendPods(key, vb.arrayStride, vb.stepMode);
+                appendSequence(key, vb.attributes, [&](const VertexAttribute &a)
+                {
+                    appendPods(key, a.format, a.offset, a.shaderLocation);
+                });
+            });
+            appendPods(key, d.tessellation.has_value());
+            if (d.tessellation.has_value())
+            {
+                const TessellationState &t = d.tessellation.value();
+                appendChild(key, t.control.module);
+                appendString(key, t.control.entryPoint);
+                appendChild(key, t.evaluation.module);
+                appendString(key, t.evaluation.entryPoint);
+                appendPods(key, t.patchControlPoints, t.partitionMode, t.outputTopology, t.maxTessellationFactor);
             }
-            appendKey(key, descriptor.primitive);
-            appendKey(key, descriptor.depthStencil);
-            appendKey(key, descriptor.fragment);
-            appendKey(key, descriptor.pixelLocalAttachmentAccess);
+            appendPods(key, d.primitive.topology, d.primitive.stripIndexFormat, d.primitive.frontFace, d.primitive.cullMode,
+                d.depthStencil.format, d.depthStencil.depthTestEnabled, d.depthStencil.depthWriteEnabled,
+                d.depthStencil.depthCompare, d.depthStencil.depthBias, d.depthStencil.depthBiasSlopeScale,
+                d.depthStencil.depthBiasClamp, d.depthStencil.pixelLocal);
+            appendChild(key, d.fragment.module);
+            appendString(key, d.fragment.entryPoint);
+            appendSequence(key, d.fragment.targets, [&](const ColorTargetState &c)
+            {
+                appendPods(key, c.format, c.blend.color.operation, c.blend.color.srcFactor, c.blend.color.dstFactor,
+                    c.blend.alpha.operation, c.blend.alpha.srcFactor, c.blend.alpha.dstFactor,
+                    c.blendEnabled, c.writeMask, c.pixelLocal);
+            });
+            appendPods(key, d.pixelLocalAttachmentAccess.colorReadMask,
+                d.pixelLocalAttachmentAccess.colorWriteMask, d.pixelLocalAttachmentAccess.depthWrite,
+                d.pixelLocalAttachmentAccess.depthRead);
         }
 
         /** Builds the canonical key for a descriptor and finalizes its hash. */
         template <typename Descriptor>
-        DeviceObjectKey makeKey(const Descriptor &descriptor)
+        DeviceObjectKey buildKey(const Descriptor &descriptor)
         {
             DeviceObjectKey key;
             appendKey(key, descriptor);
@@ -292,83 +170,26 @@ namespace GVM::RHI::Private
         }
     } // namespace
 
-    ShaderModule DeviceObjectCache::find(const ShaderModuleDescriptor &descriptor)
-    {
-        const DeviceObjectKey key = makeKey(descriptor);
-        std::lock_guard<std::mutex> lock(mMutex);
-        return findInTable(mShaderModules, key);
-    }
+    DeviceObjectKey DeviceObjectCache::makeKey(const ShaderModuleDescriptor &d) { return buildKey(d); }
+    DeviceObjectKey DeviceObjectCache::makeKey(const BindGroupLayoutDescriptor &d) { return buildKey(d); }
+    DeviceObjectKey DeviceObjectCache::makeKey(const PipelineLayoutDescriptor &d) { return buildKey(d); }
+    DeviceObjectKey DeviceObjectCache::makeKey(const ComputePipelineDescriptor &d) { return buildKey(d); }
+    DeviceObjectKey DeviceObjectCache::makeKey(const RenderPipelineDescriptor &d) { return buildKey(d); }
 
-    ShaderModule DeviceObjectCache::insert(const ShaderModuleDescriptor &descriptor, ShaderModule created)
+    uint64_t DeviceObjectCache::getCreationCount() const noexcept
     {
-        DeviceObjectKey key = makeKey(descriptor);
         std::lock_guard<std::mutex> lock(mMutex);
-        return insertIntoTable(mShaderModules, eastl::move(key), created);
-    }
-
-    BindGroupLayout DeviceObjectCache::find(const BindGroupLayoutDescriptor &descriptor)
-    {
-        const DeviceObjectKey key = makeKey(descriptor);
-        std::lock_guard<std::mutex> lock(mMutex);
-        return findInTable(mBindGroupLayouts, key);
-    }
-
-    BindGroupLayout DeviceObjectCache::insert(const BindGroupLayoutDescriptor &descriptor, BindGroupLayout created)
-    {
-        DeviceObjectKey key = makeKey(descriptor);
-        std::lock_guard<std::mutex> lock(mMutex);
-        return insertIntoTable(mBindGroupLayouts, eastl::move(key), created);
-    }
-
-    PipelineLayout DeviceObjectCache::find(const PipelineLayoutDescriptor &descriptor)
-    {
-        const DeviceObjectKey key = makeKey(descriptor);
-        std::lock_guard<std::mutex> lock(mMutex);
-        return findInTable(mPipelineLayouts, key);
-    }
-
-    PipelineLayout DeviceObjectCache::insert(const PipelineLayoutDescriptor &descriptor, PipelineLayout created)
-    {
-        DeviceObjectKey key = makeKey(descriptor);
-        std::lock_guard<std::mutex> lock(mMutex);
-        return insertIntoTable(mPipelineLayouts, eastl::move(key), created);
-    }
-
-    ComputePipeline DeviceObjectCache::find(const ComputePipelineDescriptor &descriptor)
-    {
-        const DeviceObjectKey key = makeKey(descriptor);
-        std::lock_guard<std::mutex> lock(mMutex);
-        return findInTable(mComputePipelines, key);
-    }
-
-    ComputePipeline DeviceObjectCache::insert(const ComputePipelineDescriptor &descriptor, ComputePipeline created)
-    {
-        DeviceObjectKey key = makeKey(descriptor);
-        std::lock_guard<std::mutex> lock(mMutex);
-        return insertIntoTable(mComputePipelines, eastl::move(key), created);
-    }
-
-    RenderPipeline DeviceObjectCache::find(const RenderPipelineDescriptor &descriptor)
-    {
-        const DeviceObjectKey key = makeKey(descriptor);
-        std::lock_guard<std::mutex> lock(mMutex);
-        return findInTable(mRenderPipelines, key);
-    }
-
-    RenderPipeline DeviceObjectCache::insert(const RenderPipelineDescriptor &descriptor, RenderPipeline created)
-    {
-        DeviceObjectKey key = makeKey(descriptor);
-        std::lock_guard<std::mutex> lock(mMutex);
-        return insertIntoTable(mRenderPipelines, eastl::move(key), created);
+        return mCreationCount;
     }
 
     void DeviceObjectCache::releaseUnreferenced()
     {
-        eastl::vector<RenderPipeline> renderPipelines;
-        eastl::vector<ComputePipeline> computePipelines;
-        eastl::vector<PipelineLayout> pipelineLayouts;
-        eastl::vector<BindGroupLayout> bindGroupLayouts;
-        eastl::vector<ShaderModule> shaderModules;
+        // Declare children before parents so C++ reverse-order destruction tears down pipelines before layouts and shaders.
+        eastl::vector<Entry<ShaderModule>> shaderModules;
+        eastl::vector<Entry<BindGroupLayout>> bindGroupLayouts;
+        eastl::vector<Entry<PipelineLayout>> pipelineLayouts;
+        eastl::vector<Entry<ComputePipeline>> computePipelines;
+        eastl::vector<Entry<RenderPipeline>> renderPipelines;
         {
             std::lock_guard<std::mutex> lock(mMutex);
             collectUnreferenced(mRenderPipelines, renderPipelines);

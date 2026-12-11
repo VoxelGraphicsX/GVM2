@@ -16,7 +16,7 @@ namespace GVM::Samples
     Test01TriangleApp::Test01TriangleApp(SampleWindowManager &window)
         : SampleApplication(window, SampleApplicationCreateInfo{
                                         .sampleName = "GVM Test01 Triangle",
-                                        .preferredGraphicsBackend = GVM::RHI::GraphicsBackend::Vulkan,
+                                        .preferredGraphicsBackend = defaultSampleGraphicsBackend(),
                                     })
         , mImpl(eastl::make_unique<Impl>())
     {

@@ -1,10 +1,13 @@
 #pragma once
 
+#include <CodeGen/ShaderCompilerService.hpp>
 #include <CodeGen/UGLIR/UGLIRCore.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 namespace UGLC::CodeGen::UGLIR
 {
@@ -21,6 +24,12 @@ namespace UGLC::CodeGen::UGLIR
     /** Returns the stable dump spelling for one scalar lane category. */
     const char *toString(ScalarKind kind);
 
+    /** Maps a UGLIR shader stage to the public shader artifact stage enum. */
+    UGLC::CodeGen::ShaderStageKind toShaderStageKind(ShaderStage stage) noexcept;
+
+    /** Returns the runtime entry-point name for a UGLIR entry kind. */
+    const char *entryPointNameForEntryKind(ShaderEntryKind entryKind) noexcept;
+
     /** Returns the stable dump spelling for one builtin shader ABI semantic category. */
     const char *toString(BuiltinSemanticKind kind);
 
@@ -35,9 +44,6 @@ namespace UGLC::CodeGen::UGLIR
 
     /** Returns the stable dump spelling for one texture format value. */
     const char *toString(TextureFormat format);
-
-    /** Parses a public UGL texture dimension token into a backend-neutral enum. */
-    TextureDimension textureDimensionFromToken(const std::string &token);
 
     /** Parses a public UGL texture format token into a backend-neutral enum. */
     TextureFormat textureFormatFromToken(const std::string &token);
@@ -81,24 +87,76 @@ namespace UGLC::CodeGen::UGLIR
     /** Describes a registered scalar, vector, or matrix type without parsing source spelling aliases. */
     std::optional<ValueTypeDescription> describeRegisteredValueType(const Module &module, const std::string &typeName);
 
-    /** Rewrites builtin scalar alias type references in a module to canonical UGLIR type names. */
-    void normalizeBuiltinTypeReferences(Module &module);
+    /** Stores std430-compatible storage buffer layout metrics for one UGLIR type. */
+    struct StorageLayoutInfo
+    {
+        uint32_t alignment = 1u;
+        uint32_t byteSize = 0u;
+        uint32_t arrayStride = 0u;
+    };
 
-    /** Returns true when the supplied type is a scalar or vector value type. */
-    bool isScalarOrVectorType(const Module &module, const std::string &typeName);
+    /** Stores decoded header components of one UGLIR For statement. */
+    struct DecodedForStatement
+    {
+        size_t initCount = 0u;
+        const Expression *condition = nullptr;
+        const Expression *increment = nullptr;
+    };
 
-    /** Returns the lane count for a scalar or vector value type, or one for unknown types. */
-    uint32_t vectorWidth(const Module &module, const std::string &typeName);
+    /** Computes storage-buffer alignment, byte size, and array stride with optional memoization. */
+    StorageLayoutInfo computeStorageLayout(const Module &module,
+                                           const std::string &typeName,
+                                           std::unordered_map<std::string, StorageLayoutInfo> *cache = nullptr);
 
-    /** Returns the scalar lane category for a scalar or vector type, or None for unknown types. */
-    ScalarKind scalarKind(const Module &module, const std::string &typeName);
+    /** Decodes explicit init/condition/increment slots from a lowered For statement. */
+    DecodedForStatement decodeForStatement(const Statement &statement) noexcept;
 
-    /** Returns the compact backend-neutral value spelling for a scalar or vector type. */
-    std::string canonicalValueTypeName(const Module &module, const std::string &typeName);
+    /** Visits an expression and all descendant operands in pre-order. */
+    template <typename Visitor>
+    void forEachExpression(const Expression &expression, Visitor &&visitor)
+    {
+        visitor(expression);
+        for (const Expression &operand : expression.operands)
+        {
+            forEachExpression(operand, visitor);
+        }
+    }
 
-    /** Returns the byte size for one scalar/vector/matrix value type when it is known. */
-    uint32_t byteSize(const Module &module, const std::string &typeName);
+    /** Visits every statement in a statement list and all nested control-flow subtrees in pre-order. */
+    template <typename Visitor>
+    void forEachStatement(const std::vector<Statement> &statements, Visitor &&visitor)
+    {
+        for (const Statement &statement : statements)
+        {
+            visitor(statement);
+            forEachStatement(statement.children, visitor);
+            forEachStatement(statement.elseChildren, visitor);
+            for (const SwitchCase &switchCase : statement.switchCases)
+            {
+                forEachStatement(switchCase.body, visitor);
+            }
+        }
+    }
 
-    /** Returns the ABI alignment for one scalar/vector/matrix value type when it is known. */
-    uint32_t alignment(const Module &module, const std::string &typeName);
+    /** Visits every expression contained in a statement list and its nested subtrees in pre-order. */
+    template <typename Visitor>
+    void forEachStatementExpression(const std::vector<Statement> &statements, Visitor &&visitor, bool includeSwitchLabels = false)
+    {
+        forEachStatement(statements, [&](const Statement &statement) {
+            for (const Expression &expression : statement.expressions)
+            {
+                forEachExpression(expression, visitor);
+            }
+            if (includeSwitchLabels)
+            {
+                for (const SwitchCase &switchCase : statement.switchCases)
+                {
+                    for (const Expression &label : switchCase.labels)
+                    {
+                        forEachExpression(label, visitor);
+                    }
+                }
+            }
+        });
+    }
 } // namespace UGLC::CodeGen::UGLIR

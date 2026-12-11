@@ -434,6 +434,7 @@ function createFixturePlan(testCase, profile, caseDir) {
           ...(profile.uglcIncludeDirs ?? []).flatMap((includeDir) => ['-I', includeDir]),
           ...(testCase.extraIncludeDirs ?? []).flatMap((includeDir) => ['-I', includeDir]),
           '-I', testCase.uglHeadersDir,
+          ...(testCase.skipDebugArtifacts ? [] : ['--dump-debug-artifacts']),
           ...(testCase.uglcArgs ?? []),
           '-o', generatedDir
         ],
@@ -452,64 +453,6 @@ function createFixturePlan(testCase, profile, caseDir) {
         }
       },
       ...hostCompileSteps
-    ]
-  };
-}
-
-function createShadowFixturePlan(testCase, profile, caseDir) {
-  const generatedDir = path.join(caseDir, 'generated');
-  const legacyGeneratedDir = path.join(generatedDir, 'legacy');
-  const experimentalGeneratedDir = path.join(generatedDir, 'uglir');
-  const commonArgs = [
-    '-s', testCase.absoluteSourcePath,
-    '--dsl-dir', path.dirname(testCase.absoluteSourcePath),
-    ...(profile.clangResourceDir ? ['--resource-dir', profile.clangResourceDir] : []),
-    '-I', path.dirname(testCase.absoluteSourcePath),
-    ...(profile.uglcIncludeDirs ?? []).flatMap((includeDir) => ['-I', includeDir]),
-    ...(testCase.extraIncludeDirs ?? []).flatMap((includeDir) => ['-I', includeDir]),
-    '-I', testCase.uglHeadersDir
-  ];
-
-  return {
-    artifactRoot: generatedDir,
-    previewFiles: ['legacy/generate_result.hpp', 'uglir/generate_result.hpp'],
-    steps: [
-      {
-        id: 'uglc-legacy',
-        title: 'Run legacy UGLC on DSL fixture',
-        command: profile.uglcExecutable,
-        args: [
-          ...commonArgs,
-          '--shader-pipeline=legacy',
-          '-o', legacyGeneratedDir
-        ],
-        cwd: sourceDir,
-        env: createUglcRuntimeEnv(profile),
-        expectedExitCode: 0,
-        timeoutMs: testCase.timeoutMs,
-        sanitizeArtifacts: true,
-        prepare: async () => {
-          await ensureDirectory(legacyGeneratedDir);
-        }
-      },
-      {
-        id: 'uglc-experimental',
-        title: 'Run UGLIR UGLC on DSL fixture',
-        command: profile.uglcExecutable,
-        args: [
-          ...commonArgs,
-          '--shader-pipeline=uglir',
-          '-o', experimentalGeneratedDir
-        ],
-        cwd: sourceDir,
-        env: createUglcRuntimeEnv(profile),
-        expectedExitCode: 0,
-        timeoutMs: testCase.timeoutMs,
-        sanitizeArtifacts: true,
-        prepare: async () => {
-          await ensureDirectory(experimentalGeneratedDir);
-        }
-      }
     ]
   };
 }
@@ -536,6 +479,7 @@ function createHarnessPlan(testCase, profile, caseDir) {
         args: [
           '-std=c++20',
           '-DLLVM_DISABLE_ABI_BREAKING_CHECKS_ENFORCING=1',
+          ...(process.platform === 'win32' ? ['-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH'] : []),
           ...includeArgs,
           testCase.absoluteSourcePath,
           ...(testCase.extraSourcesAbsolutePaths ?? []),
@@ -566,9 +510,6 @@ function createHarnessPlan(testCase, profile, caseDir) {
 function createCasePlan(testCase, profile, caseDir) {
   if (testCase.kind === 'uglc-fixture') {
     return createFixturePlan(testCase, profile, caseDir);
-  }
-  if (testCase.kind === 'uglc-shadow-fixture') {
-    return createShadowFixturePlan(testCase, profile, caseDir);
   }
   if (testCase.kind === 'host-harness') {
     return createHarnessPlan(testCase, profile, caseDir);
@@ -1388,6 +1329,18 @@ async function runSuite(options) {
   activeOutput.checkBudget();
 
   const reportPath = path.join(runDir, 'index.html');
+  if (evidenceError) {
+    console.error(`UGLC runner evidence error: ${redactor.redact(evidenceError)}`);
+  }
+  if (totals.fail > 0) {
+    console.error(`UGLC suite failed (${totals.pass} passed, ${totals.fail} failed, ${totals.skip} skipped):`);
+    for (const record of caseRecords.filter((entry) => entry.status === 'fail')) {
+      console.error(`  FAIL ${record.id}:`);
+      for (const check of record.checks.filter((item) => !item.passed)) {
+        console.error(`    - ${check.description}: ${redactor.redact(check.details ?? '')}`);
+      }
+    }
+  }
   console.log(`Run report JSON: ${redactor.redact(path.join(runDir, 'summary.json'))}`);
   console.log(`Run report HTML: ${redactor.redact(reportPath)}`);
   if (shouldOpenReport) {

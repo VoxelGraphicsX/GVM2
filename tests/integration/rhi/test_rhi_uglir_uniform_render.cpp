@@ -91,7 +91,7 @@ namespace
         EXPECT_NEAR(static_cast<int>(readback[centerPixel + 2u]), 191, 2);
         EXPECT_EQ(readback[centerPixel + 3u], 255u);
 
-        device->freeTexture(renderTarget);
-        device->freeBuffer(paramsBuffer);
+        renderTarget.reset();
+        paramsBuffer.reset();
     }
 } // namespace

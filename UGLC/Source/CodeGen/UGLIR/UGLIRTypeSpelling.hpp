@@ -5,7 +5,6 @@
 #include <CodeGen/UGLIR/UGLIRTypeUtils.hpp>
 #include <CodeGen/TextureMemberCallUtils.hpp>
 #include <CodeGen/RenderSetMemberCallUtils.hpp>
-#include <CodeGen/IntegerConstantExpressionUtils.hpp>
 #include <CodeGen/PixelLocalFieldAnalysis.hpp>
 #include <CodeGen/UGLC.Constants.hpp>
 
@@ -51,14 +50,10 @@ namespace UGLC::CodeGen::UGLIR
         const char *describeEntryKindForDiagnostic(ShaderEntryKind entryKind);
         /** Returns the source spelling used in diagnostics for fragment-kill intrinsics. */
         const char *getFragmentKillIntrinsicDiagnosticName(IntrinsicCallKind intrinsicCallKind);
-        /** Returns the stable builtin stem encoded in a lowered UGL call name. */
-        std::string makeUGLIntrinsicStem(const std::string &functionName);
         /** Converts a public texture DSL method name into a structured UGLIR intrinsic tag. */
         IntrinsicCallKind classifyTextureIntrinsicCallKind(const std::string &methodName);
         /** Returns the structured intrinsic tag for a lowered call name when one is known. */
         IntrinsicCallKind classifyCallIntrinsicCallKind(const std::string &functionName);
-        /** Returns an initializer expression with syntactic wrappers removed for framebuffer default-initializer checks. */
-        const clang::Expr *stripDefaultInitializerWrappers(const clang::Expr *expr);
         /** Returns true when an initializer only contains compiler-expanded default construction for a framebuffer record. */
         bool isOmissibleFramebufferDefaultInitializer(const clang::Expr *expr);
         /** Returns the record definition when Clang has one available. */
@@ -69,22 +64,16 @@ namespace UGLC::CodeGen::UGLIR
         std::vector<const clang::FieldDecl *> collectRecordFields(const clang::CXXRecordDecl *recordDecl);
         /** Returns true when a record instance carries no shader-visible state and can be omitted from helper calls. */
         bool isStatelessRecordType(clang::QualType type);
-        /** Returns true when a string starts with the requested prefix. */
-        bool startsWith(const std::string &value, const std::string &prefix);
         /** Returns true when a string contains the requested path fragment. */
         bool containsPathFragment(const std::string &value, const std::string &fragment);
         /** Returns a copy of the string with leading and trailing whitespace removed. */
         std::string trimCopy(const std::string &input);
-        /** Returns true when an annotation spells the requested function-style attribute. */
-        bool isFunctionStyleAttributeName(const std::string &rawAttribute, const std::string &attributeName);
-        /** Splits a function-style annotation argument list into trimmed parameter strings. */
-        std::vector<std::string> splitAttributeParameters(const std::string &rawAttribute);
         /** Returns all clang annotate strings attached to a declaration. */
         std::vector<std::string> getAnnotationStrings(const clang::Decl *decl);
         /** Returns true when a raw annotation is exactly an indexed attribute such as Slot0. */
-        bool isExactIndexedAttribute(const std::string &rawAttribute, const std::string &attributeName);
+        bool isExactIndexedAttribute(std::string_view rawAttribute, std::string_view attributeName);
         /** Returns the integer suffix from an exact indexed attribute or -1 when it is not present. */
-        int getIndexedAttributeNumber(const std::string &rawAttribute, const std::string &attributeName);
+        int getIndexedAttributeNumber(std::string_view rawAttribute, std::string_view attributeName);
         /** Returns a compact type spelling by stripping common C++ elaboration prefixes. */
         std::string stripElaboratedPrefix(std::string name);
         /** Returns a stable type spelling suitable for UGLIR names and diagnostics. */
@@ -106,18 +95,8 @@ namespace UGLC::CodeGen::UGLIR
         };
         /** Returns true when a type spelling names a supported compact UGL matrix alias. */
         bool parseMatrixAlias(const std::string &name, ParsedMatrixAlias &result);
-        /** Splits a simple template argument list while preserving nested template arguments. */
-        std::vector<std::string> splitTemplateArgumentList(const std::string &argumentText);
-        /** Returns the scalar category represented by a public UGL scalar template argument spelling. */
-        ScalarKind scalarKindFromUGLTemplateScalarSpelling(std::string scalarName);
-        /** Returns the UGLIR scalar element spelling for a parsed compact shader scalar kind. */
-        std::string parsedScalarIRTypeName(ScalarKind kind);
-        /** Returns the compact public scalar alias spelling for a parsed compact shader scalar kind. */
-        std::string parsedScalarAliasName(ScalarKind kind);
         /** Returns true when a type spelling names a supported UGL Matrix<T, R, C> specialization. */
         bool parseMatrixTemplateSpelling(const std::string &name, ParsedMatrixAlias &result);
-        /** Returns the UGLIR type record with the requested name when it is already present in a module. */
-        const Type *findLoweredTypeByName(const Module &module, const std::string &typeName);
         /** Returns true when a lowered expression type is the UGL workgroup-storage wrapper. */
         bool isWorkgroupWrapperTypeName(const Module &module, const std::string &typeName);
         /** Returns the bit width used for one scalar value category in UGLIR type metadata. */
@@ -153,8 +132,6 @@ namespace UGLC::CodeGen::UGLIR
         Expression makeBoolAndExpression(Expression lhs, Expression rhs, SourceLocation location);
         /** Creates a UGLIR expression statement that evaluates one expression. */
         Statement makeExpressionStatement(Expression expression);
-        /** Creates an explicit scalar conversion expression used by lowered internal index arithmetic. */
-        Expression makeScalarConvertExpression(Expression value, std::string targetType, ScalarKind targetScalarKind, SourceLocation location);
         /** Creates an explicit unsigned conversion expression for internal index arithmetic. */
         Expression makeUIntExpression(Expression value, SourceLocation location);
         /** Finds one reflected resource by its UGLIR resource name. */
@@ -164,6 +141,18 @@ namespace UGLC::CodeGen::UGLIR
                                                   uint32_t bindGroupIndex,
                                                   ResourceRole role,
                                                   std::optional<uint32_t> resourceIndex = std::nullopt);
+        /** Finds one reflected RenderSet resource matching the same owner (ownerParamPath in Args mode or bindGroupIndex in BindGroup mode). */
+        const ResourceBinding *findSiblingRenderSetResource(const Module &module,
+                                                            const ResourceBinding &anchor,
+                                                            ResourceRole role,
+                                                            std::optional<uint32_t> resourceIndex = std::nullopt);
+        /** Finds one reflected RenderSet resource owned by an Args RenderSetView parameter path. */
+        const ResourceBinding *findResourceByOwnerAndRole(const Module &module,
+                                                          const std::string &ownerParamPath,
+                                                          ResourceRole role,
+                                                          std::optional<uint32_t> resourceIndex = std::nullopt);
+        /** Returns the Args RenderSetView ownerParamPath referenced by an erased resource selector expression, if any. */
+        std::optional<std::string> findSelectedOwnerPath(const Module &module, const Expression &expression);
         /** Returns the first payload operand after an optional resource selector operand. */
         size_t erasedResourcePayloadOffset(const Expression &expression);
         /** Returns the reflected resource named by an erased resource selector expression. */
@@ -195,18 +184,16 @@ namespace UGLC::CodeGen::UGLIR
             uint32_t rows = 0;
             uint32_t columns = 0;
         };
-        /** Returns a scalar category from the scalar token embedded in a lowered UGL template specialization name. */
-        ScalarKind scalarKindFromEncodedUGLTemplateToken(std::string token);
         /** Decodes a UGL Vector specialization name produced by the local stable-name utilities. */
         std::optional<EncodedUGLVectorSpecialization> parseEncodedUGLVectorSpecialization(const std::string &canonicalName);
         /** Decodes a UGL Matrix specialization name produced by the local stable-name utilities. */
         std::optional<EncodedUGLMatrixSpecialization> parseEncodedUGLMatrixSpecialization(const std::string &canonicalName);
-        /** Maps a framebuffer attachment format token to the DSL payload type carried by UGL::TextureFormat. */
-        std::string makeFramebufferTextureFormatValueTypeName(const std::string &textureFormat);
         /** Returns true when a canonical type name is a Phase-3 bind-group handle. */
         bool isBindGroupHandleName(const std::string &canonicalName);
         /** Returns true when a canonical type name is a render-set handle. */
         bool isRenderSetHandleName(const std::string &canonicalName);
+        /** Returns true when a canonical type name is an immutable render-set view handle. */
+        bool isRenderSetViewHandleName(const std::string &canonicalName);
         /** Returns true when a canonical type name is a Phase-3 supported buffer wrapper. */
         bool isSupportedBufferResourceName(const std::string &canonicalName);
         /** Returns true when a canonical type name is a sampled texture wrapper supported by Phase 8. */
@@ -258,6 +245,6 @@ namespace UGLC::CodeGen::UGLIR
         /** Returns true when functionDecl is a non-null function declared in user DSL source. */
         bool isUserAuthoredFunction(const clang::SourceManager &sourceManager, const clang::FunctionDecl *functionDecl);
         /** Returns true when decl's definition derives, directly or transitively, from the UGL base class with the given qualified name. */
-        bool isDerivedFromUGLBase(const clang::SourceManager &sourceManager, const clang::CXXRecordDecl *decl, const std::string &baseName);
+        bool isDerivedFromUGLBase(const clang::SourceManager &sourceManager, const clang::CXXRecordDecl *decl, std::string_view baseName);
     } // namespace TypeSpelling
 } // namespace UGLC::CodeGen::UGLIR

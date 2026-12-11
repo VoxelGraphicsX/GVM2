@@ -27,6 +27,7 @@ namespace UGLC::CodeGen
         UGLIR::AccessMode accessMode = UGLIR::AccessMode::Read;
         UGLIR::TextureDimension textureDimension = UGLIR::TextureDimension::None;
         UGLIR::TextureFormat textureFormat = UGLIR::TextureFormat::Unknown;
+        bool isRenderSetView = false;
         std::vector<ConstructorArgumentField> fields;
         UGLIR::SourceLocation sourceLocation;
     };

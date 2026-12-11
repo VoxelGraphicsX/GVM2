@@ -1,11 +1,10 @@
 #include "VKDeviceCapabilities.hpp"
 
 #include "VKDevice.hpp"
+#include "VKDiagnostics.hpp"
 #include "VKEnumUtils.hpp"
-#include "VKLogging.hpp"
 
 #include <GVMRHI/GVMLogging.hpp>
-
 #include <cstring>
 
 #if defined(__APPLE__)
@@ -17,60 +16,48 @@ namespace GVM::RHI::Vulkan
     namespace
     {
         constexpr eastl::string_view DeviceLogCategory = "gvmrhi.vulkan.device";
-
 #if defined(__APPLE__) && TARGET_OS_OSX
         // VK_DRIVER_ID_MESA_KOSMICKRISP was assigned after the pinned Vulkan 1.3.280 headers.
         constexpr vk::DriverId KosmicKrispDriverId = static_cast<vk::DriverId>(28);
 #endif
 
+        /** Returns a preference score ordering discrete > integrated > virtual > CPU physical devices. */
         uint32_t scorePhysicalDeviceType(vk::PhysicalDeviceType type)
         {
             switch (type)
             {
-            case vk::PhysicalDeviceType::eDiscreteGpu: return 500;
-            case vk::PhysicalDeviceType::eIntegratedGpu: return 400;
-            case vk::PhysicalDeviceType::eVirtualGpu: return 300;
-            case vk::PhysicalDeviceType::eCpu: return 200;
-            default: return 100;
+            case vk::PhysicalDeviceType::eDiscreteGpu: return 500u;
+            case vk::PhysicalDeviceType::eIntegratedGpu: return 400u;
+            case vk::PhysicalDeviceType::eVirtualGpu: return 300u;
+            case vk::PhysicalDeviceType::eCpu: return 200u;
+            default: return 100u;
             }
         }
 
         /** Infers whether Vulkan device-local memory is also CPU-visible for the selected physical device. */
         DeviceMemoryProperties queryDeviceMemoryProperties(vk::PhysicalDevice physicalDevice)
         {
-            const vk::PhysicalDeviceMemoryProperties nativeProperties = physicalDevice.getMemoryProperties();
-            bool hasDeviceLocalHostVisibleMemory = false;
-            bool hasDeviceLocalHostInvisibleMemory = false;
-            for (uint32_t memoryTypeIndex = 0u; memoryTypeIndex < nativeProperties.memoryTypeCount; ++memoryTypeIndex)
+            const vk::PhysicalDeviceMemoryProperties props = physicalDevice.getMemoryProperties();
+            bool hasHostVisible = false;
+            bool hasHostInvisible = false;
+            for (uint32_t i = 0u; i < props.memoryTypeCount; ++i)
             {
-                const vk::MemoryPropertyFlags flags = nativeProperties.memoryTypes[memoryTypeIndex].propertyFlags;
+                const vk::MemoryPropertyFlags flags = props.memoryTypes[i].propertyFlags;
                 if ((flags & vk::MemoryPropertyFlagBits::eDeviceLocal) == vk::MemoryPropertyFlags{})
                 {
                     continue;
                 }
-                if ((flags & vk::MemoryPropertyFlagBits::eHostVisible) != vk::MemoryPropertyFlags{})
-                {
-                    hasDeviceLocalHostVisibleMemory = true;
-                }
-                else
-                {
-                    hasDeviceLocalHostInvisibleMemory = true;
-                }
+                ((flags & vk::MemoryPropertyFlagBits::eHostVisible) != vk::MemoryPropertyFlags{} ? hasHostVisible : hasHostInvisible) = true;
             }
-
-            DeviceMemoryProperties result = {};
-            result.unifiedMemory =
-                hasDeviceLocalHostVisibleMemory && !hasDeviceLocalHostInvisibleMemory
-                    ? True
-                    : False;
-            return result;
+            return DeviceMemoryProperties{(hasHostVisible && !hasHostInvisible) ? True : False};
         }
 
+        /** Returns true when extensions contains extensionName. */
         bool hasDeviceExtension(const eastl::vector<vk::ExtensionProperties> &extensions, const char *extensionName)
         {
-            for (const vk::ExtensionProperties &extension : extensions)
+            for (const vk::ExtensionProperties &ext : extensions)
             {
-                if (strcmp(extension.extensionName, extensionName) == 0)
+                if (std::strcmp(ext.extensionName, extensionName) == 0)
                 {
                     return true;
                 }
@@ -78,88 +65,65 @@ namespace GVM::RHI::Vulkan
             return false;
         }
 
-        bool supportsRequiredSampledImageDescriptorIndexing(const vk::PhysicalDeviceVulkan12Features &features)
-        {
-            return features.descriptorIndexing != VK_FALSE &&
-                features.shaderSampledImageArrayNonUniformIndexing != VK_FALSE &&
-                features.runtimeDescriptorArray != VK_FALSE;
-        }
-
+        /** Queries core Vulkan 1.2/1.3 and extension feature support for one candidate physical device. */
         VulkanCapabilitySurvey queryVulkanCapabilitySurvey(
-            vk::PhysicalDevice physicalDevice,
-            const eastl::vector<vk::ExtensionProperties> &availableExtensions)
+            vk::PhysicalDevice physicalDevice, const eastl::vector<vk::ExtensionProperties> &availableExtensions)
         {
-            VulkanCapabilitySurvey survey = {};
-            vk::PhysicalDeviceVulkan12Features supportedVulkan12Features = {};
-            vk::PhysicalDeviceVulkan13Features supportedVulkan13Features = {};
-            vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR supportedBarycentricFeatures = {};
-            vk::PhysicalDeviceRobustness2FeaturesEXT supportedRobustness2Features = {};
-            vk::PhysicalDeviceFeatures2 supportedFeatures2 = {};
-            supportedVulkan12Features.pNext = &supportedVulkan13Features;
-            supportedVulkan13Features.pNext = &survey.storage16BitFeatures;
-            survey.storage16BitFeatures.pNext = &supportedBarycentricFeatures;
-            supportedBarycentricFeatures.pNext = &supportedRobustness2Features;
-            supportedFeatures2.pNext = &supportedVulkan12Features;
-            physicalDevice.getFeatures2(&supportedFeatures2);
-            survey.storage16BitFeatures.pNext = nullptr;
-            survey.supportsSeparateDepthStencilLayouts = supportedVulkan12Features.separateDepthStencilLayouts != VK_FALSE;
-            survey.supportsRequiredVulkan13Features =
-                supportedVulkan12Features.bufferDeviceAddress &&
-                supportedVulkan13Features.synchronization2 &&
-                supportedVulkan12Features.timelineSemaphore &&
-                supportedVulkan12Features.separateDepthStencilLayouts &&
-                supportedVulkan12Features.descriptorBindingSampledImageUpdateAfterBind &&
-                supportedVulkan12Features.descriptorBindingStorageBufferUpdateAfterBind &&
-                supportedVulkan12Features.descriptorBindingPartiallyBound;
+            VulkanCapabilitySurvey s = {};
+            vk::PhysicalDeviceVulkan12Features vk12 = {};
+            vk::PhysicalDeviceVulkan13Features vk13 = {};
+            vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR barycentric = {};
+            vk::PhysicalDeviceRobustness2FeaturesEXT robustness2 = {};
+            vk::PhysicalDeviceFeatures2 features2 = {};
+            vk12.pNext = &vk13;
+            vk13.pNext = &s.storage16BitFeatures;
+            s.storage16BitFeatures.pNext = &barycentric;
+            barycentric.pNext = &robustness2;
+            features2.pNext = &vk12;
+            physicalDevice.getFeatures2(&features2);
+            s.storage16BitFeatures.pNext = nullptr;
 
-            vk::PhysicalDeviceVulkan12Properties indexingProperties = {};
-            vk::PhysicalDeviceProperties2 properties2 = {};
-            properties2.pNext = &indexingProperties;
-            physicalDevice.getProperties2(&properties2);
-            const vk::PhysicalDeviceProperties &properties = properties2.properties;
-            survey.indexingProperties = indexingProperties;
-            survey.indexingProperties.pNext = nullptr;
-            survey.supportsStorageImageArrayDynamicIndexing = supportedFeatures2.features.shaderStorageImageArrayDynamicIndexing;
-            survey.supportsStorageImageArrayNonUniformIndexing = supportedVulkan12Features.shaderStorageImageArrayNonUniformIndexing;
-            survey.supportsStorageImageUpdateAfterBind = supportedVulkan12Features.descriptorBindingStorageImageUpdateAfterBind;
-            const bool supportsRobustUpdateAfterBind = indexingProperties.robustBufferAccessUpdateAfterBind != VK_FALSE;
-            survey.supportsRobustBufferAccess = supportedFeatures2.features.robustBufferAccess != VK_FALSE;
-            // Keep the existing buffer-robustness contract when enabling update-after-bind.
-            survey.supportsRequiredVulkan13Features &= !survey.supportsRobustBufferAccess || supportsRobustUpdateAfterBind;
-            survey.supportsRobustBufferAccess2 =
-                supportsRobustUpdateAfterBind && hasDeviceExtension(availableExtensions, Robustness2ExtensionName) &&
-                supportedRobustness2Features.robustBufferAccess2 != VK_FALSE;
-            survey.supportsSamplerAnisotropy = supportedFeatures2.features.samplerAnisotropy != VK_FALSE;
-            survey.supportsIndependentBlend = supportedFeatures2.features.independentBlend != VK_FALSE;
-            survey.supportsStorageImageExtendedFormats = supportedFeatures2.features.shaderStorageImageExtendedFormats != VK_FALSE;
-            survey.supportsImageGatherExtended = supportedFeatures2.features.shaderImageGatherExtended != VK_FALSE;
-            survey.supportsMultiDrawIndirect = supportedFeatures2.features.multiDrawIndirect != VK_FALSE;
-            survey.supportsDrawIndirectCount = supportedVulkan12Features.drawIndirectCount != VK_FALSE;
-            survey.supportsDrawIndirectFirstInstance = supportedFeatures2.features.drawIndirectFirstInstance != VK_FALSE;
-            survey.supportsShaderClipDistance = supportedFeatures2.features.shaderClipDistance != VK_FALSE;
-            survey.supportsVertexPipelineStoresAndAtomics = supportedFeatures2.features.vertexPipelineStoresAndAtomics != VK_FALSE;
-            survey.supportsFragmentStoresAndAtomics = supportedFeatures2.features.fragmentStoresAndAtomics != VK_FALSE;
-            survey.supportsTessellationShaderFeature = supportedFeatures2.features.tessellationShader != VK_FALSE;
-            survey.supportsFragmentShaderBarycentric =
-                hasDeviceExtension(availableExtensions, FragmentShaderBarycentricExtensionName) &&
-                supportedBarycentricFeatures.fragmentShaderBarycentric != VK_FALSE;
-            survey.maxSamplerAnisotropy = properties.limits.maxSamplerAnisotropy;
+            vk::PhysicalDeviceVulkan12Properties indexingProps = {};
+            vk::PhysicalDeviceProperties2 props2 = {};
+            props2.pNext = &indexingProps;
+            physicalDevice.getProperties2(&props2);
+            s.indexingProperties = indexingProps;
+            s.indexingProperties.pNext = nullptr;
 
-            if (supportedFeatures2.features.shaderSampledImageArrayDynamicIndexing != VK_FALSE)
+            const auto &core = features2.features;
+            const bool robustUab = indexingProps.robustBufferAccessUpdateAfterBind != VK_FALSE;
+            s.supportsSeparateDepthStencilLayouts = vk12.separateDepthStencilLayouts != VK_FALSE;
+            s.supportsRobustBufferAccess = robustUab && core.robustBufferAccess != VK_FALSE;
+            s.supportsRequiredVulkan13Features =
+                vk12.bufferDeviceAddress && vk13.synchronization2 && vk12.timelineSemaphore && vk12.separateDepthStencilLayouts &&
+                vk12.descriptorBindingSampledImageUpdateAfterBind && vk12.descriptorBindingStorageBufferUpdateAfterBind &&
+                vk12.descriptorBindingPartiallyBound;
+            s.supportsRobustBufferAccess2 = robustUab && hasDeviceExtension(availableExtensions, Robustness2ExtensionName) && robustness2.robustBufferAccess2 != VK_FALSE;
+            s.supportsStorageImageArrayDynamicIndexing = core.shaderStorageImageArrayDynamicIndexing;
+            s.supportsStorageImageArrayNonUniformIndexing = vk12.shaderStorageImageArrayNonUniformIndexing;
+            s.supportsStorageImageUpdateAfterBind = vk12.descriptorBindingStorageImageUpdateAfterBind;
+            s.supportsSamplerAnisotropy = core.samplerAnisotropy != VK_FALSE;
+            s.supportsIndependentBlend = core.independentBlend != VK_FALSE;
+            s.supportsStorageImageExtendedFormats = core.shaderStorageImageExtendedFormats != VK_FALSE;
+            s.supportsImageGatherExtended = core.shaderImageGatherExtended != VK_FALSE;
+            s.supportsMultiDrawIndirect = core.multiDrawIndirect != VK_FALSE;
+            s.supportsDrawIndirectCount = vk12.drawIndirectCount != VK_FALSE;
+            s.supportsDrawIndirectFirstInstance = core.drawIndirectFirstInstance != VK_FALSE;
+            s.supportsShaderClipDistance = core.shaderClipDistance != VK_FALSE;
+            s.supportsVertexPipelineStoresAndAtomics = core.vertexPipelineStoresAndAtomics != VK_FALSE;
+            s.supportsFragmentStoresAndAtomics = core.fragmentStoresAndAtomics != VK_FALSE;
+            s.supportsTessellationShaderFeature = core.tessellationShader != VK_FALSE;
+            s.supportsFragmentShaderBarycentric = hasDeviceExtension(availableExtensions, FragmentShaderBarycentricExtensionName) && barycentric.fragmentShaderBarycentric != VK_FALSE;
+            s.maxSamplerAnisotropy = props2.properties.limits.maxSamplerAnisotropy;
+            s.supportsRequiredSampledImageDescriptorIndexing =
+                core.shaderSampledImageArrayDynamicIndexing != VK_FALSE && vk12.descriptorIndexing != VK_FALSE &&
+                vk12.shaderSampledImageArrayNonUniformIndexing != VK_FALSE && vk12.runtimeDescriptorArray != VK_FALSE;
+            if (s.supportsRequiredSampledImageDescriptorIndexing)
             {
-                if (supportsRequiredSampledImageDescriptorIndexing(supportedVulkan12Features))
-                {
-                    survey.supportsRequiredSampledImageDescriptorIndexing = true;
-                }
+                s.supportsShaderFloat16 = vk12.shaderFloat16 != VK_FALSE;
+                s.supportsShaderSubgroupExtendedTypes = vk12.shaderSubgroupExtendedTypes != VK_FALSE;
             }
-
-            if (survey.supportsRequiredSampledImageDescriptorIndexing)
-            {
-                survey.supportsShaderFloat16 = supportedVulkan12Features.shaderFloat16 != VK_FALSE;
-                survey.supportsShaderSubgroupExtendedTypes = supportedVulkan12Features.shaderSubgroupExtendedTypes != VK_FALSE;
-            }
-
-            return survey;
+            return s;
         }
     } // namespace
 
@@ -175,199 +139,122 @@ namespace GVM::RHI::Vulkan
         }
     }
 
-    const char *descriptorIndexingPathName(const VulkanCapabilitySurvey &survey)
-    {
-        return survey.supportsRequiredSampledImageDescriptorIndexing ? "core" : "unavailable";
-    }
-
-    const char *shaderFloat16PathName(const VulkanCapabilitySurvey &survey)
-    {
-        return survey.supportsShaderFloat16 ? "core" : "unavailable";
-    }
+    const char *descriptorIndexingPathName(const VulkanCapabilitySurvey &survey) { return survey.supportsRequiredSampledImageDescriptorIndexing ? "core" : "unavailable"; }
+    const char *shaderFloat16PathName(const VulkanCapabilitySurvey &survey) { return survey.supportsShaderFloat16 ? "core" : "unavailable"; }
+    bool VKDeviceCapabilities::hasSelectedDeviceExtension(const char *extensionName) const { return hasDeviceExtension(mSelectedDeviceExtensions, extensionName); }
 
     eastl::string joinDeviceExtensionNames(const eastl::vector<const char *> &extensions)
     {
         eastl::string text;
-        for (size_t index = 0; index < extensions.size(); ++index)
+        for (size_t i = 0u; i < extensions.size(); ++i)
         {
-            if (index != 0u)
+            if (i != 0u)
             {
                 text += ",";
             }
-            text += extensions[index];
+            text += extensions[i];
         }
         return text;
     }
 
-    bool VKDeviceCapabilities::hasSelectedDeviceExtension(const char *extensionName) const
-    {
-        return hasDeviceExtension(mSelectedDeviceExtensions, extensionName);
-    }
-
     void VKDeviceCapabilities::init(vk::Instance instance, VKDevice *logSubject)
     {
-        const eastl::vector<vk::PhysicalDevice> physicalDevices = toEastlVector(instance.enumeratePhysicalDevices());
-        if (physicalDevices.empty())
-        {
-            throw std::runtime_error("VKDevice::init could not find any Vulkan physical devices.");
-        }
-
-        uint32_t bestScore = 0;
+        const auto physicalDevices = toEastlVector(vkUnwrap(instance.enumeratePhysicalDevices(), "vkEnumeratePhysicalDevices"));
+        GVM_REQUIRE(!physicalDevices.empty(), "VKDevice::init could not find any Vulkan physical devices.");
+        uint32_t bestScore = 0u;
         bool foundDevice = false;
-        vk::PhysicalDeviceDriverProperties selectedDriverProperties = {};
-        for (const vk::PhysicalDevice &physicalDevice : physicalDevices)
+        vk::PhysicalDeviceDriverProperties selectedDriver = {};
+        for (const vk::PhysicalDevice &pd : physicalDevices)
         {
-            const vk::PhysicalDeviceProperties properties = physicalDevice.getProperties();
-            if (properties.apiVersion < VulkanApiVersion)
+            const vk::PhysicalDeviceProperties props = pd.getProperties();
+            if (props.apiVersion < VulkanApiVersion)
             {
-                GVMLogWarn(
-                    logSubject, DeviceLogCategory,
-                    "event=device_candidate_rejected name=\"{}\" reason=vulkan_api_version_too_old api_version={} required_api_version={}",
-                    properties.deviceName.data(),
-                    properties.apiVersion,
-                    VulkanApiVersion);
+                GVMLogWarn(logSubject, DeviceLogCategory, "event=device_candidate_rejected name=\"{}\" reason=vulkan_api_version_too_old api_version={} required_api_version={}",
+                    props.deviceName.data(), props.apiVersion, VulkanApiVersion);
                 continue;
             }
-            vk::PhysicalDeviceDriverProperties driverProperties = {};
-            vk::PhysicalDeviceProperties2 properties2 = {};
-            properties2.pNext = &driverProperties;
-            physicalDevice.getProperties2(&properties2);
+            vk::PhysicalDeviceDriverProperties driverProps = {};
+            vk::PhysicalDeviceProperties2 props2 = {};
+            props2.pNext = &driverProps;
+            pd.getProperties2(&props2);
 #if defined(__APPLE__) && TARGET_OS_OSX
-            if (driverProperties.driverID != KosmicKrispDriverId || properties.apiVersion < VK_MAKE_API_VERSION(0, 1, 4, 0))
+            if (driverProps.driverID != KosmicKrispDriverId || props.apiVersion < VK_MAKE_API_VERSION(0, 1, 4, 0))
             {
-                GVMLogInfo(
-                    logSubject, DeviceLogCategory,
-                    "event=device_candidate_rejected name=\"{}\" driver=\"{}\" api_version={} reason=macos_requires_kosmickrisp_vulkan_1_4",
-                    properties.deviceName.data(), driverProperties.driverName.data(), properties.apiVersion);
+                GVMLogInfo(logSubject, DeviceLogCategory, "event=device_candidate_rejected name=\"{}\" driver=\"{}\" api_version={} reason=macos_requires_kosmickrisp_vulkan_1_4",
+                    props.deviceName.data(), driverProps.driverName.data(), props.apiVersion);
                 continue;
             }
 #endif
-            eastl::vector<vk::ExtensionProperties> availableDeviceExtensions = toEastlVector(physicalDevice.enumerateDeviceExtensionProperties());
-            const VulkanCapabilitySurvey capabilitySurvey =
-                queryVulkanCapabilitySurvey(physicalDevice, availableDeviceExtensions);
-            GVMLogInfo(
-                logSubject, DeviceLogCategory,
+            auto availableExts = toEastlVector(vkUnwrap(pd.enumerateDeviceExtensionProperties(), "vkEnumerateDeviceExtensionProperties"));
+            const VulkanCapabilitySurvey survey = queryVulkanCapabilitySurvey(pd, availableExts);
+            GVMLogInfo(logSubject, DeviceLogCategory,
                 "event=device_candidate name=\"{}\" type={} api_version={} required_sampled_image_descriptor_indexing={} descriptor_indexing_path={} robust_buffer_access={} robust_buffer_access2={} sampler_anisotropy={} independent_blend={} multi_draw_indirect={} barycentric={} tessellation={} shader_float16={} shader_float16_path={}",
-                properties.deviceName.data(),
-                physicalDeviceTypeName(properties.deviceType),
-                properties.apiVersion,
-                capabilitySurvey.supportsRequiredSampledImageDescriptorIndexing,
-                descriptorIndexingPathName(capabilitySurvey),
-                capabilitySurvey.supportsRobustBufferAccess,
-                capabilitySurvey.supportsRobustBufferAccess2,
-                capabilitySurvey.supportsSamplerAnisotropy,
-                capabilitySurvey.supportsIndependentBlend,
-                capabilitySurvey.supportsMultiDrawIndirect,
-                capabilitySurvey.supportsFragmentShaderBarycentric,
-                capabilitySurvey.supportsTessellationShaderFeature,
-                capabilitySurvey.supportsShaderFloat16,
-                shaderFloat16PathName(capabilitySurvey));
-            if (!capabilitySurvey.supportsRequiredSampledImageDescriptorIndexing ||
-                !capabilitySurvey.supportsRequiredVulkan13Features)
+                props.deviceName.data(), physicalDeviceTypeName(props.deviceType), props.apiVersion,
+                survey.supportsRequiredSampledImageDescriptorIndexing, descriptorIndexingPathName(survey),
+                survey.supportsRobustBufferAccess, survey.supportsRobustBufferAccess2, survey.supportsSamplerAnisotropy,
+                survey.supportsIndependentBlend, survey.supportsMultiDrawIndirect, survey.supportsFragmentShaderBarycentric,
+                survey.supportsTessellationShaderFeature, survey.supportsShaderFloat16, shaderFloat16PathName(survey));
+            if (!survey.supportsRequiredSampledImageDescriptorIndexing || !survey.supportsRequiredVulkan13Features)
             {
                 continue;
             }
-
-            eastl::vector<vk::QueueFamilyProperties> queueFamilies = toEastlVector(physicalDevice.getQueueFamilyProperties());
-            for (uint32_t familyIndex = 0; familyIndex < queueFamilies.size(); ++familyIndex)
+            auto families = toEastlVector(pd.getQueueFamilyProperties());
+            for (uint32_t familyIndex = 0u; familyIndex < families.size(); ++familyIndex)
             {
-                if (!(queueFamilies[familyIndex].queueFlags & vk::QueueFlagBits::eGraphics) ||
-                    !(queueFamilies[familyIndex].queueFlags & vk::QueueFlagBits::eCompute))
+                if (!(families[familyIndex].queueFlags & vk::QueueFlagBits::eGraphics) || !(families[familyIndex].queueFlags & vk::QueueFlagBits::eCompute))
                 {
                     continue;
                 }
-
-                const uint32_t score = scorePhysicalDeviceType(properties.deviceType);
+                const uint32_t score = scorePhysicalDeviceType(props.deviceType);
                 if (!foundDevice || score > bestScore)
                 {
                     bestScore = score;
                     foundDevice = true;
-                    mPhysicalDevice = physicalDevice;
-                    mPhysicalDeviceProperties = properties;
-                    selectedDriverProperties = driverProperties;
-                    mQueueFamilyProperties = eastl::move(queueFamilies);
-                    mSurvey = capabilitySurvey;
-                    mSelectedDeviceExtensions = eastl::move(availableDeviceExtensions);
+                    mPhysicalDevice = pd;
+                    mPhysicalDeviceProperties = props;
+                    selectedDriver = driverProps;
+                    mQueueFamilyProperties = eastl::move(families);
+                    mSurvey = survey;
+                    mSelectedDeviceExtensions = eastl::move(availableExts);
                     mGraphicsQueueFamilyIndex = familyIndex;
                 }
                 break;
             }
         }
-
-        if (!foundDevice)
+        GVM_REQUIRE(foundDevice,
+            "VKDevice::init could not find a Vulkan device exposing the required descriptor indexing and Vulkan 1.3 features.");
+        for (size_t i = 1u; i < mTextureFormatProperties.size(); ++i)
         {
-            throw std::runtime_error(
-#if defined(__APPLE__) && TARGET_OS_OSX
-                "VKDevice::init requires a Vulkan 1.4 KosmicKrisp device on macOS "
-#else
-                "VKDevice::init could not find a Vulkan 1.3 graphics-capable device "
-#endif
-                "exposing the required core sampled-image descriptor indexing feature set "
-                "(descriptor indexing, sampled-image/storage-buffer update-after-bind, partially bound arrays, timeline semaphores, buffer device address, synchronization2, and compatible robust buffer access).");
-        }
-
-        for (size_t index = 1u; index < mTextureFormatProperties.size(); ++index)
-        {
-            mTextureFormatProperties[index] = mPhysicalDevice.getFormatProperties(translateTextureFormat(static_cast<TextureFormat>(index)));
+            const auto fmt = static_cast<TextureFormat>(i);
+            if (Private::hasStencilAspect(fmt))
+            {
+                continue;
+            }
+            mTextureFormatProperties[i] = mPhysicalDevice.getFormatProperties(translateTextureFormat(fmt));
         }
         mMemoryProperties = queryDeviceMemoryProperties(mPhysicalDevice);
-        const uint32_t selectedTimestampValidBits =
-            mGraphicsQueueFamilyIndex < mQueueFamilyProperties.size()
-                ? mQueueFamilyProperties[mGraphicsQueueFamilyIndex].timestampValidBits
-                : 0u;
-        mTimestampQuerySupport.supported = selectedTimestampValidBits != 0u ? True : False;
-        mTimestampQuerySupport.validBits = selectedTimestampValidBits;
-        mTimestampQuerySupport.tickPeriodNs = mPhysicalDeviceProperties.limits.timestampPeriod;
-        mTimestampQuerySupport.passTimestampWritesSupported = mTimestampQuerySupport.supported;
-        GVMLogInfo(
-            logSubject, DeviceLogCategory,
+        const uint32_t validBits = mGraphicsQueueFamilyIndex < mQueueFamilyProperties.size() ? mQueueFamilyProperties[mGraphicsQueueFamilyIndex].timestampValidBits : 0u;
+        const Bool tsSupported = validBits != 0u ? True : False;
+        mTimestampQuerySupport = {.supported = tsSupported, .validBits = validBits, .tickPeriodNs = mPhysicalDeviceProperties.limits.timestampPeriod, .passTimestampWritesSupported = tsSupported};
+        GVMLogInfo(logSubject, DeviceLogCategory,
             "event=device_selected name=\"{}\" driver=\"{}\" driver_info=\"{}\" driver_id={} type={} queue_family_index={} unified_memory={} timestamp_valid_bits={} timestamp_period_ns={} max_compute_workgroup_count={}x{}x{} max_compute_workgroup_invocations={}",
-            mPhysicalDeviceProperties.deviceName.data(),
-            selectedDriverProperties.driverName.data(),
-            selectedDriverProperties.driverInfo.data(),
-            static_cast<uint32_t>(selectedDriverProperties.driverID),
-            physicalDeviceTypeName(mPhysicalDeviceProperties.deviceType),
-            mGraphicsQueueFamilyIndex,
-            mMemoryProperties.unifiedMemory != False,
-            selectedTimestampValidBits,
-            mPhysicalDeviceProperties.limits.timestampPeriod,
-            mPhysicalDeviceProperties.limits.maxComputeWorkGroupCount[0],
-            mPhysicalDeviceProperties.limits.maxComputeWorkGroupCount[1],
-            mPhysicalDeviceProperties.limits.maxComputeWorkGroupCount[2],
-            mPhysicalDeviceProperties.limits.maxComputeWorkGroupInvocations);
-    }
-
-    bool VKDeviceCapabilities::enablePassCounterQuery(
-        eastl::vector<const char *> &enabledExtensions,
-        vk::PhysicalDevicePerformanceQueryFeaturesKHR &outFeatures)
-    {
-        mPassCounterQuerySupport = {};
-        mPassCounterQuerySupport.backendName = "vulkan";
-        mPassCounterQuerySupport.supported = False;
+            mPhysicalDeviceProperties.deviceName.data(), selectedDriver.driverName.data(), selectedDriver.driverInfo.data(),
+            static_cast<uint32_t>(selectedDriver.driverID), physicalDeviceTypeName(mPhysicalDeviceProperties.deviceType),
+            mGraphicsQueueFamilyIndex, mMemoryProperties.unifiedMemory != False, validBits, mPhysicalDeviceProperties.limits.timestampPeriod,
+            mPhysicalDeviceProperties.limits.maxComputeWorkGroupCount[0], mPhysicalDeviceProperties.limits.maxComputeWorkGroupCount[1],
+            mPhysicalDeviceProperties.limits.maxComputeWorkGroupCount[2], mPhysicalDeviceProperties.limits.maxComputeWorkGroupInvocations);
+        mPassCounterQuerySupport = {.supported = False, .backendName = "vulkan"};
         if (!hasDeviceExtension(mSelectedDeviceExtensions, PerformanceQueryExtensionName))
         {
             mPassCounterQuerySupport.unsupportedReason = "VK_KHR_performance_query is not exposed by the selected Vulkan device.";
-            return false;
         }
-
-        vk::PhysicalDevicePerformanceQueryFeaturesKHR supportedPerformanceQueryFeatures = {};
-        vk::PhysicalDeviceFeatures2 performanceFeatures2 = {};
-        performanceFeatures2.pNext = &supportedPerformanceQueryFeatures;
-        mPhysicalDevice.getFeatures2(&performanceFeatures2);
-        if (supportedPerformanceQueryFeatures.performanceCounterQueryPools == VK_FALSE)
+        else
         {
+            mPassCounterQuerySupport.requiresExclusiveProfilingLock = True;
+            mPassCounterQuerySupport.supportsSingleSubmitCounterPass = False;
             mPassCounterQuerySupport.unsupportedReason =
-                "VK_KHR_performance_query is available, but performanceCounterQueryPools is not supported.";
-            return false;
+                "VK_KHR_performance_query is available, but GVM has not selected a stable single-submit normalized counter set for this backend yet.";
         }
-
-        enabledExtensions.push_back(PerformanceQueryExtensionName);
-        outFeatures.performanceCounterQueryPools = VK_TRUE;
-        mPassCounterQuerySupport.requiresExclusiveProfilingLock = True;
-        mPassCounterQuerySupport.supportsSingleSubmitCounterPass = False;
-        mPassCounterQuerySupport.unsupportedReason =
-            "VK_KHR_performance_query is available, but GVM has not selected a stable single-submit normalized counter set for this backend yet.";
-        return true;
     }
 
     void VKDeviceCapabilities::noteLogicalDeviceCreated(const vk::PhysicalDeviceFeatures &enabledCoreFeatures)
@@ -384,18 +271,17 @@ namespace GVM::RHI::Vulkan
         mStorageImageUpdateAfterBind = mSurvey.supportsStorageImageUpdateAfterBind;
         mEnabled16BitStorageFeatures = mSurvey.storage16BitFeatures;
         mEnabledShaderFeatures = enabledCoreFeatures;
-        vk::PhysicalDeviceProperties2 subgroupProperties2 = {};
-        subgroupProperties2.pNext = &mSubgroupProperties;
-        mPhysicalDevice.getProperties2(&subgroupProperties2);
+        vk::PhysicalDeviceProperties2 subgroupProps2 = {};
+        subgroupProps2.pNext = &mSubgroupProperties;
+        mPhysicalDevice.getProperties2(&subgroupProps2);
         mMaxSamplerAnisotropy = mSurvey.maxSamplerAnisotropy;
     }
+
     const vk::FormatProperties &VKDeviceCapabilities::getTextureFormatProperties(TextureFormat format) const
     {
         const size_t index = static_cast<size_t>(format);
-        if (index == 0u || index >= mTextureFormatProperties.size())
-        {
-            throw std::invalid_argument("Vulkan texture format is outside the supported format table.");
-        }
+        GVM_REQUIRE(index != 0u && index < mTextureFormatProperties.size(),
+            "Vulkan texture format is outside the supported format table.");
         return mTextureFormatProperties[index];
     }
 } // namespace GVM::RHI::Vulkan

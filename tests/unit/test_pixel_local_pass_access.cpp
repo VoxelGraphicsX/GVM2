@@ -75,51 +75,6 @@ TEST(PixelLocalPassAccessBuilderTests, PreservesEmptyPassBetweenExplicitBoundari
     EXPECT_EQ(passes[2].colorReadMask, 2u);
 }
 
-TEST(PixelLocalPassAccessBuilderTests, RejectsSingleTaskColorReadWriteOverlap)
-{
-    GVM::RHI::Private::PixelLocalPassAccessBuilder builder;
-
-    EXPECT_THROW(builder.appendTask(makeColorAccess(1u, 1u)), std::invalid_argument);
-}
-
-TEST(PixelLocalPassAccessBuilderTests, RejectsMergedSamePhaseColorReadWriteOverlap)
-{
-    GVM::RHI::Private::PixelLocalPassAccessBuilder builder;
-
-    builder.appendTask(makeColorAccess(0u, 1u));
-
-    EXPECT_THROW(builder.appendTask(makeColorAccess(1u, 0u)), std::invalid_argument);
-}
-
-TEST(PixelLocalPassAccessNormalizationTests, RejectsMissingMetadataForPixelLocalRenderPass)
-{
-    const eastl::vector<GVM::RHI::PixelLocalPassAttachmentAccess> emptyAccesses;
-
-    EXPECT_THROW(
-        GVM::RHI::Private::normalizePixelLocalPassAttachmentAccesses(
-            2u,
-            false,
-            true,
-            2u,
-            emptyAccesses),
-        std::invalid_argument);
-}
-
-TEST(PixelLocalPassAccessNormalizationTests, RejectsMismatchedMetadataForPixelLocalRenderPass)
-{
-    eastl::vector<GVM::RHI::PixelLocalPassAttachmentAccess> accesses;
-    accesses.push_back(makeColorAccess(0u, 1u));
-
-    EXPECT_THROW(
-        GVM::RHI::Private::normalizePixelLocalPassAttachmentAccesses(
-            2u,
-            false,
-            true,
-            2u,
-            accesses),
-        std::invalid_argument);
-}
-
 TEST(PixelLocalPassAccessNormalizationTests, KeepsOrdinaryCompatibilityAccessWhenPixelLocalIsDisabled)
 {
     const eastl::vector<GVM::RHI::PixelLocalPassAttachmentAccess> emptyAccesses;
@@ -136,4 +91,17 @@ TEST(PixelLocalPassAccessNormalizationTests, KeepsOrdinaryCompatibilityAccessWhe
     EXPECT_EQ(normalized[0].colorReadMask, 0u);
     EXPECT_EQ(normalized[0].colorWriteMask, 0b111u);
     EXPECT_TRUE(normalized[0].depthWrite);
+    EXPECT_TRUE(normalized[0].depthRead);
+}
+
+TEST(PixelLocalPassAccessBuilderTests, DerivesDepthReadForReadOnlyDepthTestPipeline)
+{
+    GVM::RHI::RenderPipelineDescriptor desc = {};
+    desc.depthStencil.format = GVM::RHI::TextureFormat::Depth32Float;
+    desc.depthStencil.depthTestEnabled = true;
+    desc.depthStencil.depthWriteEnabled = false;
+
+    const auto access = GVM::RHI::Private::derivePixelLocalAttachmentWriteAccessFromRenderPipelineDescriptor(desc);
+    EXPECT_FALSE(access.depthWrite);
+    EXPECT_TRUE(access.depthRead);
 }

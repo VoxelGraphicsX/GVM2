@@ -1274,7 +1274,6 @@ namespace GVM::Samples
         eastl::unique_ptr<GVM::RHI::InstanceImpl, void (*)(GVM::RHI::Instance)> instance(
             GVM::RHI::createInstance({
                 .preferredBackend = preferredBackend,
-                .diagnosticsOverlay = {.enabled = GVM::RHI::False},
             }),
             GVM::RHI::destroyInstance);
         if (instance == nullptr)
@@ -1478,7 +1477,6 @@ namespace GVM::Samples
         eastl::unique_ptr<GVM::RHI::InstanceImpl, void (*)(GVM::RHI::Instance)> instance(
             GVM::RHI::createInstance({
                 .preferredBackend = preferredBackend,
-                .diagnosticsOverlay = {.enabled = GVM::RHI::False},
             }),
             GVM::RHI::destroyInstance);
         if (instance == nullptr)

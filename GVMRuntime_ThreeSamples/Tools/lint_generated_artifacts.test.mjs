@@ -96,7 +96,7 @@ function createReflectionResources(stage) {
     ['indicesIndexTable', 3, 'buffer_index_table', 2, 1, 'storage_buffer'],
     ['indices', 4, 'buffer_value', 2, 1, 'storage_buffer'],
     ['albedoIndexTable', 5, 'texture_index_table', 3, 1, 'storage_buffer'],
-    ['albedo', 6, 'texture_value', 3, 8, 'texture'],
+    ['albedo', 6, 'texture_value', 3, 9, 'texture'],
     ['DrawInfo', 7, 'draw_info', 0, 1, 'storage_buffer'],
     ['CommandParams', 8, 'command_params', 0, 1, 'storage_buffer']
   ];

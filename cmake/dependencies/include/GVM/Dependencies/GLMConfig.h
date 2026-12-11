@@ -23,10 +23,15 @@
 #ifndef GLM_ENABLE_EXPERIMENTAL
 #define GLM_ENABLE_EXPERIMENTAL
 #endif
-// Preserve the existing ARM host implementation without selecting ARM on x86.
+// Preserve the existing ARM host implementation and enable x86_64 SSE2 on non-MSVC
+// targets so GLM activates operator-style swizzles (.xyz) consistently across platforms.
 #if defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
 #ifndef GLM_FORCE_NEON
 #define GLM_FORCE_NEON
+#endif
+#elif !defined(_MSC_EXTENSIONS) && (defined(__SSE2__) || defined(__x86_64__))
+#ifndef GLM_FORCE_SSE2
+#define GLM_FORCE_SSE2
 #endif
 #endif
 

@@ -23,16 +23,6 @@ namespace UGL
         {
             return {};
         }
-        /** Releases a DSL buffer through the generated host device after future API calls no longer need it. */
-        template <class T, class Usages>
-        void freeBuffer(Buffer<T, Usages> buffer)
-        {
-        }
-        /** Releases a DSL texture through the generated host device after future API calls no longer need it. */
-        template <class T, class Usages, class Dimension>
-        void freeTexture(Texture<T, Usages, Dimension> texture)
-        {
-        }
         Sampler createSampler(const SamplerDescriptor &descriptor)
         {
             return {};

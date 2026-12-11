@@ -1,7 +1,5 @@
 #include "UGLIRToMSLEmitter.hpp"
-#include <CodeGen/UGLIR/UGLIRVerifier.hpp>
 
-#include <CodeGen/DiagnosticError.hpp>
 #include <CodeGen/Diagnostics.hpp>
 #include <CodeGen/UGLIR/UGLIRTypeUtils.hpp>
 #include <CodeGen/UGLIR/UGLIRResourceUsage.hpp>
@@ -10,6 +8,7 @@
 #include <CodeGen/UGLC.Constants.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdlib>
 #include <sstream>
@@ -53,13 +52,6 @@ namespace UGLC::CodeGen::MSLEmitter
             uint32_t metalBufferIndex = 0;
         };
 
-        /** Records how a reflected resource is used by reachable UGLIR expressions. */
-        struct MSLResourceUsage
-        {
-            bool readsTexture = false;
-            bool writesTexture = false;
-        };
-
         /** Describes the address space and access permissions of a buffer or workgroup storage expression. */
         struct MSLStorageAccess
         {
@@ -96,17 +88,27 @@ namespace UGLC::CodeGen::MSLEmitter
             Framebuffer
         };
 
-        /** Returns true when the character can appear in a generated Metal identifier after the first character. */
-        bool isMSLIdentifierBodyCharacter(char ch)
+        /** Maps one UGLIR intrinsic kind to its Metal function name. */
+        struct MSLIntrinsicNameEntry
         {
-            return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_';
-        }
+            UGLIR::IntrinsicCallKind kind;
+            const char *name;
+        };
 
-        /** Returns true when the character can appear as the first character in a generated Metal identifier. */
-        bool isMSLIdentifierHeadCharacter(char ch)
+        /** Maps one UGLIR entry parameter semantic to its Metal attribute and optional forced uint type. */
+        struct MSLEntrySemanticRule
         {
-            return std::isalpha(static_cast<unsigned char>(ch)) || ch == '_';
-        }
+            UGLIR::BuiltinSemanticKind semanticKind;
+            const char *attribute;
+            bool forceUIntType;
+        };
+
+        /** Maps one UGLIR texture intrinsic kind to its TextureMemberCallKind. */
+        struct MSLTextureCallKindEntry
+        {
+            UGLIR::IntrinsicCallKind kind;
+            UGLC::CodeGen::TextureMemberCallKind callKind;
+        };
 
         /** Returns true when the identifier is a Metal or C++ keyword that should not be emitted directly. */
         bool isReservedMSLIdentifier(const std::string &identifier)
@@ -133,13 +135,13 @@ namespace UGLC::CodeGen::MSLEmitter
             result.reserve(name.size() + 1);
             for (char ch : name)
             {
-                result.push_back(isMSLIdentifierBodyCharacter(ch) ? ch : '_');
+                result.push_back((std::isalnum(static_cast<unsigned char>(ch)) || ch == '_') ? ch : '_');
             }
             if (result.empty())
             {
                 result = "unnamed";
             }
-            if (!isMSLIdentifierHeadCharacter(result.front()))
+            if (!std::isalpha(static_cast<unsigned char>(result.front())) && result.front() != '_')
             {
                 result.insert(result.begin(), '_');
             }
@@ -154,12 +156,7 @@ namespace UGLC::CodeGen::MSLEmitter
         /** Emits one indentation level using four spaces per generated Metal block level. */
         std::string makeIndent(int indentLevel)
         {
-            std::string result;
-            for (int i = 0; i < indentLevel; ++i)
-            {
-                result += "    ";
-            }
-            return result;
+            return std::string(static_cast<size_t>(std::max(indentLevel, 0)) * 4u, ' ');
         }
 
         /** Joins generated Metal expression fragments with a comma separator. */
@@ -175,39 +172,6 @@ namespace UGLC::CodeGen::MSLEmitter
                 }
             }
             return result;
-        }
-
-        /** Maps a UGLIR stage to the public shader stage enum used by shader artifacts. */
-        UGLC::CodeGen::ShaderStageKind toShaderStageKind(UGLIR::ShaderStage stage)
-        {
-            switch (stage)
-            {
-            case UGLIR::ShaderStage::Vertex:
-                return UGLC::CodeGen::ShaderStageKind::Vertex;
-            case UGLIR::ShaderStage::Fragment:
-                return UGLC::CodeGen::ShaderStageKind::Fragment;
-            case UGLIR::ShaderStage::Compute:
-                return UGLC::CodeGen::ShaderStageKind::Compute;
-            default:
-                return UGLC::CodeGen::ShaderStageKind::Compute;
-            }
-        }
-
-        /** Returns the runtime entry-point name for a UGLIR entry kind. */
-        std::string entryPointNameForEntryKind(UGLIR::ShaderEntryKind entryKind)
-        {
-            switch (entryKind)
-            {
-            case UGLIR::ShaderEntryKind::Vertex:
-                return UGLC::CodeGen::VertexShaderEntryName;
-            case UGLIR::ShaderEntryKind::Fragment:
-            case UGLIR::ShaderEntryKind::PixelLocal:
-                return UGLC::CodeGen::FragmentShaderEntryName;
-            case UGLIR::ShaderEntryKind::Compute:
-                return UGLC::CodeGen::ComputeShaderEntryName;
-            default:
-                return UGLC::CodeGen::ComputeShaderEntryName;
-            }
         }
 
         /** Returns the Metal function qualifier for a UGLIR entry kind. */
@@ -245,7 +209,15 @@ namespace UGLC::CodeGen::MSLEmitter
             }
             if (field.semanticKind == UGLIR::BuiltinSemanticKind::Depth)
             {
-                return " [[depth(any)]]";
+                switch (field.depthWritePattern)
+                {
+                case UGLIR::DepthWritePattern::Less:
+                    return " [[depth(less)]]";
+                case UGLIR::DepthWritePattern::Greater:
+                    return " [[depth(greater)]]";
+                case UGLIR::DepthWritePattern::Any:
+                    return " [[depth(any)]]";
+                }
             }
             if (field.semanticKind == UGLIR::BuiltinSemanticKind::Attribute)
             {
@@ -256,19 +228,6 @@ namespace UGLC::CodeGen::MSLEmitter
                 return " [[user(locn" + std::to_string(location) + ")]]";
             }
             return {};
-        }
-
-        /** Returns true when a UGLIR struct is already declared by the shared Metal prelude. */
-        bool isMSLPreludeStructType(const std::string &typeName)
-        {
-            (void)typeName;
-            return false;
-        }
-
-        /** Returns true when the string starts with a fixed ASCII prefix. */
-        bool startsWith(const std::string &text, const std::string &prefix)
-        {
-            return text.rfind(prefix, 0) == 0;
         }
 
         /** Returns a Metal swizzle component name for a zero-based vector component index. */
@@ -327,11 +286,13 @@ namespace UGLC::CodeGen::MSLEmitter
             std::string scalarType;
             if (resource.textureFormat != UGLIR::TextureFormat::Unknown && resource.kind == UGLIR::ResourceKind::StorageTexture)
             {
-                scalarType = UGLC::CodeGen::MSL::MakeFormatToVectorTypeForStorageTexture(UGLIR::textureFormatToken(resource.textureFormat));
+                scalarType = UGLC::CodeGen::MSL::MakeFormatToVectorTypeForStorageTexture(UGLIR::textureFormatToken(resource.textureFormat))
+                    .value_or(metalTextureElementType(resource.elementType));
             }
             else if (resource.textureFormat != UGLIR::TextureFormat::Unknown && resource.kind == UGLIR::ResourceKind::Texture)
             {
-                scalarType = UGLC::CodeGen::MSL::MakeFormatToVectorTypeForTexture(UGLIR::textureFormatToken(resource.textureFormat));
+                scalarType = UGLC::CodeGen::MSL::MakeFormatToVectorTypeForTexture(UGLIR::textureFormatToken(resource.textureFormat))
+                    .value_or(metalTextureElementType(resource.elementType));
             }
             else
             {
@@ -340,206 +301,98 @@ namespace UGLC::CodeGen::MSLEmitter
             return scalarType + "4";
         }
 
-        /** Returns the Metal access qualifier suffix required by a storage texture's reflected resource contract. */
-        std::string metalTextureAccessSuffix(const UGLIR::ResourceBinding &resource, const MSLResourceUsage &usage)
+        /** Returns the Metal access qualifier suffix required by a storage texture's effective MSL access mode. */
+        std::string metalTextureAccessSuffix(const UGLIR::ResourceBinding &resource, UGLIR::AccessMode accessMode)
         {
             if (resource.kind != UGLIR::ResourceKind::StorageTexture)
             {
                 return {};
             }
-            if (resource.accessMode == UGLIR::AccessMode::ReadWrite)
-            {
-                return ", access::read_write";
-            }
-            if (usage.readsTexture)
-            {
-                return ", access::read";
-            }
-            if (usage.writesTexture)
-            {
-                return ", access::write";
-            }
-            return resource.accessMode == UGLIR::AccessMode::ReadWrite ? ", access::read_write" : ", access::read";
+            return accessMode == UGLIR::AccessMode::ReadWrite ? ", access::read_write" : ", access::read";
         }
 
         /** Returns a Metal intrinsic or prelude function name for a structured UGLIR intrinsic. */
         std::string mapMetalIntrinsicName(UGLIR::IntrinsicCallKind intrinsicCallKind)
         {
-            switch (intrinsicCallKind)
+            static constexpr std::array<MSLIntrinsicNameEntry, 69> kIntrinsicNames{{
+                {UGLIR::IntrinsicCallKind::DiscardFragment, "discard_fragment"},
+                {UGLIR::IntrinsicCallKind::Clip, "UGLC_clip"},
+                {UGLIR::IntrinsicCallKind::GroupMemoryBarrier, "GroupMemoryBarrier"},
+                {UGLIR::IntrinsicCallKind::GroupMemoryBarrierWithGroupSync, "GroupMemoryBarrierWithGroupSync"},
+                {UGLIR::IntrinsicCallKind::DeviceMemoryBarrier, "DeviceMemoryBarrier"},
+                {UGLIR::IntrinsicCallKind::DeviceMemoryBarrierWithGroupSync, "DeviceMemoryBarrierWithGroupSync"},
+                {UGLIR::IntrinsicCallKind::AllMemoryBarrier, "AllMemoryBarrier"},
+                {UGLIR::IntrinsicCallKind::AllMemoryBarrierWithGroupSync, "AllMemoryBarrierWithGroupSync"},
+                {UGLIR::IntrinsicCallKind::AtomicAdd, "atomicAdd"},
+                {UGLIR::IntrinsicCallKind::AtomicAnd, "atomicAnd"},
+                {UGLIR::IntrinsicCallKind::AtomicCompareExchange, "atomicCompareExchange"},
+                {UGLIR::IntrinsicCallKind::AtomicLoad, "atomicLoad"},
+                {UGLIR::IntrinsicCallKind::AtomicMax, "atomicMax"},
+                {UGLIR::IntrinsicCallKind::AtomicMin, "atomicMin"},
+                {UGLIR::IntrinsicCallKind::AtomicOr, "atomicOr"},
+                {UGLIR::IntrinsicCallKind::AtomicStore, "atomicStore"},
+                {UGLIR::IntrinsicCallKind::QuadReadLaneAt, "QuadReadLaneAt"},
+                {UGLIR::IntrinsicCallKind::QuadReadAcrossX, "QuadReadAcrossX"},
+                {UGLIR::IntrinsicCallKind::QuadReadAcrossY, "QuadReadAcrossY"},
+                {UGLIR::IntrinsicCallKind::QuadReadAcrossDiagonal, "QuadReadAcrossDiagonal"},
+                {UGLIR::IntrinsicCallKind::MathAbs, "abs"},
+                {UGLIR::IntrinsicCallKind::MathAcos, "acos"},
+                {UGLIR::IntrinsicCallKind::MathAll, "all"},
+                {UGLIR::IntrinsicCallKind::MathAny, "any"},
+                {UGLIR::IntrinsicCallKind::MathAsin, "asin"},
+                {UGLIR::IntrinsicCallKind::MathAtan, "atan"},
+                {UGLIR::IntrinsicCallKind::MathAtan2, "atan2"},
+                {UGLIR::IntrinsicCallKind::MathCeil, "ceil"},
+                {UGLIR::IntrinsicCallKind::MathClamp, "clamp"},
+                {UGLIR::IntrinsicCallKind::MathCos, "cos"},
+                {UGLIR::IntrinsicCallKind::MathCross, "cross"},
+                {UGLIR::IntrinsicCallKind::MathDdx, "dfdx"},
+                {UGLIR::IntrinsicCallKind::MathDdy, "dfdy"},
+                {UGLIR::IntrinsicCallKind::MathDistance, "distance"},
+                {UGLIR::IntrinsicCallKind::MathDot, "dot"},
+                {UGLIR::IntrinsicCallKind::MathExp, "exp"},
+                {UGLIR::IntrinsicCallKind::MathExp2, "exp2"},
+                {UGLIR::IntrinsicCallKind::MathFloor, "floor"},
+                {UGLIR::IntrinsicCallKind::MathFrac, "frac"},
+                {UGLIR::IntrinsicCallKind::MathFmod, "fmod"},
+                {UGLIR::IntrinsicCallKind::MathFirstBitHigh, "firstbithigh"},
+                {UGLIR::IntrinsicCallKind::MathFirstBitLow, "firstbitlow"},
+                {UGLIR::IntrinsicCallKind::MathLength, "length"},
+                {UGLIR::IntrinsicCallKind::MathLerp, "lerp"},
+                {UGLIR::IntrinsicCallKind::MathLog, "log"},
+                {UGLIR::IntrinsicCallKind::MathLog2, "log2"},
+                {UGLIR::IntrinsicCallKind::MathMax, "max"},
+                {UGLIR::IntrinsicCallKind::MathMin, "min"},
+                {UGLIR::IntrinsicCallKind::MathModf, "modf"},
+                {UGLIR::IntrinsicCallKind::MathMul, "mul"},
+                {UGLIR::IntrinsicCallKind::MathNormalize, "normalize"},
+                {UGLIR::IntrinsicCallKind::MathPow, "pow"},
+                {UGLIR::IntrinsicCallKind::MathReflect, "reflect"},
+                {UGLIR::IntrinsicCallKind::MathRound, "rint"},
+                {UGLIR::IntrinsicCallKind::MathRsqrt, "rsqrt"},
+                {UGLIR::IntrinsicCallKind::MathSaturate, "saturate"},
+                {UGLIR::IntrinsicCallKind::MathSign, "sign"},
+                {UGLIR::IntrinsicCallKind::MathSin, "sin"},
+                {UGLIR::IntrinsicCallKind::MathSincos, "sincos"},
+                {UGLIR::IntrinsicCallKind::MathSqrt, "sqrt"},
+                {UGLIR::IntrinsicCallKind::MathStep, "step"},
+                {UGLIR::IntrinsicCallKind::MathSmoothstep, "smoothstep"},
+                {UGLIR::IntrinsicCallKind::MathTan, "tan"},
+                {UGLIR::IntrinsicCallKind::MathTranspose, "transpose"},
+                {UGLIR::IntrinsicCallKind::WaveActiveCountBits, "WaveActiveCountBits"},
+                {UGLIR::IntrinsicCallKind::WavePrefixCountBits, "WavePrefixCountBits"},
+                {UGLIR::IntrinsicCallKind::WavePrefixSum, "WavePrefixSum"},
+                {UGLIR::IntrinsicCallKind::WaveReadLaneAt, "WaveReadLaneAt"},
+                {UGLIR::IntrinsicCallKind::WaveReadLaneFirst, "WaveReadLaneFirst"},
+            }};
+            for (const MSLIntrinsicNameEntry &entry : kIntrinsicNames)
             {
-            case UGLIR::IntrinsicCallKind::DiscardFragment:
-                return "discard_fragment";
-            case UGLIR::IntrinsicCallKind::Clip:
-                return "UGLC_clip";
-            case UGLIR::IntrinsicCallKind::GroupMemoryBarrier:
-                return "GroupMemoryBarrier";
-            case UGLIR::IntrinsicCallKind::GroupMemoryBarrierWithGroupSync:
-                return "GroupMemoryBarrierWithGroupSync";
-            case UGLIR::IntrinsicCallKind::DeviceMemoryBarrier:
-                return "DeviceMemoryBarrier";
-            case UGLIR::IntrinsicCallKind::DeviceMemoryBarrierWithGroupSync:
-                return "DeviceMemoryBarrierWithGroupSync";
-            case UGLIR::IntrinsicCallKind::AllMemoryBarrier:
-                return "AllMemoryBarrier";
-            case UGLIR::IntrinsicCallKind::AllMemoryBarrierWithGroupSync:
-                return "AllMemoryBarrierWithGroupSync";
-            case UGLIR::IntrinsicCallKind::AtomicAdd:
-                return "atomicAdd";
-            case UGLIR::IntrinsicCallKind::AtomicAnd:
-                return "atomicAnd";
-            case UGLIR::IntrinsicCallKind::AtomicCompareExchange:
-                return "atomicCompareExchange";
-            case UGLIR::IntrinsicCallKind::AtomicLoad:
-                return "atomicLoad";
-            case UGLIR::IntrinsicCallKind::AtomicMax:
-                return "atomicMax";
-            case UGLIR::IntrinsicCallKind::AtomicMin:
-                return "atomicMin";
-            case UGLIR::IntrinsicCallKind::AtomicOr:
-                return "atomicOr";
-            case UGLIR::IntrinsicCallKind::AtomicStore:
-                return "atomicStore";
-            case UGLIR::IntrinsicCallKind::MathAbs:
-                return "abs";
-            case UGLIR::IntrinsicCallKind::MathAcos:
-                return "acos";
-            case UGLIR::IntrinsicCallKind::MathAll:
-                return "all";
-            case UGLIR::IntrinsicCallKind::MathAny:
-                return "any";
-            case UGLIR::IntrinsicCallKind::MathAsin:
-                return "asin";
-            case UGLIR::IntrinsicCallKind::MathAtan:
-                return "atan";
-            case UGLIR::IntrinsicCallKind::MathAtan2:
-                return "atan2";
-            case UGLIR::IntrinsicCallKind::MathCeil:
-                return "ceil";
-            case UGLIR::IntrinsicCallKind::MathClamp:
-                return "clamp";
-            case UGLIR::IntrinsicCallKind::MathCos:
-                return "cos";
-            case UGLIR::IntrinsicCallKind::MathCross:
-                return "cross";
-            case UGLIR::IntrinsicCallKind::MathDdx:
-                return "dfdx";
-            case UGLIR::IntrinsicCallKind::MathDdy:
-                return "dfdy";
-            case UGLIR::IntrinsicCallKind::MathDistance:
-                return "distance";
-            case UGLIR::IntrinsicCallKind::MathDot:
-                return "dot";
-            case UGLIR::IntrinsicCallKind::MathExp:
-                return "exp";
-            case UGLIR::IntrinsicCallKind::MathExp2:
-                return "exp2";
-            case UGLIR::IntrinsicCallKind::MathFloor:
-                return "floor";
-            case UGLIR::IntrinsicCallKind::MathFrac:
-                return "frac";
-            case UGLIR::IntrinsicCallKind::MathFmod:
-                return "fmod";
-            case UGLIR::IntrinsicCallKind::MathFirstBitHigh:
-                return "firstbithigh";
-            case UGLIR::IntrinsicCallKind::MathFirstBitLow:
-                return "firstbitlow";
-            case UGLIR::IntrinsicCallKind::MathLength:
-                return "length";
-            case UGLIR::IntrinsicCallKind::MathLerp:
-                return "lerp";
-            case UGLIR::IntrinsicCallKind::MathLog:
-                return "log";
-            case UGLIR::IntrinsicCallKind::MathLog2:
-                return "log2";
-            case UGLIR::IntrinsicCallKind::MathMax:
-                return "max";
-            case UGLIR::IntrinsicCallKind::MathMin:
-                return "min";
-            case UGLIR::IntrinsicCallKind::MathModf:
-                return "modf";
-            case UGLIR::IntrinsicCallKind::MathMul:
-                return "mul";
-            case UGLIR::IntrinsicCallKind::MathNormalize:
-                return "normalize";
-            case UGLIR::IntrinsicCallKind::MathPow:
-                return "pow";
-            case UGLIR::IntrinsicCallKind::MathReflect:
-                return "reflect";
-            case UGLIR::IntrinsicCallKind::MathRound:
-                return "rint";
-            case UGLIR::IntrinsicCallKind::MathRsqrt:
-                return "rsqrt";
-            case UGLIR::IntrinsicCallKind::MathSaturate:
-                return "saturate";
-            case UGLIR::IntrinsicCallKind::MathSign:
-                return "sign";
-            case UGLIR::IntrinsicCallKind::MathSin:
-                return "sin";
-            case UGLIR::IntrinsicCallKind::MathSincos:
-                return "sincos";
-            case UGLIR::IntrinsicCallKind::MathSqrt:
-                return "sqrt";
-            case UGLIR::IntrinsicCallKind::MathStep:
-                return "step";
-            case UGLIR::IntrinsicCallKind::MathSmoothstep:
-                return "smoothstep";
-            case UGLIR::IntrinsicCallKind::MathTan:
-                return "tan";
-            case UGLIR::IntrinsicCallKind::MathTranspose:
-                return "transpose";
-            case UGLIR::IntrinsicCallKind::WaveActiveCountBits:
-                return "WaveActiveCountBits";
-            case UGLIR::IntrinsicCallKind::WavePrefixCountBits:
-                return "WavePrefixCountBits";
-            case UGLIR::IntrinsicCallKind::WavePrefixSum:
-                return "WavePrefixSum";
-            case UGLIR::IntrinsicCallKind::WaveReadLaneAt:
-                return "WaveReadLaneAt";
-            case UGLIR::IntrinsicCallKind::WaveReadLaneFirst:
-                return "WaveReadLaneFirst";
-            default:
-                return {};
-            }
-        }
-
-        /** Returns the operator token encoded in a lowered UGL overloaded-operator call name. */
-        std::string mapOperatorToken(const std::string &functionName)
-        {
-            if (functionName == "operator_")
-            {
-                return "^";
-            }
-            const size_t operatorMarker = functionName.find("operator");
-            if (operatorMarker == std::string::npos)
-            {
-                return {};
-            }
-            const std::string suffix = functionName.substr(operatorMarker + std::string("operator").size());
-            static const std::vector<std::string> operators = {
-                "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "|=", "&=", "^=", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "+", "-", "*", "/", "%", "<", ">", "|", "&", "^", "!", "~",
-            };
-            for (const std::string &op : operators)
-            {
-                if (startsWith(suffix, op))
+                if (entry.kind == intrinsicCallKind)
                 {
-                    return op;
+                    return entry.name;
                 }
             }
             return {};
-        }
-
-        /** Emits one source location through UGLC's shared diagnostic formatting helpers. */
-        std::string formatDiagnostic(const UGLIRToMSLEmissionDiagnostic &diagnostic)
-        {
-            const std::string message = "UGLIR MSL emitter: " + diagnostic.message;
-            if (!diagnostic.sourceLocation.file.empty() && diagnostic.sourceLocation.line != 0 && diagnostic.sourceLocation.column != 0)
-            {
-                return UGLC::CodeGen::formatClangStyleDiagnostic(diagnostic.sourceLocation.file,
-                                                                  diagnostic.sourceLocation.line,
-                                                                  diagnostic.sourceLocation.column,
-                                                                  message);
-            }
-            return UGLC::CodeGen::formatUnlocatedDiagnostic(message);
         }
 
         /** Emits the Phase-4 Metal source body for one UGLIR module. */
@@ -547,24 +400,28 @@ namespace UGLC::CodeGen::MSLEmitter
         {
         public:
             /** Creates an emitter that owns no module data and reports diagnostics into the supplied result. */
-            UGLIRToMSLEmitter(const UGLIR::Module &module, MSLResourceLayout resourceLayout)
+            explicit UGLIRToMSLEmitter(const UGLIR::Module &module)
                 : mModule(module)
-                , mResourceLayout(std::move(resourceLayout))
             {
                 for (const UGLIR::Type &type : module.types)
                 {
                     mTypesByName.emplace(type.name, &type);
                 }
-                buildBindGroupLayoutIndexes();
+                for (const UGLIR::BindGroupBinding &group : module.reflection.bindGroups)
+                {
+                    if (!group.name.empty())
+                    {
+                        mBindGroupsByIndex.emplace(group.bindGroupIndex, &group);
+                    }
+                }
                 for (const UGLIR::ResourceBinding &resource : module.reflection.resources)
                 {
                     if (resource.kind == UGLIR::ResourceKind::InputAttachment)
                     {
                         continue;
                     }
-                    const MSLBindGroupLayout *bindGroupLayout = findBindGroupLayoutForResource(resource);
-                    const MSLResourceBindingLayout *resourceLayoutBinding = bindGroupLayout == nullptr ? nullptr : findResourceLayoutForResource(*bindGroupLayout, resource);
-                    if (!mModule.reflection.arguments.enabled && (bindGroupLayout == nullptr || resourceLayoutBinding == nullptr))
+                    const UGLIR::BindGroupBinding *bindGroup = UGLIR::isArgumentBackedResource(resource) ? nullptr : findBindGroupForResource(resource);
+                    if (!UGLIR::isArgumentBackedResource(resource) && bindGroup == nullptr)
                     {
                         addDiagnostic(resource.sourceLocation, "Metal resource layout is missing a bind-group entry for reflected resource \"" + resource.name + "\".");
                         continue;
@@ -572,26 +429,26 @@ namespace UGLC::CodeGen::MSLEmitter
                     MSLResourceParameter parameter;
                     parameter.uglirName = resource.name;
                     parameter.metalName = sanitizeMSLIdentifier(resource.name);
-                    if (mModule.reflection.arguments.enabled)
+                    if (UGLIR::isArgumentBackedResource(resource))
                     {
                         parameter.resourceFieldName = "r" + std::to_string(resource.bindingIndex);
                         parameter.entryExpression = "__ugl_args->" + parameter.resourceFieldName;
-                        parameter.bindingIndex = resource.bindingIndex;
                     }
                     else
                     {
-                    parameter.bindGroupName = bindGroupLayout->bindGroupName;
-                    parameter.bindGroupMetalName = sanitizeMSLIdentifier(bindGroupLayout->bindGroupName);
-                    parameter.bindGroupTypeName = sanitizeMSLIdentifier(bindGroupLayout->bindGroupTypeName.empty() ? bindGroupLayout->bindGroupName + "BindGroup" : bindGroupLayout->bindGroupTypeName);
-                    parameter.resourceFieldName = resourceLayoutBinding->resourceFieldName;
-                    parameter.entryExpression = parameter.bindGroupMetalName + "->" + sanitizeMSLIdentifier(resourceLayoutBinding->resourceFieldName);
+                        const std::string fieldName = resource.name.substr(bindGroup->name.size() + 1u);
+                        parameter.bindGroupName = bindGroup->name;
+                        parameter.bindGroupMetalName = sanitizeMSLIdentifier(bindGroup->name);
+                        parameter.bindGroupTypeName = sanitizeMSLIdentifier(bindGroup->typeName.empty() ? bindGroup->name + "BindGroup" : bindGroup->typeName);
+                        parameter.resourceFieldName = fieldName;
+                        parameter.entryExpression = parameter.bindGroupMetalName + "->" + sanitizeMSLIdentifier(fieldName);
                     }
                     parameter.kind = resource.kind;
                     parameter.elementType = resource.elementType;
                     parameter.textureFormat = resource.textureFormat;
                     parameter.textureDimension = resource.textureDimension;
                     parameter.resourceRole = resource.resourceRole;
-                    if (resourceLayoutBinding != nullptr) parameter.bindingIndex = resourceLayoutBinding->bindingIndex;
+                    parameter.bindingIndex = resource.bindingIndex;
                     parameter.resourceIndex = resource.resourceIndex;
                     parameter.arrayCount = std::max<uint32_t>(resource.arrayCount, 1u);
                     mResourcesByUGLIRName.emplace(resource.name, std::move(parameter));
@@ -614,9 +471,10 @@ namespace UGLC::CodeGen::MSLEmitter
                 }
 
                 classifyStructRoles(*entryFunction);
-                const std::unordered_map<std::string, MSLResourceUsage> resourceUsage = collectResourceUsage();
-                buildResourceParameterDeclarations(resourceUsage);
+                collectMSLResourceNarrowingConstraints();
+                buildResourceParameterDeclarations();
                 mFunctionResourceUsage = UGLIR::collectFunctionResourceRequirements(mModule);
+                collectHiddenWaveParameterUsage();
                 mPixelLocalInputParameters = collectPixelLocalInputParameters(*entryFunction);
 
                 std::ostringstream stream;
@@ -636,11 +494,10 @@ namespace UGLC::CodeGen::MSLEmitter
                 }
 
                 UGLC::CodeGen::EmittedShaderSource source;
-                source.backend = UGLC::CodeGen::ShaderBackendKind::MSL;
-                source.stage = toShaderStageKind(entryFunction->stage);
+                source.stage = UGLIR::toShaderStageKind(entryFunction->stage);
                 source.backendName = "MSL";
                 source.stageName = UGLC::CodeGen::getShaderStageDisplayName(source.stage);
-                source.entryPoint = entryPointNameForEntryKind(entryFunction->entryKind);
+                source.entryPoint = UGLIR::entryPointNameForEntryKind(entryFunction->entryKind);
                 source.debugName = mModule.name + "::" + entryFunction->name;
                 source.sourceName = mModule.sourceLocation.file;
                 source.sourceText = stream.str();
@@ -651,25 +508,243 @@ namespace UGLC::CodeGen::MSLEmitter
 
         private:
             const UGLIR::Module &mModule;
-            MSLResourceLayout mResourceLayout;
             std::unordered_map<std::string, const UGLIR::Type *> mTypesByName;
             std::unordered_map<std::string, MSLResourceParameter> mResourcesByUGLIRName;
             std::unordered_map<std::string, const UGLIR::Function *> mFunctionsByName;
-            std::unordered_map<std::string, const MSLBindGroupLayout *> mBindGroupsByName;
+            std::unordered_map<uint32_t, const UGLIR::BindGroupBinding *> mBindGroupsByIndex;
             std::vector<MSLBindGroupParameter> mBindGroupParameters;
             std::unordered_set<std::string> mVertexInputStructNames;
             std::unordered_set<std::string> mStageVaryingStructNames;
             std::unordered_set<std::string> mFramebufferStructNames;
             std::vector<MSLPixelLocalInputParameter> mPixelLocalInputParameters;
             UGLIR::FunctionResourceUsageMap mFunctionResourceUsage;
+            std::unordered_set<const UGLIR::Function *> mFunctionUsesWaveHiddenParams;
+            std::unordered_set<std::string> mKeepWritableInMSL;
+            std::unordered_set<std::string> mUsedAggregateArgumentParameters;
+            std::string mHiddenWaveLaneIndexName = "__uglc_hidden_wave_lane_index";
+            std::string mHiddenWaveLaneCountName = "__uglc_hidden_wave_lane_count";
             const UGLIR::Function *mCurrentFunction = nullptr;
             bool mEmittingEntryBody = false;
+            std::vector<std::unordered_set<std::string>> mLocalNameScopes;
             std::vector<UGLIRToMSLEmissionDiagnostic> mDiagnostics;
+
+            /** Pushes one lexical local-variable scope onto mLocalNameScopes and pops it on destruction. */
+            struct LocalScopeGuard
+            {
+                std::vector<std::unordered_set<std::string>> &scopes;
+
+                explicit LocalScopeGuard(std::vector<std::unordered_set<std::string>> &targetScopes)
+                    : scopes(targetScopes)
+                {
+                    scopes.emplace_back();
+                }
+
+                ~LocalScopeGuard()
+                {
+                    if (!scopes.empty())
+                    {
+                        scopes.pop_back();
+                    }
+                }
+            };
+
+            /** Registers a function parameter or local variable name in the innermost active lexical scope. */
+            void declareLocalName(const std::string &name)
+            {
+                if (!mLocalNameScopes.empty() && !name.empty())
+                {
+                    mLocalNameScopes.back().insert(name);
+                }
+            }
+
+            /** Returns true when name is shadowed by a function parameter or local variable in an enclosing scope. */
+            bool isShadowedByLocalOrParameter(const std::string &name) const
+            {
+                for (auto iter = mLocalNameScopes.rbegin(); iter != mLocalNameScopes.rend(); ++iter)
+                {
+                    if (iter->find(name) != iter->end())
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            /** Returns the access mode to emit in MSL without breaking aggregate or local RW handle type matching. */
+            UGLIR::AccessMode effectiveMSLResourceAccessMode(const UGLIR::ResourceBinding &resource) const
+            {
+                if (resource.provenReadOnly && mKeepWritableInMSL.contains(resource.name))
+                {
+                    return resource.accessMode;
+                }
+                return resource.effectiveAccessMode();
+            }
+
+            /** Records which provenReadOnly Args resources flow into typed RW handles or materialized aggregates. */
+            void collectMSLResourceNarrowingConstraints()
+            {
+                mKeepWritableInMSL.clear();
+                mUsedAggregateArgumentParameters.clear();
+                if (!mModule.reflection.arguments.enabled)
+                {
+                    return;
+                }
+                std::unordered_set<std::string> aggregateParams;
+                for (const auto &parameter : mModule.reflection.arguments.parameters)
+                {
+                    const UGLIR::Type *type = findType(parameter.type);
+                    if (type != nullptr && (type->kind == UGLIR::TypeKind::Struct || type->kind == UGLIR::TypeKind::Array))
+                    {
+                        aggregateParams.insert(parameter.name);
+                    }
+                }
+                auto markResourcesInExpression = [&](const UGLIR::Expression &root) {
+                    UGLIR::forEachExpression(root, [&](const UGLIR::Expression &expr) {
+                        if (const UGLIR::ResourceBinding *resource = UGLIR::findReflectedResource(mModule, expr))
+                        {
+                            mKeepWritableInMSL.insert(resource->name);
+                        }
+                    });
+                };
+                for (const UGLIR::Function &function : mModule.functions)
+                {
+                    UGLIR::forEachStatement(function.body, [&](const UGLIR::Statement &statement) {
+                        if (statement.kind == UGLIR::StatementKind::VariableDeclaration && !statement.expressions.empty())
+                        {
+                            const UGLIR::Type *declType = findType(statement.type);
+                            if (declType != nullptr &&
+                                (declType->kind == UGLIR::TypeKind::Buffer || declType->kind == UGLIR::TypeKind::Texture) &&
+                                declType->accessMode == UGLIR::AccessMode::ReadWrite)
+                            {
+                                markResourcesInExpression(statement.expressions.front());
+                            }
+                        }
+                        for (const UGLIR::Expression &expression : statement.expressions)
+                        {
+                            UGLIR::forEachExpression(expression, [&](const UGLIR::Expression &expr) {
+                                if (expr.kind == UGLIR::ExpressionKind::DeclRef && aggregateParams.contains(expr.name))
+                                {
+                                    mUsedAggregateArgumentParameters.insert(expr.name);
+                                    const std::string dotPrefix = expr.name + ".";
+                                    const std::string bracketPrefix = expr.name + "[";
+                                    for (const auto &resource : mModule.reflection.resources)
+                                    {
+                                        if (resource.name == expr.name || resource.name.starts_with(dotPrefix) ||
+                                            resource.name.starts_with(bracketPrefix))
+                                        {
+                                            mKeepWritableInMSL.insert(resource.name);
+                                        }
+                                    }
+                                }
+                                if (expr.kind == UGLIR::ExpressionKind::Store && expr.operands.size() >= 2u)
+                                {
+                                    const UGLIR::Type *lhsType = findType(expr.operands.front().type);
+                                    if (lhsType != nullptr &&
+                                        (lhsType->kind == UGLIR::TypeKind::Buffer || lhsType->kind == UGLIR::TypeKind::Texture) &&
+                                        lhsType->accessMode == UGLIR::AccessMode::ReadWrite)
+                                    {
+                                        markResourcesInExpression(expr.operands[1]);
+                                    }
+                                }
+                                if (expr.kind == UGLIR::ExpressionKind::Conditional && expr.operands.size() >= 3u)
+                                {
+                                    const UGLIR::Type *condType = findType(expr.type);
+                                    if (condType != nullptr &&
+                                        (condType->kind == UGLIR::TypeKind::Buffer || condType->kind == UGLIR::TypeKind::Texture))
+                                    {
+                                        markResourcesInExpression(expr.operands[1]);
+                                        markResourcesInExpression(expr.operands[2]);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+            }
 
             /** Records one MSL emission diagnostic against the most precise UGLIR location available. */
             void addDiagnostic(const UGLIR::SourceLocation &location, std::string message)
             {
                 mDiagnostics.push_back({location, std::move(message)});
+            }
+
+            /** Propagates hidden wave-lane parameter requirements across helper call chains and picks collision-free parameter names. */
+            void collectHiddenWaveParameterUsage()
+            {
+                mFunctionUsesWaveHiddenParams.clear();
+                std::unordered_map<const UGLIR::Function *, std::vector<const UGLIR::Function *>> callEdges;
+                std::unordered_set<std::string> usedIdentifiers;
+                for (const UGLIR::Function &function : mModule.functions)
+                {
+                    for (const UGLIR::FunctionParameter &param : function.parameters)
+                    {
+                        usedIdentifiers.insert(sanitizeMSLIdentifier(param.name));
+                    }
+                    bool usesDirectly = false;
+                    UGLIR::forEachStatement(function.body, [&](const UGLIR::Statement &statement) {
+                        if (statement.kind == UGLIR::StatementKind::VariableDeclaration && !statement.name.empty())
+                        {
+                            usedIdentifiers.insert(sanitizeMSLIdentifier(statement.name));
+                        }
+                        for (const UGLIR::Expression &expression : statement.expressions)
+                        {
+                            UGLIR::forEachExpression(expression, [&](const UGLIR::Expression &expr) {
+                                if (expr.kind == UGLIR::ExpressionKind::Call && !expr.name.empty())
+                                {
+                                    if (const auto iter = mFunctionsByName.find(expr.name); iter != mFunctionsByName.end())
+                                    {
+                                        callEdges[&function].push_back(iter->second);
+                                    }
+                                }
+                                if (expr.intrinsicCallKind == UGLIR::IntrinsicCallKind::WaveGetLaneIndex ||
+                                    expr.intrinsicCallKind == UGLIR::IntrinsicCallKind::WaveGetLaneCount ||
+                                    expr.intrinsicCallKind == UGLIR::IntrinsicCallKind::WaveActiveBallot ||
+                                    expr.intrinsicCallKind == UGLIR::IntrinsicCallKind::WaveMatch)
+                                {
+                                    usesDirectly = true;
+                                }
+                            });
+                        }
+                    });
+                    if (usesDirectly)
+                    {
+                        mFunctionUsesWaveHiddenParams.insert(&function);
+                    }
+                }
+                bool changed = true;
+                while (changed)
+                {
+                    changed = false;
+                    for (const auto &[caller, callees] : callEdges)
+                    {
+                        if (mFunctionUsesWaveHiddenParams.contains(caller))
+                        {
+                            continue;
+                        }
+                        for (const UGLIR::Function *callee : callees)
+                        {
+                            if (mFunctionUsesWaveHiddenParams.contains(callee))
+                            {
+                                mFunctionUsesWaveHiddenParams.insert(caller);
+                                changed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                auto pickUniqueName = [&](std::string baseName) -> std::string
+                {
+                    std::string candidate = baseName;
+                    uint32_t suffix = 0u;
+                    while (usedIdentifiers.contains(candidate))
+                    {
+                        candidate = baseName + "_" + std::to_string(suffix++);
+                    }
+                    usedIdentifiers.insert(candidate);
+                    return candidate;
+                };
+                mHiddenWaveLaneIndexName = pickUniqueName("__uglc_hidden_wave_lane_index");
+                mHiddenWaveLaneCountName = pickUniqueName("__uglc_hidden_wave_lane_count");
             }
 
             /** Returns the reflected type record for a lowered UGLIR type name when it exists. */
@@ -682,8 +757,16 @@ namespace UGLC::CodeGen::MSLEmitter
             /** Returns the structured scalar/vector/matrix description for one lowered type name. */
             std::optional<UGLIR::ValueTypeDescription> describeValueType(const std::string &typeName) const
             {
-                return UGLIR::describeValueType(mModule, typeName);
+                const auto it = mValueTypeDescCache.find(typeName);
+                if (it != mValueTypeDescCache.end())
+                {
+                    return it->second;
+                }
+                const auto desc = UGLIR::describeValueType(mModule, typeName);
+                mValueTypeDescCache.emplace(typeName, desc);
+                return desc;
             }
+            mutable std::unordered_map<std::string, std::optional<UGLIR::ValueTypeDescription>> mValueTypeDescCache;
 
             /** Returns the Metal scalar spelling for one structured scalar lane category. */
             std::string metalScalarTypeName(UGLIR::ScalarKind scalarKind) const
@@ -736,36 +819,12 @@ namespace UGLC::CodeGen::MSLEmitter
                 return valueType.has_value() ? metalValueTypeName(*valueType) : std::string();
             }
 
-            /** Returns true when one lowered type is a scalar unsigned integer value. */
-            bool isUnsignedIntegerValueType(const std::string &typeName) const
+            /** Returns true when one lowered type is a scalar value matching the requested scalar kind. */
+            bool isScalarValueType(const std::string &typeName, UGLIR::ScalarKind scalarKind) const
             {
                 const std::optional<UGLIR::ValueTypeDescription> valueType = describeValueType(typeName);
-                return valueType.has_value() && valueType->scalarKind == UGLIR::ScalarKind::UInt &&
-                       valueType->vectorWidth == 1u && valueType->matrixColumns == 0;
-            }
-
-            /** Returns true when one lowered type is a scalar signed integer value. */
-            bool isSignedIntegerValueType(const std::string &typeName) const
-            {
-                const std::optional<UGLIR::ValueTypeDescription> valueType = describeValueType(typeName);
-                return valueType.has_value() && valueType->scalarKind == UGLIR::ScalarKind::Int &&
-                       valueType->vectorWidth == 1u && valueType->matrixColumns == 0;
-            }
-
-            /** Returns true when one lowered type is a scalar 32-bit float value. */
-            bool isFloatValueType(const std::string &typeName) const
-            {
-                const std::optional<UGLIR::ValueTypeDescription> valueType = describeValueType(typeName);
-                return valueType.has_value() && valueType->scalarKind == UGLIR::ScalarKind::Float &&
-                       valueType->vectorWidth == 1u && valueType->matrixColumns == 0;
-            }
-
-            /** Returns true when one lowered type is a scalar boolean value. */
-            bool isBooleanValueType(const std::string &typeName) const
-            {
-                const std::optional<UGLIR::ValueTypeDescription> valueType = describeValueType(typeName);
-                return valueType.has_value() && valueType->scalarKind == UGLIR::ScalarKind::Bool &&
-                       valueType->vectorWidth == 1u && valueType->matrixColumns == 0;
+                return valueType.has_value() && valueType->scalarKind == scalarKind &&
+                       valueType->vectorWidth == 1u && valueType->matrixColumns == 0u;
             }
 
             /** Returns true when one lowered type is the void type registered by lowering. */
@@ -787,78 +846,31 @@ namespace UGLC::CodeGen::MSLEmitter
             {
                 if (resource.kind == UGLIR::ResourceKind::StorageTexture && resource.textureFormat != UGLIR::TextureFormat::Unknown)
                 {
-                    return UGLC::CodeGen::MSL::MakeFormatToVectorTypeForStorageTexture(UGLIR::textureFormatToken(resource.textureFormat));
+                    if (const auto mapped = UGLC::CodeGen::MSL::MakeFormatToVectorTypeForStorageTexture(UGLIR::textureFormatToken(resource.textureFormat)))
+                    {
+                        return *mapped;
+                    }
                 }
                 if (resource.kind == UGLIR::ResourceKind::Texture && resource.textureFormat != UGLIR::TextureFormat::Unknown)
                 {
-                    return UGLC::CodeGen::MSL::MakeFormatToVectorTypeForTexture(UGLIR::textureFormatToken(resource.textureFormat));
+                    if (const auto mapped = UGLC::CodeGen::MSL::MakeFormatToVectorTypeForTexture(UGLIR::textureFormatToken(resource.textureFormat)))
+                    {
+                        return *mapped;
+                    }
                 }
                 return metalTextureElementType(resource.elementType);
             }
 
-            /** Builds quick lookup tables for the host-computed Metal bind-group layout. */
-            void buildBindGroupLayoutIndexes()
+            /** Finds the reflected bind group that owns one bind-group-backed resource. */
+            const UGLIR::BindGroupBinding *findBindGroupForResource(const UGLIR::ResourceBinding &resource) const
             {
-                std::unordered_set<std::string> seenBindGroupNames;
-                for (const MSLBindGroupLayout &layout : mResourceLayout.bindGroups)
-                {
-                    if (layout.bindGroupName.empty())
-                    {
-                        addDiagnostic(mModule.sourceLocation, "Metal resource layout contains an unnamed bind group.");
-                        continue;
-                    }
-                    if (!seenBindGroupNames.insert(layout.bindGroupName).second)
-                    {
-                        addDiagnostic(mModule.sourceLocation, "Metal resource layout contains duplicate bind group \"" + layout.bindGroupName + "\".");
-                        continue;
-                    }
-
-                    std::unordered_set<uint32_t> seenResourceBindings;
-                    for (const MSLResourceBindingLayout &resource : layout.resources)
-                    {
-                        if (!seenResourceBindings.insert(resource.bindingIndex).second)
-                        {
-                            addDiagnostic(mModule.sourceLocation,
-                                          "Metal resource layout for bind group \"" + layout.bindGroupName
-                                              + "\" contains duplicate resource binding " + std::to_string(resource.bindingIndex) + ".");
-                        }
-                    }
-
-                    mBindGroupsByName.emplace(layout.bindGroupName, &layout);
-                }
-            }
-
-            /** Finds the host-computed Metal bind group that owns one reflected UGLIR resource. */
-            const MSLBindGroupLayout *findBindGroupLayoutForResource(const UGLIR::ResourceBinding &resource) const
-            {
-                const size_t separator = resource.name.find('.');
-                if (separator == std::string::npos)
+                const auto iter = mBindGroupsByIndex.find(resource.bindGroupIndex);
+                if (iter == mBindGroupsByIndex.end())
                 {
                     return nullptr;
                 }
-                const std::string bindGroupName = resource.name.substr(0, separator);
-                const auto iter = mBindGroupsByName.find(bindGroupName);
-                return iter == mBindGroupsByName.end() ? nullptr : iter->second;
-            }
-
-            /** Finds the Metal argument-buffer field layout that corresponds to one reflected UGLIR resource. */
-            const MSLResourceBindingLayout *findResourceLayoutForResource(const MSLBindGroupLayout &layout, const UGLIR::ResourceBinding &resource) const
-            {
-                for (const MSLResourceBindingLayout &resourceLayout : layout.resources)
-                {
-                    if (resourceLayout.resourceName == resource.name)
-                    {
-                        return &resourceLayout;
-                    }
-                }
-                for (const MSLResourceBindingLayout &resourceLayout : layout.resources)
-                {
-                    if (resourceLayout.bindingIndex == resource.bindingIndex)
-                    {
-                        return &resourceLayout;
-                    }
-                }
-                return nullptr;
+                const std::string prefix = iter->second->name + ".";
+                return resource.name.rfind(prefix, 0) == 0 ? iter->second : nullptr;
             }
 
             /** Finds the single shader entry supported by Phase 8. */
@@ -1016,7 +1028,11 @@ namespace UGLC::CodeGen::MSLEmitter
             {
                 if (resource.textureFormat != UGLIR::TextureFormat::Unknown)
                 {
-                    return UGLC::CodeGen::MSL::MakeFormatToVectorTypeForFrameBuffer(UGLIR::textureFormatToken(resource.textureFormat));
+                    if (const auto mapped = UGLC::CodeGen::MSL::MakeFormatToVectorTypeForFrameBuffer(UGLIR::textureFormatToken(resource.textureFormat)))
+                    {
+                        return *mapped;
+                    }
+                    addDiagnostic(resource.sourceLocation, "Texture format " + UGLIR::textureFormatToken(resource.textureFormat) + " cannot be used as a framebuffer or color attachment format.");
                 }
                 return emitTypeName(resource.elementType, resource.sourceLocation);
             }
@@ -1035,59 +1051,96 @@ namespace UGLC::CodeGen::MSLEmitter
                 if (const UGLIR::ResourceBinding *resource = UGLIR::findReflectedResource(mModule, expression))
                 {
                     if (resource->kind == UGLIR::ResourceKind::StorageBuffer)
-                        return {"device", resource->accessMode};
+                    {
+                        return {"device", effectiveMSLResourceAccessMode(*resource)};
+                    }
                     if (resource->kind == UGLIR::ResourceKind::UniformBuffer)
+                    {
                         return {"constant", UGLIR::AccessMode::Read};
+                    }
                 }
                 const UGLIR::Type *type = findType(expression.type);
                 while (type != nullptr && type->kind == UGLIR::TypeKind::Array)
+                {
                     type = findType(type->elementType);
+                }
                 if (type != nullptr && type->kind == UGLIR::TypeKind::Workgroup && expression.kind == UGLIR::ExpressionKind::DeclRef)
+                {
                     return {"threadgroup", UGLIR::AccessMode::ReadWrite};
+                }
                 if (type != nullptr && type->kind == UGLIR::TypeKind::Buffer)
+                {
+                    if (type->resourceKind == UGLIR::ResourceKind::UniformBuffer)
+                    {
+                        return {"constant", UGLIR::AccessMode::Read};
+                    }
                     return {"device", type->accessMode};
+                }
                 if (!expression.operands.empty() &&
                     (expression.kind == UGLIR::ExpressionKind::MemberRef ||
-                     expression.kind == UGLIR::ExpressionKind::Subscript ||
-                     expression.kind == UGLIR::ExpressionKind::Load ||
-                     (expression.kind == UGLIR::ExpressionKind::Cast &&
-                      canonicalMetalValueTypeName(expression.type) == canonicalMetalValueTypeName(expression.operands.front().type))))
+                     expression.kind == UGLIR::ExpressionKind::Subscript))
+                {
                     return storageAccessForExpression(expression.operands.front());
+                }
                 return {};
             }
 
             /** Emits an integer buffer or workgroup vector component through a scalar pointer without touching adjacent lanes. */
             std::string emitStorageVectorComponent(const UGLIR::Expression &expression)
             {
-                if (expression.operands.empty()) return {};
+                if (expression.operands.empty())
+                {
+                    return {};
+                }
                 const auto valueType = describeStorageValueType(expression.operands.front().type);
                 if (!valueType.has_value() || valueType->vectorWidth <= 1u || valueType->matrixColumns != 0u ||
                     (valueType->scalarKind != UGLIR::ScalarKind::Int && valueType->scalarKind != UGLIR::ScalarKind::UInt))
+                {
                     return {};
+                }
                 if (expression.operands.front().kind == UGLIR::ExpressionKind::MemberRef &&
                     !expression.operands.front().operands.empty() && expression.operands.front().name.size() != 1u)
                 {
                     const auto parentType = describeStorageValueType(expression.operands.front().operands.front().type);
                     if (parentType.has_value() && parentType->vectorWidth > 1u && parentType->matrixColumns == 0u)
+                    {
                         return {};
+                    }
                 }
                 const MSLStorageAccess storage = storageAccessForExpression(expression.operands.front());
-                if (storage.addressSpace == nullptr || std::string(storage.addressSpace) == "constant") return {};
+                if (storage.addressSpace == nullptr || std::string(storage.addressSpace) == "constant")
+                {
+                    return {};
+                }
                 std::string index;
                 if (expression.kind == UGLIR::ExpressionKind::Subscript && expression.operands.size() == 2u)
+                {
                     index = emitExpression(expression.operands[1]);
+                }
                 else if (expression.kind == UGLIR::ExpressionKind::MemberRef && expression.name.size() == 1u)
                 {
                     switch (expression.name.front())
                     {
-                    case 'x': case 'r': case 's': index = "0"; break;
-                    case 'y': case 'g': case 't': index = "1"; break;
-                    case 'z': case 'b': case 'p': index = "2"; break;
-                    case 'w': case 'a': case 'q': index = "3"; break;
-                    default: return {};
+                    case 'x': case 'r': case 's':
+                        index = "0";
+                        break;
+                    case 'y': case 'g': case 't':
+                        index = "1";
+                        break;
+                    case 'z': case 'b': case 'p':
+                        index = "2";
+                        break;
+                    case 'w': case 'a': case 'q':
+                        index = "3";
+                        break;
+                    default:
+                        return {};
                     }
                 }
-                else return {};
+                else
+                {
+                    return {};
+                }
                 const std::string qualifier = std::string(storage.accessMode == UGLIR::AccessMode::Read ? "const " : "") +
                                               storage.addressSpace + " ";
                 return "((" + qualifier + metalScalarTypeName(valueType->scalarKind) + "*)&(" +
@@ -1278,13 +1331,34 @@ namespace UGLC::CodeGen::MSLEmitter
                 case UGLIR::TypeKind::Texture:
                 {
                     const std::string textureType = metalTextureObjectTypeName(type->textureDimension);
-                    const std::string accessSuffix = type->accessMode == UGLIR::AccessMode::ReadWrite ? ", access::read_write" : "";
+                    std::string accessSuffix;
+                    if (type->accessMode == UGLIR::AccessMode::ReadWrite)
+                    {
+                        accessSuffix = ", access::read_write";
+                    }
+                    else if (type->accessMode == UGLIR::AccessMode::Write)
+                    {
+                        accessSuffix = ", access::write";
+                    }
+                    else if (type->resourceKind == UGLIR::ResourceKind::StorageTexture)
+                    {
+                        accessSuffix = ", access::read";
+                    }
                     std::string elementType = metalTextureElementType(type->elementType);
                     if (type->textureFormat != UGLIR::TextureFormat::Unknown)
                     {
-                        elementType = type->resourceKind == UGLIR::ResourceKind::StorageTexture
-                                          ? UGLC::CodeGen::MSL::MakeFormatToVectorTypeForStorageTexture(UGLIR::textureFormatToken(type->textureFormat))
-                                          : UGLC::CodeGen::MSL::MakeFormatToVectorTypeForTexture(UGLIR::textureFormatToken(type->textureFormat));
+                        const std::string token = UGLIR::textureFormatToken(type->textureFormat);
+                        const auto mapped = type->resourceKind == UGLIR::ResourceKind::StorageTexture
+                            ? UGLC::CodeGen::MSL::MakeFormatToVectorTypeForStorageTexture(token)
+                            : UGLC::CodeGen::MSL::MakeFormatToVectorTypeForTexture(token);
+                        if (mapped.has_value())
+                        {
+                            elementType = *mapped;
+                        }
+                        else
+                        {
+                            addDiagnostic(location, "Unsupported Metal texture format \"" + token + "\".");
+                        }
                     }
                     return textureType + "<" + elementType + accessSuffix + ">";
                 }
@@ -1311,7 +1385,7 @@ namespace UGLC::CodeGen::MSLEmitter
                 for (const UGLIR::TypeField &field : type.fields)
                 {
                     const UGLIR::Type *fieldType = findType(field.type);
-                    if (fieldType != nullptr && fieldType->isImplementationOnly)
+                    if (fieldType != nullptr && fieldType->role != UGLIR::TypeRole::Value)
                     {
                         return true;
                     }
@@ -1362,7 +1436,7 @@ namespace UGLC::CodeGen::MSLEmitter
                 for (const UGLIR::Type &type : mModule.types)
                 {
                     if (type.kind != UGLIR::TypeKind::Struct || type.fields.empty() || (!mModule.reflection.arguments.enabled && hasResourceField(type)) ||
-                        isMSLPreludeStructType(type.name) || type.isImplementationOnly)
+                        type.role != UGLIR::TypeRole::Value)
                     {
                         continue;
                     }
@@ -1420,80 +1494,73 @@ namespace UGLC::CodeGen::MSLEmitter
                 }
                 for (const auto &resource : mModule.reflection.resources)
                 {
-                    if (resource.name == path)
+                    if (UGLIR::isArgumentBackedResource(resource) && resource.name == path)
                     {
                         return "__ugl_args->r" + std::to_string(resource.bindingIndex);
                     }
                 }
                 for (const auto &field : mModule.reflection.arguments.values)
                 {
-                    if (field.path == path)
+                    if (field.path != path)
                     {
-                        std::string result;
-                        const auto value = describeValueType(typeName);
-                        const std::string scalar = value && value->scalarKind == UGLIR::ScalarKind::Bool ? "bool" :
-                            value && value->scalarKind == UGLIR::ScalarKind::Int ? "int" :
-                            value && value->scalarKind == UGLIR::ScalarKind::UInt ? "uint" :
-                            value && value->scalarKind == UGLIR::ScalarKind::Half ? "half" : "float";
+                        continue;
+                    }
+                    const auto value = describeValueType(typeName);
+                    const std::string scalar = (value && value->scalarKind != UGLIR::ScalarKind::None) ? metalScalarTypeName(value->scalarKind) : "float";
+                    auto decodeWord = [&](uint32_t wordIndex) -> std::string {
+                        const std::string word = "__ugl_args->words[" + std::to_string(wordIndex) + "]";
+                        if (scalar == "bool")
+                        {
+                            return "bool(" + word + ")";
+                        }
+                        if (scalar == "uint")
+                        {
+                            return word;
+                        }
+                        if (scalar == "half")
+                        {
+                            return "as_type<half>(ushort(" + word + "))";
+                        }
+                        return "as_type<" + scalar + ">(" + word + ")";
+                    };
+                    std::vector<std::string> items;
+                    if (type->kind == UGLIR::TypeKind::Matrix)
+                    {
+                        for (uint32_t row = 0; row < type->matrixRows; ++row)
+                        {
+                            std::vector<std::string> rowItems;
+                            for (uint32_t col = 0; col < type->matrixColumns; ++col)
+                            {
+                                rowItems.push_back(decodeWord(field.offset / 4u + row * type->matrixColumns + col));
+                            }
+                            items.push_back(scalar + std::to_string(type->matrixColumns) + "(" + joinCommaSeparated(rowItems) + ")");
+                        }
+                    }
+                    else
+                    {
                         for (uint32_t lane = 0; lane < field.scalarCount; ++lane)
                         {
-                            if (lane != 0)
-                            {
-                                result += ", ";
-                            }
-                            const auto word = "__ugl_args->words[" + std::to_string(field.offset / 4 + lane) + "]";
-                            result += scalar == "bool" ? "bool(" + word + ")" : scalar == "uint" ? word : scalar == "half" ? "as_type<half>(ushort(" + word + "))" : "as_type<" + scalar + ">(" + word + ")";
+                            items.push_back(decodeWord(field.offset / 4u + lane));
                         }
-                        if (type->kind == UGLIR::TypeKind::Matrix)
-                        {
-                            result.clear();
-                            for (uint32_t row = 0; row < type->matrixRows; ++row)
-                            {
-                                if (row != 0)
-                                {
-                                    result += ", ";
-                                }
-                                result += scalar + std::to_string(type->matrixColumns) + "(";
-                                for (uint32_t column = 0; column < type->matrixColumns; ++column)
-                                {
-                                    if (column != 0)
-                                    {
-                                        result += ", ";
-                                    }
-                                    const auto word = "__ugl_args->words[" + std::to_string(field.offset / 4 + row * type->matrixColumns + column) + "]";
-                                    result += scalar == "half" ? "as_type<half>(ushort(" + word + "))" : "as_type<float>(" + word + ")";
-                                }
-                                result += ")";
-                            }
-                        }
-                        return emitTypeName(typeName, mModule.sourceLocation) + "(" + result + ")";
                     }
+                    return emitTypeName(typeName, mModule.sourceLocation) + "(" + joinCommaSeparated(items) + ")";
                 }
-                std::string result = "{";
+                std::vector<std::string> elements;
                 if (type->kind == UGLIR::TypeKind::Array)
                 {
                     for (uint32_t index = 0; index < type->arrayCount; ++index)
                     {
-                        if (index != 0)
-                        {
-                            result += ", ";
-                        }
-                        result += emitArgumentValue(type->elementType, path + "[" + std::to_string(index) + "]");
+                        elements.push_back(emitArgumentValue(type->elementType, path + "[" + std::to_string(index) + "]"));
                     }
                 }
                 else
                 {
-                    for (size_t index = 0; index < type->fields.size(); ++index)
+                    for (const auto &field : type->fields)
                     {
-                        if (index != 0)
-                        {
-                            result += ", ";
-                        }
-                        const auto &field = type->fields[index];
-                        result += emitArgumentValue(field.type, path + "." + field.name);
+                        elements.push_back(emitArgumentValue(field.type, path + "." + field.name));
                     }
                 }
-                return result + "}";
+                return "{" + joinCommaSeparated(elements) + "}";
             }
 
             /** Emits a directly encoded Metal argument block and ordinary-value readers using the same offsets as host code. */
@@ -1507,14 +1574,21 @@ namespace UGLC::CodeGen::MSLEmitter
                 stream << "struct UGLArgs\n{\n    uint words[" << layout.valueByteSize / 4 << "];\n";
                 for (const auto &resource : mModule.reflection.resources)
                 {
-                    if (resource.kind == UGLIR::ResourceKind::InputAttachment)
+                    if (!UGLIR::isArgumentBackedResource(resource))
                     {
                         continue;
                     }
-                    const auto &parameter = mResourcesByUGLIRName.at(resource.name);
+                    const auto paramIter = mResourcesByUGLIRName.find(resource.name);
+                    if (paramIter == mResourcesByUGLIRName.end())
+                    {
+                        continue;
+                    }
+                    const auto &parameter = paramIter->second;
                     const auto end = parameter.argumentBufferFieldDeclaration.find(" [[id(");
                     stream << "    " << parameter.argumentBufferFieldDeclaration.substr(0, end) << ";\n";
-                    if (resource.kind == UGLIR::ResourceKind::StorageBuffer || resource.kind == UGLIR::ResourceKind::UniformBuffer)
+                    if (resource.kind == UGLIR::ResourceKind::StorageBuffer ||
+                        resource.kind == UGLIR::ResourceKind::UniformBuffer ||
+                        UGLIR::isBindlessTextureHandleBufferResource(resource))
                     {
                         stream << "    ulong r" << resource.bindingIndex << "_length;\n";
                     }
@@ -1523,7 +1597,13 @@ namespace UGLC::CodeGen::MSLEmitter
                 for (const auto &parameter : layout.parameters)
                 {
                     const auto *type = findType(parameter.type);
-                    if (type == nullptr || type->kind == UGLIR::TypeKind::Buffer || type->kind == UGLIR::TypeKind::Resource)
+                    if (type == nullptr || type->kind == UGLIR::TypeKind::Buffer || type->kind == UGLIR::TypeKind::Resource ||
+                        type->kind == UGLIR::TypeKind::Texture || type->kind == UGLIR::TypeKind::Sampler)
+                    {
+                        continue;
+                    }
+                    if ((type->kind == UGLIR::TypeKind::Struct || type->kind == UGLIR::TypeKind::Array) &&
+                        !mUsedAggregateArgumentParameters.contains(parameter.name))
                     {
                         continue;
                     }
@@ -1531,7 +1611,14 @@ namespace UGLC::CodeGen::MSLEmitter
                     std::string value = emitArgumentValue(parameter.type, parameter.name);
                     if (type->kind == UGLIR::TypeKind::Array)
                     {
-                        resultType = "array<" + emitTypeName(type->elementType, mModule.sourceLocation) + ", " + std::to_string(type->arrayCount) + ">";
+                        std::function<std::string(const UGLIR::Type &)> emitMetalArrayType = [&](const UGLIR::Type &arr) -> std::string {
+                            const UGLIR::Type *elem = findType(arr.elementType);
+                            const std::string elemTypeName = (elem != nullptr && elem->kind == UGLIR::TypeKind::Array)
+                                                                 ? emitMetalArrayType(*elem)
+                                                                 : emitTypeName(arr.elementType, mModule.sourceLocation);
+                            return "array<" + elemTypeName + ", " + std::to_string(arr.arrayCount) + ">";
+                        };
+                        resultType = emitMetalArrayType(*type);
                         value = "{" + value + "}";
                     }
                     stream << "inline " << resultType << " __ugl_read_" << sanitizeMSLIdentifier(parameter.name) << "(constant UGLArgs* __ugl_args)\n{\n    return "
@@ -1563,8 +1650,16 @@ namespace UGLC::CodeGen::MSLEmitter
                 }
             }
 
+            /** Populates the helper and argument-buffer field declarations for one resource parameter. */
+            static void assignResourceTypeDeclarations(MSLResourceParameter &parameter, const std::string &metalTypeDeclaration)
+            {
+                parameter.helperDeclaration = metalTypeDeclaration + " " + parameter.metalName;
+                parameter.argumentBufferFieldDeclaration = metalTypeDeclaration + " " + sanitizeMSLIdentifier(parameter.resourceFieldName)
+                                                           + " [[id(" + std::to_string(parameter.bindingIndex) + ")]]";
+            }
+
             /** Builds all Metal resource parameter declarations from UGLIR reflection. */
-            void buildResourceParameterDeclarations(const std::unordered_map<std::string, MSLResourceUsage> &resourceUsage)
+            void buildResourceParameterDeclarations()
             {
                 std::unordered_set<std::string> usedBindGroups;
                 for (const UGLIR::ResourceBinding &resource : mModule.reflection.resources)
@@ -1576,175 +1671,82 @@ namespace UGLC::CodeGen::MSLEmitter
                     }
                     if (usedBindGroups.insert(iter->second.bindGroupName).second)
                     {
-                        const MSLBindGroupLayout *bindGroupLayout = findBindGroupLayoutForResource(resource);
-                        if (bindGroupLayout != nullptr)
+                        if (const UGLIR::BindGroupBinding *bindGroup = findBindGroupForResource(resource))
                         {
                             mBindGroupParameters.push_back(MSLBindGroupParameter{
-                                .bindGroupName = bindGroupLayout->bindGroupName,
-                                .metalName = sanitizeMSLIdentifier(bindGroupLayout->bindGroupName),
-                                .typeName = sanitizeMSLIdentifier(bindGroupLayout->bindGroupTypeName.empty() ? bindGroupLayout->bindGroupName + "BindGroup" : bindGroupLayout->bindGroupTypeName),
-                                .metalBufferIndex = bindGroupLayout->metalBufferIndex,
+                                .bindGroupName = bindGroup->name,
+                                .metalName = sanitizeMSLIdentifier(bindGroup->name),
+                                .typeName = sanitizeMSLIdentifier(bindGroup->typeName.empty() ? bindGroup->name + "BindGroup" : bindGroup->typeName),
+                                .metalBufferIndex = bindGroup->bindGroupIndex,
                             });
                         }
                     }
 
                     if (resource.kind == UGLIR::ResourceKind::StorageBuffer)
                     {
-                        const std::string elementType = emitTypeName(resource.elementType, resource.sourceLocation);
-                        const bool readOnly = resource.accessMode == UGLIR::AccessMode::Read;
-                        const std::string addressSpace = readOnly ? "const device " : "device ";
-                        iter->second.helperDeclaration = addressSpace + elementType + "* " + iter->second.metalName;
-                        iter->second.argumentBufferFieldDeclaration = addressSpace + elementType + "* "
-                                                                      + sanitizeMSLIdentifier(iter->second.resourceFieldName)
-                                                                      + " [[id(" + std::to_string(iter->second.bindingIndex) + ")]]";
+                        const std::string addressSpace = effectiveMSLResourceAccessMode(resource) == UGLIR::AccessMode::Read ? "const device " : "device ";
+                        assignResourceTypeDeclarations(iter->second, addressSpace + emitTypeName(resource.elementType, resource.sourceLocation) + "*");
                         continue;
                     }
                     if (resource.kind == UGLIR::ResourceKind::UniformBuffer)
                     {
-                        const std::string elementType = emitTypeName(resource.elementType, resource.sourceLocation);
-                        iter->second.helperDeclaration = "constant " + elementType + "* " + iter->second.metalName;
-                        iter->second.argumentBufferFieldDeclaration = "constant " + elementType + "* "
-                                                                      + sanitizeMSLIdentifier(iter->second.resourceFieldName)
-                                                                      + " [[id(" + std::to_string(iter->second.bindingIndex) + ")]]";
+                        assignResourceTypeDeclarations(iter->second, "constant " + emitTypeName(resource.elementType, resource.sourceLocation) + "*");
                         continue;
                     }
                     if (resource.kind == UGLIR::ResourceKind::Texture || resource.kind == UGLIR::ResourceKind::StorageTexture)
                     {
-                        const std::string textureType = metalTextureObjectTypeName(resource.textureDimension);
-                        const auto usageIter = resourceUsage.find(resource.name);
-                        const MSLResourceUsage usage = usageIter == resourceUsage.end() ? MSLResourceUsage{} : usageIter->second;
-                        const std::string accessSuffix = metalTextureAccessSuffix(resource, usage);
-                        const std::string textureObjectType = textureType + "<" + metalTextureElementType(resource) + accessSuffix + ">";
+                        const UGLIR::AccessMode effectiveAccess = effectiveMSLResourceAccessMode(resource);
                         if (resource.resourceRole == UGLIR::ResourceRole::TextureValue && resource.arrayCount > 1u)
                         {
-                            const bool writable = resource.accessMode == UGLIR::AccessMode::ReadWrite;
-                            const std::string wrapperType = UGLC::CodeGen::MSL::getBindlessTextureWrapperFromTemplateType(writable, metalTextureElementType(resource));
+                            const std::string wrapperType = UGLC::CodeGen::MSL::getBindlessTextureWrapperFromTemplateType(
+                                effectiveAccess == UGLIR::AccessMode::ReadWrite, metalTextureElementType(resource));
                             if (wrapperType.empty())
                             {
                                 addDiagnostic(resource.sourceLocation, "Metal texture component array requires a supported scalar element type.");
                                 continue;
                             }
-                            iter->second.helperDeclaration = "device " + wrapperType + "* " + iter->second.metalName;
-                            iter->second.argumentBufferFieldDeclaration = "device " + wrapperType + "* "
-                                                                          + sanitizeMSLIdentifier(iter->second.resourceFieldName)
-                                                                          + " [[id(" + std::to_string(iter->second.bindingIndex) + ")]]";
+                            const std::string qualifier = UGLIR::isArgumentBackedResource(resource) ? "const device " : "device ";
+                            assignResourceTypeDeclarations(iter->second, qualifier + wrapperType + "*");
                             continue;
                         }
-                        const std::string textureParameterType = textureObjectType;
-                        iter->second.helperDeclaration = textureParameterType + " " + iter->second.metalName;
-                        iter->second.argumentBufferFieldDeclaration = textureParameterType + " "
-                                                                      + sanitizeMSLIdentifier(iter->second.resourceFieldName)
-                                                                      + " [[id(" + std::to_string(iter->second.bindingIndex) + ")]]";
+                        const std::string textureObjectType = metalTextureObjectTypeName(resource.textureDimension) + "<"
+                                                              + metalTextureElementType(resource) + metalTextureAccessSuffix(resource, effectiveAccess) + ">";
+                        assignResourceTypeDeclarations(iter->second, textureObjectType);
                         continue;
                     }
                     if (resource.kind == UGLIR::ResourceKind::Sampler)
                     {
-                        iter->second.helperDeclaration = "sampler " + iter->second.metalName;
-                        iter->second.argumentBufferFieldDeclaration = "sampler " + sanitizeMSLIdentifier(iter->second.resourceFieldName)
-                                                                      + " [[id(" + std::to_string(iter->second.bindingIndex) + ")]]";
+                        assignResourceTypeDeclarations(iter->second, "sampler");
                         continue;
                     }
-
                     addDiagnostic(resource.sourceLocation, "unsupported resource kind for Phase 8 MSL emission.");
                 }
-            }
-
-            /** Scans reachable UGLIR expressions to classify texture resource usage before emitting parameters. */
-            std::unordered_map<std::string, MSLResourceUsage> collectResourceUsage()
-            {
-                std::unordered_map<std::string, MSLResourceUsage> usage;
-                for (const UGLIR::Function &function : mModule.functions)
-                {
-                    collectStatementListResourceUsage(function.body, usage);
-                }
-                return usage;
             }
 
             /** Returns the texture DSL operation represented by a UGLIR call expression. */
             UGLC::CodeGen::TextureMemberCallKind textureMemberCallKindForExpression(const UGLIR::Expression &expression) const
             {
-                switch (expression.intrinsicCallKind)
+                static constexpr std::array<MSLTextureCallKindEntry, 11> kTextureCallKinds{{
+                    {UGLIR::IntrinsicCallKind::TextureRead, UGLC::CodeGen::TextureMemberCallKind::Read},
+                    {UGLIR::IntrinsicCallKind::TextureWrite, UGLC::CodeGen::TextureMemberCallKind::Write},
+                    {UGLIR::IntrinsicCallKind::TextureSample, UGLC::CodeGen::TextureMemberCallKind::Sample},
+                    {UGLIR::IntrinsicCallKind::TextureSampleLevel, UGLC::CodeGen::TextureMemberCallKind::SampleLevel},
+                    {UGLIR::IntrinsicCallKind::TextureSampleGrad, UGLC::CodeGen::TextureMemberCallKind::SampleGrad},
+                    {UGLIR::IntrinsicCallKind::TextureGather, UGLC::CodeGen::TextureMemberCallKind::Gather},
+                    {UGLIR::IntrinsicCallKind::TextureGatherRed, UGLC::CodeGen::TextureMemberCallKind::GatherRed},
+                    {UGLIR::IntrinsicCallKind::TextureGatherGreen, UGLC::CodeGen::TextureMemberCallKind::GatherGreen},
+                    {UGLIR::IntrinsicCallKind::TextureGatherBlue, UGLC::CodeGen::TextureMemberCallKind::GatherBlue},
+                    {UGLIR::IntrinsicCallKind::TextureGatherAlpha, UGLC::CodeGen::TextureMemberCallKind::GatherAlpha},
+                    {UGLIR::IntrinsicCallKind::TextureGetDimensions, UGLC::CodeGen::TextureMemberCallKind::GetDimensions},
+                }};
+                for (const MSLTextureCallKindEntry &entry : kTextureCallKinds)
                 {
-                case UGLIR::IntrinsicCallKind::TextureRead:
-                    return UGLC::CodeGen::TextureMemberCallKind::Read;
-                case UGLIR::IntrinsicCallKind::TextureWrite:
-                    return UGLC::CodeGen::TextureMemberCallKind::Write;
-                case UGLIR::IntrinsicCallKind::TextureSample:
-                    return UGLC::CodeGen::TextureMemberCallKind::Sample;
-                case UGLIR::IntrinsicCallKind::TextureSampleLevel:
-                    return UGLC::CodeGen::TextureMemberCallKind::SampleLevel;
-                case UGLIR::IntrinsicCallKind::TextureSampleGrad:
-                    return UGLC::CodeGen::TextureMemberCallKind::SampleGrad;
-                case UGLIR::IntrinsicCallKind::TextureGather:
-                    return UGLC::CodeGen::TextureMemberCallKind::Gather;
-                case UGLIR::IntrinsicCallKind::TextureGatherRed:
-                    return UGLC::CodeGen::TextureMemberCallKind::GatherRed;
-                case UGLIR::IntrinsicCallKind::TextureGatherGreen:
-                    return UGLC::CodeGen::TextureMemberCallKind::GatherGreen;
-                case UGLIR::IntrinsicCallKind::TextureGatherBlue:
-                    return UGLC::CodeGen::TextureMemberCallKind::GatherBlue;
-                case UGLIR::IntrinsicCallKind::TextureGatherAlpha:
-                    return UGLC::CodeGen::TextureMemberCallKind::GatherAlpha;
-                case UGLIR::IntrinsicCallKind::TextureGetDimensions:
-                    return UGLC::CodeGen::TextureMemberCallKind::GetDimensions;
-                default:
-                    return UGLC::CodeGen::TextureMemberCallKind::Unknown;
-                }
-            }
-
-            /** Scans a statement list for reflected resource operations. */
-            void collectStatementListResourceUsage(const std::vector<UGLIR::Statement> &statements,
-                                                   std::unordered_map<std::string, MSLResourceUsage> &usage)
-            {
-                for (const UGLIR::Statement &statement : statements)
-                {
-                    for (const UGLIR::Expression &expression : statement.expressions)
+                    if (entry.kind == expression.intrinsicCallKind)
                     {
-                        collectExpressionResourceUsage(expression, usage);
-                    }
-                    collectStatementListResourceUsage(statement.children, usage);
-                    collectStatementListResourceUsage(statement.elseChildren, usage);
-                    for (const UGLIR::SwitchCase &switchCase : statement.switchCases)
-                    {
-                        collectStatementListResourceUsage(switchCase.body, usage);
+                        return entry.callKind;
                     }
                 }
-            }
-
-            /** Scans one expression tree for reflected resource operations. */
-            void collectExpressionResourceUsage(const UGLIR::Expression &expression,
-                                                std::unordered_map<std::string, MSLResourceUsage> &usage)
-            {
-                if (expression.kind == UGLIR::ExpressionKind::Call && !expression.operands.empty())
-                {
-                    const std::string resourceName = resourceNameForAccessExpression(expression.operands.front());
-                    if (!resourceName.empty())
-                    {
-                        const UGLC::CodeGen::TextureMemberCallKind methodKind = textureMemberCallKindForExpression(expression);
-                        if (methodKind == UGLC::CodeGen::TextureMemberCallKind::Read ||
-                            methodKind == UGLC::CodeGen::TextureMemberCallKind::Sample ||
-                            methodKind == UGLC::CodeGen::TextureMemberCallKind::SampleLevel ||
-                            methodKind == UGLC::CodeGen::TextureMemberCallKind::SampleGrad ||
-                            methodKind == UGLC::CodeGen::TextureMemberCallKind::Gather ||
-                            methodKind == UGLC::CodeGen::TextureMemberCallKind::GatherRed ||
-                            methodKind == UGLC::CodeGen::TextureMemberCallKind::GatherGreen ||
-                            methodKind == UGLC::CodeGen::TextureMemberCallKind::GatherBlue ||
-                            methodKind == UGLC::CodeGen::TextureMemberCallKind::GatherAlpha)
-                        {
-                            usage[resourceName].readsTexture = true;
-                        }
-                        else if (methodKind == UGLC::CodeGen::TextureMemberCallKind::Write)
-                        {
-                            usage[resourceName].writesTexture = true;
-                        }
-                    }
-
-                }
-
-                for (const UGLIR::Expression &operand : expression.operands)
-                {
-                    collectExpressionResourceUsage(operand, usage);
-                }
+                return UGLC::CodeGen::TextureMemberCallKind::Unknown;
             }
 
             /** Emits helper function declarations so mutually ordered helper calls resolve in Metal. */
@@ -1775,7 +1777,7 @@ namespace UGLC::CodeGen::MSLEmitter
                     {
                         continue;
                     }
-                    emitFunction(stream, function, false);
+                    emitHelperFunction(stream, function);
                     stream << "\n";
                 }
             }
@@ -1803,77 +1805,44 @@ namespace UGLC::CodeGen::MSLEmitter
                 return nullptr;
             }
 
-            /** Adds any UniformBuffer resources that a call expression passes to helper thread-reference parameters. */
-            void collectUniformThreadCopyResourcesFromExpression(const UGLIR::Expression &expression,
-                                                                 std::unordered_set<std::string> &resourceNames) const
-            {
-                if (expression.kind == UGLIR::ExpressionKind::Call)
-                {
-                    const auto functionIter = mFunctionsByName.find(expression.name);
-                    if (functionIter != mFunctionsByName.end())
-                    {
-                        const UGLIR::Function &callee = *functionIter->second;
-                        size_t parameterIndex = 0;
-                        for (const UGLIR::Expression &operand : expression.operands)
-                        {
-                            if (isResourceAliasType(operand.type))
-                            {
-                                continue;
-                            }
-                            while (parameterIndex < callee.parameters.size() &&
-                                   isResourceAliasType(callee.parameters[parameterIndex].type))
-                            {
-                                ++parameterIndex;
-                            }
-                            if (parameterIndex >= callee.parameters.size())
-                            {
-                                break;
-                            }
-                            const UGLIR::FunctionParameter &parameter = callee.parameters[parameterIndex++];
-                            if (!parameter.isReference)
-                            {
-                                continue;
-                            }
-                            if (const MSLResourceParameter *resource = findUniformThreadReferenceResource(operand))
-                            {
-                                resourceNames.insert(resource->uglirName);
-                            }
-                        }
-                    }
-                }
-
-                for (const UGLIR::Expression &operand : expression.operands)
-                {
-                    collectUniformThreadCopyResourcesFromExpression(operand, resourceNames);
-                }
-            }
-
-            /** Adds any UniformBuffer resources that statements pass to helper thread-reference parameters. */
-            void collectUniformThreadCopyResourcesFromStatements(const std::vector<UGLIR::Statement> &statements,
-                                                                 std::unordered_set<std::string> &resourceNames) const
-            {
-                for (const UGLIR::Statement &statement : statements)
-                {
-                    for (const UGLIR::Expression &expression : statement.expressions)
-                    {
-                        collectUniformThreadCopyResourcesFromExpression(expression, resourceNames);
-                    }
-                    collectUniformThreadCopyResourcesFromStatements(statement.children, resourceNames);
-                    collectUniformThreadCopyResourcesFromStatements(statement.elseChildren, resourceNames);
-                    for (const UGLIR::SwitchCase &switchCase : statement.switchCases)
-                    {
-                        collectUniformThreadCopyResourcesFromStatements(switchCase.body, resourceNames);
-                    }
-                }
-            }
-
             /** Emits local thread copies for UniformBuffer records that must bind to helper reference parameters. */
             void emitUniformThreadCopyDeclarations(std::ostringstream &stream,
                                                    const UGLIR::Function &function,
                                                    int indentLevel)
             {
                 std::unordered_set<std::string> resourceNames;
-                collectUniformThreadCopyResourcesFromStatements(function.body, resourceNames);
+                UGLIR::forEachStatementExpression(function.body, [&](const UGLIR::Expression &expression) {
+                    if (expression.kind != UGLIR::ExpressionKind::Call)
+                    {
+                        return;
+                    }
+                    const auto functionIter = mFunctionsByName.find(expression.name);
+                    if (functionIter == mFunctionsByName.end())
+                    {
+                        return;
+                    }
+                    const UGLIR::Function &callee = *functionIter->second;
+                    size_t parameterIndex = 0;
+                    for (const UGLIR::Expression &operand : expression.operands)
+                    {
+                        if (isResourceAliasType(operand.type))
+                        {
+                            continue;
+                        }
+                        const UGLIR::FunctionParameter *parameter = nextEmittedHelperParameter(callee, parameterIndex);
+                        if (parameter == nullptr)
+                        {
+                            break;
+                        }
+                        if (parameter->isReference)
+                        {
+                            if (const MSLResourceParameter *resource = findUniformThreadReferenceResource(operand))
+                            {
+                                resourceNames.insert(resource->uglirName);
+                            }
+                        }
+                    }
+                });
                 if (resourceNames.empty())
                 {
                     return;
@@ -1945,7 +1914,9 @@ namespace UGLC::CodeGen::MSLEmitter
                        << entryPointNameForEntryKind(function.entryKind) << "(\n";
                 std::vector<std::string> parameters;
                 if (mModule.reflection.arguments.enabled)
+                {
                     parameters.push_back("constant UGLArgs* __ugl_args [[buffer(" + std::to_string(MetalArgumentRootBufferIndex) + ")]]");
+                }
                 for (const MSLBindGroupParameter &bindGroup : mBindGroupParameters)
                 {
                     parameters.push_back("const constant " + bindGroup.typeName + "* " + bindGroup.metalName
@@ -1953,10 +1924,10 @@ namespace UGLC::CodeGen::MSLEmitter
                 }
                 if (isCompute)
                 {
-                    parameters.push_back("uint __uglc_hidden_wave_lane_index [[thread_index_in_simdgroup]]");
-                    parameters.push_back("uint __uglc_hidden_wave_lane_count [[threads_per_simdgroup]]");
+                    parameters.push_back("uint " + mHiddenWaveLaneIndexName + " [[thread_index_in_simdgroup]]");
+                    parameters.push_back("uint " + mHiddenWaveLaneCountName + " [[threads_per_simdgroup]]");
                 }
-                if (functionUsesDrawEntityParameters(function) && !functionHasInstanceIDParameter(function))
+                if (functionUsesDrawEntityParameters(function) && !findInstanceIDParameterName(function).has_value())
                 {
                     parameters.push_back("uint __uglc_draw_instance_id [[instance_id]]");
                 }
@@ -2003,49 +1974,79 @@ namespace UGLC::CodeGen::MSLEmitter
                 const UGLIR::Function *previousFunction = mCurrentFunction;
                 mCurrentFunction = &function;
                 mEmittingEntryBody = true;
-                stream << "{\n";
-                emitUniformThreadCopyDeclarations(stream, function, 1);
-                if (!pixelLocalInputParameters.empty())
                 {
-                    for (const MSLPixelLocalInputParameter *inputParameter : pixelLocalInputParameters)
+                    LocalScopeGuard functionScope(mLocalNameScopes);
+                    for (const UGLIR::FunctionParameter &parameter : function.parameters)
                     {
-                        stream << "    " << inputParameter->inputStructName << " " << inputParameter->parameterName << ";\n";
-                        for (const MSLPixelLocalInputAttachment &attachment : inputParameter->attachments)
+                        if (!isResourceAliasType(parameter.type))
                         {
-                            stream << "    " << inputParameter->parameterName << "." << sanitizeMSLIdentifier(attachment.fieldName)
-                                   << " = " << attachment.metalParameterName << ";\n";
+                            declareLocalName(parameter.name);
                         }
                     }
+                    stream << "{\n";
+                    emitUniformThreadCopyDeclarations(stream, function, 1);
+                    if (!pixelLocalInputParameters.empty())
+                    {
+                        for (const MSLPixelLocalInputParameter *inputParameter : pixelLocalInputParameters)
+                        {
+                            stream << "    " << inputParameter->inputStructName << " " << inputParameter->parameterName << ";\n";
+                            const UGLIR::Type *inputStructType = findType(inputParameter->parameterTypeName);
+                            for (const MSLPixelLocalInputAttachment &attachment : inputParameter->attachments)
+                            {
+                                std::string fieldMetalType;
+                                if (inputStructType != nullptr)
+                                {
+                                    for (const UGLIR::TypeField &field : inputStructType->fields)
+                                    {
+                                        if (field.name == attachment.fieldName)
+                                        {
+                                            fieldMetalType = emitTypeName(field.type, field.sourceLocation);
+                                            break;
+                                        }
+                                    }
+                                }
+                                const std::string convertedValue = fieldMetalType.empty() || fieldMetalType == attachment.metalTypeName
+                                                                       ? attachment.metalParameterName
+                                                                       : fieldMetalType + "(" + attachment.metalParameterName + ")";
+                                stream << "    " << inputParameter->parameterName << "." << sanitizeMSLIdentifier(attachment.fieldName)
+                                       << " = " << convertedValue << ";\n";
+                            }
+                        }
+                    }
+                    emitDrawEntityParameterMaterialization(stream, function, 1);
+                    for (const UGLIR::Statement &statement : function.body)
+                    {
+                        emitStatement(stream, statement, 1);
+                    }
+                    stream << "}\n";
                 }
-                emitDrawEntityParameterMaterialization(stream, function, 1);
-                for (const UGLIR::Statement &statement : function.body)
-                {
-                    emitStatement(stream, statement, 1);
-                }
-                stream << "}\n";
                 mEmittingEntryBody = false;
                 mCurrentFunction = previousFunction;
             }
 
             /** Emits one helper function using the function name preserved by UGLIR lowering. */
-            void emitFunction(std::ostringstream &stream, const UGLIR::Function &function, bool forceComputeEntry)
+            void emitHelperFunction(std::ostringstream &stream, const UGLIR::Function &function)
             {
-                if (forceComputeEntry)
-                {
-                    emitEntryFunction(stream, function);
-                    return;
-                }
-
                 const UGLIR::Function *previousFunction = mCurrentFunction;
                 mCurrentFunction = &function;
                 stream << emitFunctionSignature(function) << "\n";
-                stream << "{\n";
-                emitUniformThreadCopyDeclarations(stream, function, 1);
-                for (const UGLIR::Statement &statement : function.body)
                 {
-                    emitStatement(stream, statement, 1);
+                    LocalScopeGuard functionScope(mLocalNameScopes);
+                    for (const UGLIR::FunctionParameter &parameter : function.parameters)
+                    {
+                        if (!isResourceAliasType(parameter.type))
+                        {
+                            declareLocalName(parameter.name);
+                        }
+                    }
+                    stream << "{\n";
+                    emitUniformThreadCopyDeclarations(stream, function, 1);
+                    for (const UGLIR::Statement &statement : function.body)
+                    {
+                        emitStatement(stream, statement, 1);
+                    }
+                    stream << "}\n";
                 }
-                stream << "}\n";
                 mCurrentFunction = previousFunction;
             }
 
@@ -2062,7 +2063,11 @@ namespace UGLC::CodeGen::MSLEmitter
                 }
 
                 const std::string typeName = emitTypeName(parameter.type, parameter.sourceLocation);
-                if (parameter.isReference)
+                const bool isOpaqueResourceHandle = parameterType != nullptr &&
+                    (parameterType->kind == UGLIR::TypeKind::Sampler ||
+                     parameterType->kind == UGLIR::TypeKind::Texture ||
+                     (parameter.isConstReference && parameterType->kind == UGLIR::TypeKind::Buffer));
+                if (parameter.isReference && !isOpaqueResourceHandle)
                 {
                     return std::string(parameter.isConstReference ? "const thread " : "thread ") + typeName + "& " + parameterName;
                 }
@@ -2074,7 +2079,10 @@ namespace UGLC::CodeGen::MSLEmitter
             {
                 std::string result = "inline __attribute__((always_inline)) " + emitTypeName(function.returnType, function.sourceLocation) + " " + sanitizeMSLIdentifier(function.name) + "(";
                 std::vector<std::string> parameters;
-                if (mModule.reflection.arguments.enabled) parameters.push_back("constant UGLArgs* __ugl_args");
+                if (mModule.reflection.arguments.enabled)
+                {
+                    parameters.push_back("constant UGLArgs* __ugl_args");
+                }
                 for (const UGLIR::FunctionParameter &parameter : function.parameters)
                 {
                     if (isResourceAliasType(parameter.type))
@@ -2083,9 +2091,13 @@ namespace UGLC::CodeGen::MSLEmitter
                     }
                     parameters.push_back(emitHelperParameterDeclaration(parameter));
                 }
-                for (size_t resourceIndex = 0; resourceIndex < mModule.reflection.resources.size(); ++resourceIndex)
+                const auto usageIter = mFunctionResourceUsage.find(&function);
+                for (size_t resourceIndex = 0; usageIter != mFunctionResourceUsage.end() && resourceIndex < mModule.reflection.resources.size(); ++resourceIndex)
                 {
-                    if (!mFunctionResourceUsage.at(&function).requiredResources[resourceIndex]) continue;
+                    if (!usageIter->second.requiredResources[resourceIndex])
+                    {
+                        continue;
+                    }
                     const UGLIR::ResourceBinding &resource = mModule.reflection.resources[resourceIndex];
                     const auto iter = mResourcesByUGLIRName.find(resource.name);
                     if (iter != mResourcesByUGLIRName.end() && !iter->second.helperDeclaration.empty())
@@ -2093,16 +2105,12 @@ namespace UGLC::CodeGen::MSLEmitter
                         parameters.push_back(iter->second.helperDeclaration);
                     }
                 }
-                for (size_t index = 0; index < parameters.size(); ++index)
+                if (mFunctionUsesWaveHiddenParams.contains(&function))
                 {
-                    result += parameters[index];
-                    if (index + 1 < parameters.size())
-                    {
-                        result += ", ";
-                    }
+                    parameters.push_back("uint " + mHiddenWaveLaneIndexName);
+                    parameters.push_back("uint " + mHiddenWaveLaneCountName);
                 }
-                result += ")";
-                return result;
+                return result + joinCommaSeparated(parameters) + ")";
             }
 
             /** Emits one entry parameter and maps supported UGLIR semantics to Metal attributes. */
@@ -2110,34 +2118,29 @@ namespace UGLC::CodeGen::MSLEmitter
             {
                 const std::string typeName = emitTypeName(parameter.type, parameter.sourceLocation);
                 const std::string parameterName = sanitizeMSLIdentifier(parameter.name);
-                switch (parameter.semanticKind)
+                static constexpr std::array<MSLEntrySemanticRule, 12> kEntrySemanticRules{{
+                    {UGLIR::BuiltinSemanticKind::DispatchThreadID, "[[thread_position_in_grid]]", false},
+                    {UGLIR::BuiltinSemanticKind::GroupThreadID, "[[thread_position_in_threadgroup]]", false},
+                    {UGLIR::BuiltinSemanticKind::GroupID, "[[threadgroup_position_in_grid]]", false},
+                    {UGLIR::BuiltinSemanticKind::GroupIndex, "[[thread_index_in_threadgroup]]", true},
+                    {UGLIR::BuiltinSemanticKind::VertexID, "[[vertex_id]]", true},
+                    {UGLIR::BuiltinSemanticKind::InstanceID, "[[instance_id]]", true},
+                    {UGLIR::BuiltinSemanticKind::PixelCoord, "[[position]]", false},
+                    {UGLIR::BuiltinSemanticKind::SampleIndex, "[[sample_id]]", true},
+                    {UGLIR::BuiltinSemanticKind::Barycentrics, "[[barycentric_coord]]", false},
+                    {UGLIR::BuiltinSemanticKind::PrimitiveID, "[[primitive_id]]", true},
+                    {UGLIR::BuiltinSemanticKind::StageInput, "[[stage_in]]", false},
+                    {UGLIR::BuiltinSemanticKind::VertexInput, "[[stage_in]]", false},
+                }};
+                for (const MSLEntrySemanticRule &rule : kEntrySemanticRules)
                 {
-                case UGLIR::BuiltinSemanticKind::DispatchThreadID:
-                    return typeName + " " + parameterName + " [[thread_position_in_grid]]";
-                case UGLIR::BuiltinSemanticKind::GroupThreadID:
-                    return typeName + " " + parameterName + " [[thread_position_in_threadgroup]]";
-                case UGLIR::BuiltinSemanticKind::GroupID:
-                    return typeName + " " + parameterName + " [[threadgroup_position_in_grid]]";
-                case UGLIR::BuiltinSemanticKind::GroupIndex:
-                    return "uint " + parameterName + " [[thread_index_in_threadgroup]]";
-                case UGLIR::BuiltinSemanticKind::VertexID:
-                    return "uint " + parameterName + " [[vertex_id]]";
-                case UGLIR::BuiltinSemanticKind::InstanceID:
-                    return "uint " + parameterName + " [[instance_id]]";
-                case UGLIR::BuiltinSemanticKind::PixelCoord:
-                    return typeName + " " + parameterName + " [[position]]";
-                case UGLIR::BuiltinSemanticKind::SampleIndex:
-                    return "uint " + parameterName + " [[sample_id]]";
-                case UGLIR::BuiltinSemanticKind::Barycentrics:
-                    return typeName + " " + parameterName + " [[barycentric_coord]]";
-                case UGLIR::BuiltinSemanticKind::PrimitiveID:
-                    return "uint " + parameterName + " [[primitive_id]]";
-                case UGLIR::BuiltinSemanticKind::StageInput:
-                case UGLIR::BuiltinSemanticKind::VertexInput:
-                    return typeName + " " + parameterName + " [[stage_in]]";
-                case UGLIR::BuiltinSemanticKind::None:
-                    break;
-                default:
+                    if (rule.semanticKind == parameter.semanticKind)
+                    {
+                        return (rule.forceUIntType ? std::string("uint") : typeName) + " " + parameterName + " " + rule.attribute;
+                    }
+                }
+                if (parameter.semanticKind != UGLIR::BuiltinSemanticKind::None)
+                {
                     addDiagnostic(parameter.sourceLocation,
                                   "unsupported entry semantic \"" + UGLIR::semanticDisplayName(parameter.semanticKind, parameter.semanticIndex) + "\".");
                     return typeName + " " + parameterName;
@@ -2147,13 +2150,6 @@ namespace UGLC::CodeGen::MSLEmitter
                 {
                     return typeName + " " + parameterName + " [[stage_in]]";
                 }
-                if (parameter.semanticKind == UGLIR::BuiltinSemanticKind::None)
-                {
-                    return typeName + " " + parameterName;
-                }
-
-                addDiagnostic(parameter.sourceLocation,
-                              "unsupported entry semantic \"" + UGLIR::semanticDisplayName(parameter.semanticKind, parameter.semanticIndex) + "\".");
                 return typeName + " " + parameterName;
             }
 
@@ -2171,21 +2167,8 @@ namespace UGLC::CodeGen::MSLEmitter
                 return false;
             }
 
-            /** Returns true when one entry function already exposes the raw Metal instance_id parameter. */
-            bool functionHasInstanceIDParameter(const UGLIR::Function &function) const
-            {
-                for (const UGLIR::FunctionParameter &parameter : function.parameters)
-                {
-                    if (parameter.semanticKind == UGLIR::BuiltinSemanticKind::InstanceID)
-                    {
-                        return true;
-                    }
-                }
-                return false;
-            }
-
-            /** Returns the local expression that carries the Metal instance_id value for draw entity decoding. */
-            std::string drawEntityInstanceIDSourceExpression(const UGLIR::Function &function) const
+            /** Returns the sanitized name of the entry's explicit instance_id parameter when present. */
+            std::optional<std::string> findInstanceIDParameterName(const UGLIR::Function &function) const
             {
                 for (const UGLIR::FunctionParameter &parameter : function.parameters)
                 {
@@ -2194,13 +2177,20 @@ namespace UGLC::CodeGen::MSLEmitter
                         return sanitizeMSLIdentifier(parameter.name);
                     }
                 }
-                return "__uglc_draw_instance_id";
+                return std::nullopt;
+            }
+
+            /** Returns the local expression that carries the Metal instance_id value for draw entity decoding. */
+            std::string drawEntityInstanceIDSourceExpression(const UGLIR::Function &function) const
+            {
+                return findInstanceIDParameterName(function).value_or("__uglc_draw_instance_id");
             }
 
             /** Emits a statement list wrapped in braces at the requested indentation level. */
             void emitStatementListAsBlock(std::ostringstream &stream, const std::vector<UGLIR::Statement> &statements, int indentLevel)
             {
                 stream << makeIndent(indentLevel) << "{\n";
+                LocalScopeGuard blockScope(mLocalNameScopes);
                 for (const UGLIR::Statement &statement : statements)
                 {
                     emitStatement(stream, statement, indentLevel + 1);
@@ -2276,9 +2266,15 @@ namespace UGLC::CodeGen::MSLEmitter
                 const UGLIR::Type *type = findType(statement.type);
                 if (type != nullptr && type->kind == UGLIR::TypeKind::Array)
                 {
-                    const UGLIR::Type *elementType = findType(type->elementType);
-                    const bool isWorkgroupArray = elementType != nullptr && elementType->kind == UGLIR::TypeKind::Workgroup;
-                    const std::string valueTypeName = isWorkgroupArray ? workgroupElementTypeName(type->elementType, statement.sourceLocation) : type->elementType;
+                    const UGLIR::Type *leafType = type;
+                    std::string leafTypeName = statement.type;
+                    while (leafType != nullptr && leafType->kind == UGLIR::TypeKind::Array)
+                    {
+                        leafTypeName = leafType->elementType;
+                        leafType = findType(leafTypeName);
+                    }
+                    const bool isWorkgroupArray = leafType != nullptr && leafType->kind == UGLIR::TypeKind::Workgroup;
+                    const std::string valueTypeName = isWorkgroupArray ? workgroupElementTypeName(leafTypeName, statement.sourceLocation) : leafTypeName;
                     result = std::string(isWorkgroupArray ? "threadgroup " : "") + emitTypeName(valueTypeName, statement.sourceLocation) + " "
                            + sanitizeMSLIdentifier(statement.name) + emitArrayDimensions(*type);
                 }
@@ -2302,6 +2298,10 @@ namespace UGLC::CodeGen::MSLEmitter
                     {
                         result += " = " + emitExpression(statement.expressions.front());
                     }
+                }
+                if (!isResourceAliasType(statement.type))
+                {
+                    declareLocalName(statement.name);
                 }
                 return result;
             }
@@ -2343,26 +2343,17 @@ namespace UGLC::CodeGen::MSLEmitter
                 if (returnType == nullptr || returnType->kind != UGLIR::TypeKind::Struct)
                 {
                     addDiagnostic(statement.sourceLocation, "MSL vertex entry \"" + mCurrentFunction->name + "\" must return a record type with a [[Position]] field.");
-                    stream << makeIndent(indentLevel) << "return " << emitExpression(statement.expressions.front()) << ";\n";
-                    return;
                 }
-
-                const UGLIR::TypeField *positionField = nullptr;
-                for (const UGLIR::TypeField &field : returnType->fields)
+                else
                 {
-                    if (field.semanticKind == UGLIR::BuiltinSemanticKind::Position)
+                    const bool hasPosition = std::any_of(returnType->fields.begin(), returnType->fields.end(), [](const UGLIR::TypeField &field) {
+                        return field.semanticKind == UGLIR::BuiltinSemanticKind::Position;
+                    });
+                    if (!hasPosition)
                     {
-                        positionField = &field;
-                        break;
+                        addDiagnostic(statement.sourceLocation, "MSL vertex output record \"" + mCurrentFunction->returnType + "\" is missing required [[Position]] field.");
                     }
                 }
-                if (positionField == nullptr)
-                {
-                    addDiagnostic(statement.sourceLocation, "MSL vertex output record \"" + mCurrentFunction->returnType + "\" is missing required [[Position]] field.");
-                    stream << makeIndent(indentLevel) << "return " << emitExpression(statement.expressions.front()) << ";\n";
-                    return;
-                }
-
                 stream << makeIndent(indentLevel) << "return " << emitExpression(statement.expressions.front()) << ";\n";
             }
 
@@ -2384,21 +2375,54 @@ namespace UGLC::CodeGen::MSLEmitter
                 }
             }
 
-            /** Emits a UGLIR for loop using the Phase-3 statement encoding contract. */
+            /** Emits a UGLIR for loop using explicit init/condition/increment metadata. */
             void emitForStatement(std::ostringstream &stream, const UGLIR::Statement &statement, int indentLevel)
             {
-                const bool hasInit = !statement.children.empty();
-                const std::string init = hasInit ? emitVariableDeclaration(statement.children.front()) : std::string();
-                const std::string condition = !statement.expressions.empty() ? emitExpression(statement.expressions.front()) : std::string();
-                const std::string increment = statement.expressions.size() > 1 ? emitExpression(statement.expressions[1]) : std::string();
+                LocalScopeGuard forScope(mLocalNameScopes);
+                const UGLIR::DecodedForStatement decoded = UGLIR::decodeForStatement(statement);
+
+                const bool inlineSingleInit = decoded.initCount == 1u &&
+                    (statement.children.front().kind == UGLIR::StatementKind::VariableDeclaration ||
+                     (statement.children.front().kind == UGLIR::StatementKind::Expression &&
+                      !statement.children.front().expressions.empty()));
+                const bool needsInitScope = decoded.initCount > 0u && !inlineSingleInit;
+                if (needsInitScope)
+                {
+                    stream << makeIndent(indentLevel) << "{\n";
+                    ++indentLevel;
+                    for (size_t i = 0u; i < decoded.initCount; ++i)
+                    {
+                        emitStatement(stream, statement.children[i], indentLevel);
+                    }
+                }
+
+                std::string init;
+                if (inlineSingleInit)
+                {
+                    const auto &initStmt = statement.children.front();
+                    init = initStmt.kind == UGLIR::StatementKind::VariableDeclaration
+                               ? emitVariableDeclaration(initStmt)
+                               : emitExpression(initStmt.expressions.front());
+                }
+
+                const std::string condition = decoded.condition != nullptr ? emitExpression(*decoded.condition) : std::string();
+                const std::string increment = decoded.increment != nullptr ? emitExpression(*decoded.increment) : std::string();
 
                 stream << makeIndent(indentLevel) << "for (" << init << "; " << condition << "; " << increment << ")\n";
                 stream << makeIndent(indentLevel) << "{\n";
-                for (size_t index = hasInit ? 1u : 0u; index < statement.children.size(); ++index)
                 {
-                    emitStatement(stream, statement.children[index], indentLevel + 1);
+                    LocalScopeGuard bodyScope(mLocalNameScopes);
+                    for (size_t index = decoded.initCount; index < statement.children.size(); ++index)
+                    {
+                        emitStatement(stream, statement.children[index], indentLevel + 1);
+                    }
                 }
                 stream << makeIndent(indentLevel) << "}\n";
+                if (needsInitScope)
+                {
+                    --indentLevel;
+                    stream << makeIndent(indentLevel) << "}\n";
+                }
             }
 
             /** Emits a UGLIR while loop. */
@@ -2439,19 +2463,22 @@ namespace UGLC::CodeGen::MSLEmitter
 
                 stream << makeIndent(indentLevel) << "switch (" << emitExpression(statement.expressions.front()) << ")\n";
                 stream << makeIndent(indentLevel) << "{\n";
-                for (const UGLIR::SwitchCase &switchCase : statement.switchCases)
                 {
-                    if (switchCase.isDefault)
+                    LocalScopeGuard switchScope(mLocalNameScopes);
+                    for (const UGLIR::SwitchCase &switchCase : statement.switchCases)
                     {
-                        stream << makeIndent(indentLevel + 1) << "default:\n";
-                    }
-                    for (const UGLIR::Expression &label : switchCase.labels)
-                    {
-                        stream << makeIndent(indentLevel + 1) << "case " << emitExpression(label) << ":\n";
-                    }
-                    for (const UGLIR::Statement &child : switchCase.body)
-                    {
-                        emitStatement(stream, child, indentLevel + 2);
+                        if (switchCase.isDefault)
+                        {
+                            stream << makeIndent(indentLevel + 1) << "default:\n";
+                        }
+                        for (const UGLIR::Expression &label : switchCase.labels)
+                        {
+                            stream << makeIndent(indentLevel + 1) << "case " << emitExpression(label) << ":\n";
+                        }
+                        for (const UGLIR::Statement &child : switchCase.body)
+                        {
+                            emitStatement(stream, child, indentLevel + 2);
+                        }
                     }
                 }
                 stream << makeIndent(indentLevel) << "}\n";
@@ -2483,18 +2510,26 @@ namespace UGLC::CodeGen::MSLEmitter
                     return emitLiteralExpression(expression);
                 case UGLIR::ExpressionKind::ThisRef:
                     return emitThisRefExpression(expression.sourceLocation);
-	                case UGLIR::ExpressionKind::DeclRef:
-	                    if (const MSLResourceParameter *resource = findResourceParameterForExpression(expression))
-	                    {
-	                        return resourceAccessExpression(*resource);
-	                    }
-                        if (mModule.reflection.arguments.enabled)
+                case UGLIR::ExpressionKind::DeclRef:
+                    if (isShadowedByLocalOrParameter(expression.name))
+                    {
+                        return sanitizeMSLIdentifier(expression.name);
+                    }
+                    if (const MSLResourceParameter *resource = findResourceParameterForExpression(expression))
+                    {
+                        return resourceAccessExpression(*resource);
+                    }
+                    if (mModule.reflection.arguments.enabled)
+                    {
+                        for (const auto &parameter : mModule.reflection.arguments.parameters)
                         {
-                            for (const auto &parameter : mModule.reflection.arguments.parameters)
-                                if (parameter.name == expression.name)
-                                    return "__ugl_read_" + sanitizeMSLIdentifier(parameter.name) + "(__ugl_args)";
+                            if (parameter.name == expression.name)
+                            {
+                                return "__ugl_read_" + sanitizeMSLIdentifier(parameter.name) + "(__ugl_args)";
+                            }
                         }
-	                    return sanitizeMSLIdentifier(expression.name);
+                    }
+                    return sanitizeMSLIdentifier(expression.name);
                 case UGLIR::ExpressionKind::MemberRef:
                     return emitMemberRefExpression(expression);
                 case UGLIR::ExpressionKind::Subscript:
@@ -2505,13 +2540,6 @@ namespace UGLC::CodeGen::MSLEmitter
                     return emitConstructExpression(expression);
                 case UGLIR::ExpressionKind::Cast:
                     return emitCastExpression(expression);
-                case UGLIR::ExpressionKind::Load:
-                    if (expression.operands.empty())
-                    {
-                        addDiagnostic(expression.sourceLocation, "cast/load expression is missing its operand.");
-                        return {};
-                    }
-                    return emitExpression(expression.operands.front());
                 case UGLIR::ExpressionKind::Binary:
                     return emitBinaryExpression(expression);
                 case UGLIR::ExpressionKind::Unary:
@@ -2528,26 +2556,24 @@ namespace UGLC::CodeGen::MSLEmitter
             /** Emits a typed literal with Metal suffixes where UGLIR carries enough information. */
             std::string emitLiteralExpression(const UGLIR::Expression &expression)
             {
-                if (const auto valueType = describeValueType(expression.type);
-                    valueType.has_value() && valueType->scalarKind == UGLIR::ScalarKind::Half &&
-                    valueType->vectorWidth == 1u && valueType->matrixColumns == 0)
+                if (isScalarValueType(expression.type, UGLIR::ScalarKind::Half))
                 {
                     UGLIR::Expression floatLiteral = expression;
                     floatLiteral.type = "f32";
                     return "half(" + emitLiteralExpression(floatLiteral) + ")";
                 }
-                if (isBooleanValueType(expression.type))
+                if (isScalarValueType(expression.type, UGLIR::ScalarKind::Bool))
                 {
                     return expression.value == "0" ? "false" : expression.value == "1" ? "true" : expression.value;
                 }
-                if (isUnsignedIntegerValueType(expression.type))
+                if (isScalarValueType(expression.type, UGLIR::ScalarKind::UInt))
                 {
                     if (!expression.value.empty() && expression.value.back() != 'u' && expression.value.back() != 'U')
                     {
                         return expression.value + "u";
                     }
                 }
-                if (isFloatValueType(expression.type))
+                if (isScalarValueType(expression.type, UGLIR::ScalarKind::Float))
                 {
                     if (expression.value.find('.') == std::string::npos && expression.value.find('e') == std::string::npos && expression.value.find('E') == std::string::npos)
                     {
@@ -2561,7 +2587,9 @@ namespace UGLC::CodeGen::MSLEmitter
             std::string emitMemberRefExpression(const UGLIR::Expression &expression)
             {
                 if (std::string component = emitStorageVectorComponent(expression); !component.empty())
+                {
                     return component;
+                }
                 if (const MSLResourceParameter *resource = findResourceParameterForExpression(expression))
                 {
                     return resourceAccessExpression(*resource);
@@ -2607,14 +2635,17 @@ namespace UGLC::CodeGen::MSLEmitter
                     }
                 }
 
-                std::string result = emitExpression(arrayExpression.operands.back());
-                for (size_t reverseIndex = arrayExpression.operands.size() - 1u; reverseIndex > 0u; --reverseIndex)
+                std::string elements;
+                for (size_t i = 0u; i < arrayExpression.operands.size(); ++i)
                 {
-                    const size_t operandIndex = reverseIndex - 1u;
-                    result = "((" + indexText + " == " + std::to_string(operandIndex) + "u) ? "
-                           + emitExpression(arrayExpression.operands[operandIndex]) + " : " + result + ")";
+                    if (i > 0u)
+                    {
+                        elements += ", ";
+                    }
+                    elements += emitExpression(arrayExpression.operands[i]);
                 }
-                return result;
+                const std::string elemTypeName = emitTypeName(arrayType->elementType, arrayExpression.sourceLocation);
+                return "(array<" + elemTypeName + ", " + std::to_string(arrayExpression.operands.size()) + ">{" + elements + "}[" + indexText + "])";
             }
 
             /** Emits an array or resource subscript expression. */
@@ -2626,7 +2657,9 @@ namespace UGLC::CodeGen::MSLEmitter
                     return {};
                 }
                 if (std::string component = emitStorageVectorComponent(expression); !component.empty())
+                {
                     return component;
+                }
                 if (expression.operands[0].kind == UGLIR::ExpressionKind::Construct)
                 {
                     if (std::string inlineArraySubscript = emitInlineArrayConstructSubscript(expression.operands[0], expression.operands[1]);
@@ -2692,24 +2725,35 @@ namespace UGLC::CodeGen::MSLEmitter
                     {
                         if (isTextureResourceKind(resource->kind) && methodKind != UGLC::CodeGen::TextureMemberCallKind::Unknown)
                         {
-                            return emitTextureMemberCallExpression(expression, *resource, methodKind);
+                            return emitTextureMemberCallExpression(expression, resourceAccessExpression(*resource), *resource, methodKind);
                         }
                     }
                     if (methodKind != UGLC::CodeGen::TextureMemberCallKind::Unknown &&
                         isTextureValueExpression(expression.operands.front()))
                     {
-                        return emitTextureValueMemberCallExpression(expression, methodKind);
+                        if (const UGLIR::Type *textureType = findType(expression.operands.front().type))
+                        {
+                            MSLResourceParameter valueResource;
+                            valueResource.kind = textureType->resourceKind;
+                            valueResource.textureDimension = textureType->textureDimension;
+                            valueResource.textureFormat = textureType->textureFormat;
+                            valueResource.elementType = textureType->elementType;
+                            return emitTextureMemberCallExpression(expression, emitExpression(expression.operands.front()), valueResource, methodKind);
+                        }
+                        addDiagnostic(expression.sourceLocation, "texture value intrinsic is missing its resource type.");
+                        return {};
                     }
                     if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::UniformBufferRead)
                     {
-                        const MSLResourceParameter *resource = findResourceParameterForExpression(expression.operands.front());
                         if (resource != nullptr && resource->kind == UGLIR::ResourceKind::UniformBuffer)
                         {
                             return "(*" + resourceAccessExpression(*resource) + ")";
                         }
                         const auto *bufferType = findType(expression.operands.front().type);
                         if (bufferType != nullptr && bufferType->kind == UGLIR::TypeKind::Buffer && bufferType->resourceKind == UGLIR::ResourceKind::UniformBuffer)
+                        {
                             return "(*" + emitExpression(expression.operands.front()) + ")";
+                        }
                         return emitExpression(expression.operands.front());
                     }
                     if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::InputAttachmentRead)
@@ -2731,7 +2775,10 @@ namespace UGLC::CodeGen::MSLEmitter
                 {
                     calleeFunction = calleeIter->second;
                 }
-                if (calleeFunction != nullptr && mModule.reflection.arguments.enabled) arguments.push_back("__ugl_args");
+                if (calleeFunction != nullptr && mModule.reflection.arguments.enabled)
+                {
+                    arguments.push_back("__ugl_args");
+                }
                 size_t parameterIndex = 0;
                 for (const UGLIR::Expression &operand : expression.operands)
                 {
@@ -2746,9 +2793,13 @@ namespace UGLC::CodeGen::MSLEmitter
                 }
                 if (calleeFunction != nullptr && !calleeFunction->isEntryPoint)
                 {
-                    for (size_t resourceIndex = 0; resourceIndex < mModule.reflection.resources.size(); ++resourceIndex)
+                    const auto usageIter = mFunctionResourceUsage.find(calleeFunction);
+                    for (size_t resourceIndex = 0; usageIter != mFunctionResourceUsage.end() && resourceIndex < mModule.reflection.resources.size(); ++resourceIndex)
                     {
-                        if (!mFunctionResourceUsage.at(calleeFunction).requiredResources[resourceIndex]) continue;
+                        if (!usageIter->second.requiredResources[resourceIndex])
+                        {
+                            continue;
+                        }
                         const UGLIR::ResourceBinding &resource = mModule.reflection.resources[resourceIndex];
                         const auto iter = mResourcesByUGLIRName.find(resource.name);
                         if (iter != mResourcesByUGLIRName.end() && !iter->second.metalName.empty())
@@ -2756,17 +2807,13 @@ namespace UGLC::CodeGen::MSLEmitter
                             arguments.push_back(resourceAccessExpression(iter->second));
                         }
                     }
-                }
-                for (size_t index = 0; index < arguments.size(); ++index)
-                {
-                    result += arguments[index];
-                    if (index + 1 < arguments.size())
+                    if (mFunctionUsesWaveHiddenParams.contains(calleeFunction))
                     {
-                        result += ", ";
+                        arguments.push_back(mHiddenWaveLaneIndexName);
+                        arguments.push_back(mHiddenWaveLaneCountName);
                     }
                 }
-                result += ")";
-                return result;
+                return result + joinCommaSeparated(arguments) + ")";
             }
 
             /** Emits the already materialized local value for a pixel-local input attachment read. */
@@ -2801,7 +2848,7 @@ namespace UGLC::CodeGen::MSLEmitter
             /** Returns the expression used to access one resource in the active function emission context. */
             std::string resourceAccessExpression(const MSLResourceParameter &resource) const
             {
-                return mEmittingEntryBody ? resource.entryExpression : resource.metalName;
+                return (mEmittingEntryBody || resource.metalName.empty()) ? resource.entryExpression : resource.metalName;
             }
 
             /** Finds the first reflected resource with one ordinary ABI role. */
@@ -2822,7 +2869,9 @@ namespace UGLC::CodeGen::MSLEmitter
             std::string emitMappedIntrinsicOrOperatorCall(const UGLIR::Expression &expression)
             {
                 if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::None && mFunctionsByName.contains(expression.name))
+                {
                     return {};
+                }
                 std::vector<std::string> arguments;
                 for (const UGLIR::Expression &operand : expression.operands)
                 {
@@ -2830,21 +2879,6 @@ namespace UGLC::CodeGen::MSLEmitter
                     {
                         arguments.push_back(emitExpression(operand));
                     }
-                }
-
-                const std::string op = mapOperatorToken(expression.name);
-                if (!op.empty())
-                {
-                    if ((op == "!" || op == "~" || op == "+" || op == "-") && arguments.size() == 1)
-                    {
-                        return "(" + op + arguments.front() + ")";
-                    }
-                    if (arguments.size() == 2)
-                    {
-                        return "(" + arguments[0] + " " + op + " " + arguments[1] + ")";
-                    }
-                    addDiagnostic(expression.sourceLocation, "unsupported overloaded operator arity for \"" + expression.name + "\".");
-                    return {};
                 }
 
                 if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::BitcastAsFloat ||
@@ -2876,17 +2910,7 @@ namespace UGLC::CodeGen::MSLEmitter
                 {
                     return "saturate(" + arguments.front() + ")";
                 }
-                std::string result = intrinsicName + "(";
-                for (size_t index = 0; index < arguments.size(); ++index)
-                {
-                    result += arguments[index];
-                    if (index + 1 < arguments.size())
-                    {
-                        result += ", ";
-                    }
-                }
-                result += ")";
-                return result;
+                return intrinsicName + "(" + joinCommaSeparated(arguments) + ")";
             }
 
             /** Emits a Metal bitcast intrinsic for UGL asfloat/asuint/asint calls. */
@@ -2906,11 +2930,11 @@ namespace UGLC::CodeGen::MSLEmitter
             {
                 if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::WaveGetLaneIndex)
                 {
-                    return "__uglc_hidden_wave_lane_index";
+                    return mHiddenWaveLaneIndexName;
                 }
                 if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::WaveGetLaneCount)
                 {
-                    return "__uglc_hidden_wave_lane_count";
+                    return mHiddenWaveLaneCountName;
                 }
                 if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::WaveActiveBallot)
                 {
@@ -2919,7 +2943,7 @@ namespace UGLC::CodeGen::MSLEmitter
                         addDiagnostic(expression.sourceLocation, "WaveActiveBallot requires exactly one predicate operand.");
                         return {};
                     }
-                    return "UGLC_WaveActiveBallot(" + emitExpression(expression.operands.front()) + ", __uglc_hidden_wave_lane_count)";
+                    return "UGLC_WaveActiveBallot(" + emitExpression(expression.operands.front()) + ", " + mHiddenWaveLaneCountName + ")";
                 }
                 if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::WaveMatch)
                 {
@@ -2928,7 +2952,7 @@ namespace UGLC::CodeGen::MSLEmitter
                         addDiagnostic(expression.sourceLocation, "WaveMatch requires exactly one value operand.");
                         return {};
                     }
-                    return "UGLC_WaveMatch(" + emitExpression(expression.operands.front()) + ", __uglc_hidden_wave_lane_index, __uglc_hidden_wave_lane_count)";
+                    return "UGLC_WaveMatch(" + emitExpression(expression.operands.front()) + ", " + mHiddenWaveLaneIndexName + ", " + mHiddenWaveLaneCountName + ")";
                 }
                 return {};
             }
@@ -2938,23 +2962,15 @@ namespace UGLC::CodeGen::MSLEmitter
             {
                 const std::string resultType = canonicalMetalValueTypeName(expression.type);
                 const std::string resultTypeName = resultType.empty() ? std::string() : emitTypeName(expression.type, expression.sourceLocation);
-                std::string result = intrinsicName + "(";
-                size_t emittedCount = 0;
+                std::vector<std::string> args;
                 for (const UGLIR::Expression &operand : expression.operands)
                 {
-                    if (isResourceAliasType(operand.type))
+                    if (!isResourceAliasType(operand.type))
                     {
-                        continue;
+                        args.push_back(emitOperandValueConvertedToType(operand, resultType, resultTypeName));
                     }
-                    if (emittedCount != 0)
-                    {
-                        result += ", ";
-                    }
-                    result += emitOperandValueConvertedToType(operand, resultType, resultTypeName);
-                    ++emittedCount;
                 }
-                result += ")";
-                return result;
+                return intrinsicName + "(" + joinCommaSeparated(args) + ")";
             }
 
             /** Emits a Metal value expression converted to the requested canonical type when needed. */
@@ -2967,6 +2983,22 @@ namespace UGLC::CodeGen::MSLEmitter
                     sourceCanonicalType.empty() || sourceCanonicalType == targetCanonicalType)
                 {
                     return expressionText;
+                }
+                const auto srcDesc = describeValueType(sourceCanonicalType);
+                const auto dstDesc = describeValueType(targetCanonicalType);
+                if (srcDesc.has_value() && dstDesc.has_value() &&
+                    srcDesc->matrixColumns == 0u && dstDesc->matrixColumns == 0u &&
+                    srcDesc->vectorWidth > dstDesc->vectorWidth && dstDesc->vectorWidth >= 1u)
+                {
+                    static constexpr const char *kSwizzles[4] = {"", ".x", ".xy", ".xyz"};
+                    const bool needsParens = expressionText.find(' ') != std::string::npos ||
+                                             expressionText.find('?') != std::string::npos;
+                    const std::string narrowed = (needsParens ? "(" + expressionText + ")" : expressionText) + kSwizzles[dstDesc->vectorWidth];
+                    if (srcDesc->scalarKind == dstDesc->scalarKind)
+                    {
+                        return narrowed;
+                    }
+                    return targetTypeName + "(" + narrowed + ")";
                 }
                 return targetTypeName + "(" + expressionText + ")";
             }
@@ -3017,101 +3049,90 @@ namespace UGLC::CodeGen::MSLEmitter
                 const std::string sourceType = canonicalMetalValueTypeName(value.type);
                 // Metal accepts matching scalar values by splatting them to all four channels.
                 if (sourceType + "4" == textureVectorType)
+                {
                     return emitExpression(value);
+                }
+                const auto srcDesc = describeValueType(sourceType);
+                const auto dstDesc = describeValueType(textureVectorType);
+                if (srcDesc.has_value() && dstDesc.has_value() && dstDesc->vectorWidth == 4u &&
+                    srcDesc->vectorWidth >= 2u && srcDesc->vectorWidth <= 3u)
+                {
+                    const std::string targetScalar = UGLIR::scalarTypeName(dstDesc->scalarKind);
+                    const std::string convertedPrefix = emitValueConvertedToType(
+                        emitExpression(value),
+                        sourceType,
+                        targetScalar + std::to_string(srcDesc->vectorWidth),
+                        targetScalar + std::to_string(srcDesc->vectorWidth));
+                    const std::string pad = srcDesc->vectorWidth == 2u ? ", 0, 0" : ", 0";
+                    return textureVectorType + "(" + convertedPrefix + pad + ")";
+                }
                 return emitOperandValueConvertedToType(value, textureVectorType, textureVectorType);
             }
 
-            /** Emits a Metal texture or storage-texture method call from a UGLIR intrinsic-shaped call. */
+            /** Emits a Metal texture or storage-texture method call for both reflected bindings and first-class texture values. */
             std::string emitTextureMemberCallExpression(const UGLIR::Expression &expression,
+                                                        const std::string &resourceExpression,
                                                         const MSLResourceParameter &resource,
                                                         UGLC::CodeGen::TextureMemberCallKind methodKind)
             {
-                const bool isTexture2DArray = resource.textureDimension == UGLIR::TextureDimension::Texture2DArray;
-                const std::string resourceExpression = resourceAccessExpression(resource);
-                if (methodKind == UGLC::CodeGen::TextureMemberCallKind::Sample)
+                const bool isArray = resource.textureDimension == UGLIR::TextureDimension::Texture2DArray;
+                const bool is3D = resource.textureDimension == UGLIR::TextureDimension::Texture3D;
+                const size_t extraIdx = isArray ? 4u : 3u;
+                const std::string samplePrefix = emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + (isArray ? ", " + emitCallOperand(expression, 3) : "");
+                switch (methodKind)
                 {
-                    if (isTexture2DArray)
+                case UGLC::CodeGen::TextureMemberCallKind::Sample:
+                    return castTextureReadIfNeeded(expression, resource, resourceExpression + ".sample(" + samplePrefix + ")");
+                case UGLC::CodeGen::TextureMemberCallKind::SampleLevel:
+                    return castTextureReadIfNeeded(expression, resource, resourceExpression + ".sample(" + samplePrefix + ", level(" + emitCallOperand(expression, extraIdx) + "))");
+                case UGLC::CodeGen::TextureMemberCallKind::SampleGrad:
+                    return castTextureReadIfNeeded(expression, resource, resourceExpression + ".sample(" + samplePrefix + ", " + (is3D && !isArray ? "gradient3d(" : "gradient2d(") +
+                           emitCallOperand(expression, extraIdx) + ", " + emitCallOperand(expression, extraIdx + 1u) + "))");
+                case UGLC::CodeGen::TextureMemberCallKind::Read:
+                {
+                    std::string args = std::string(is3D ? "uint3(" : "uint2(") + emitCallOperand(expression, 1) + ")";
+                    if (isArray)
                     {
-                        return resourceExpression + ".sample(" + emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + ", " + emitCallOperand(expression, 3) + ")";
+                        args += ", " + emitOptionalCallOperand(expression, 2, "0") + ", " + emitOptionalCallOperand(expression, 3, "0");
                     }
-                    return resourceExpression + ".sample(" + emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + ")";
+                    else if (!is3D || resource.kind != UGLIR::ResourceKind::StorageTexture)
+                    {
+                        args += ", " + emitOptionalCallOperand(expression, 2, "0");
+                    }
+                    return castTextureReadIfNeeded(expression, resource, resourceExpression + ".read(" + args + ")");
                 }
-                if (methodKind == UGLC::CodeGen::TextureMemberCallKind::SampleLevel)
+                case UGLC::CodeGen::TextureMemberCallKind::Write:
                 {
-                    if (isTexture2DArray)
+                    if (isArray && expression.operands.size() <= 3u)
                     {
-                        return resourceExpression + ".sample(" + emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + ", " + emitCallOperand(expression, 3) + ", level(" + emitCallOperand(expression, 4) + "))";
-                    }
-                    return resourceExpression + ".sample(" + emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + ", level(" + emitCallOperand(expression, 3) + "))";
-                }
-                if (methodKind == UGLC::CodeGen::TextureMemberCallKind::SampleGrad)
-                {
-                    if (isTexture2DArray)
-                    {
-                        return resourceExpression + ".sample(" + emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + ", " + emitCallOperand(expression, 3) + ", gradient2d(" + emitCallOperand(expression, 4) + ", " + emitCallOperand(expression, 5) + "))";
-                    }
-                    return resourceExpression + ".sample(" + emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + ", gradient2d(" + emitCallOperand(expression, 3) + ", " + emitCallOperand(expression, 4) + "))";
-                }
-                if (methodKind == UGLC::CodeGen::TextureMemberCallKind::Read)
-                {
-                    std::string readExpression;
-                    if (isTexture2DArray)
-                    {
-                        readExpression = resourceExpression + ".read(uint2(" + emitCallOperand(expression, 1) + "), " + emitOptionalCallOperand(expression, 2, "0") + ", " + emitOptionalCallOperand(expression, 3, "0") + ")";
-                    }
-                    else if (resource.textureDimension == UGLIR::TextureDimension::Texture3D && resource.kind == UGLIR::ResourceKind::StorageTexture)
-                    {
-                        readExpression = resourceExpression + ".read(uint3(" + emitCallOperand(expression, 1) + "))";
-                    }
-                    else if (resource.textureDimension == UGLIR::TextureDimension::Texture3D)
-                    {
-                        readExpression = resourceExpression + ".read(uint3(" + emitCallOperand(expression, 1) + "), " + emitOptionalCallOperand(expression, 2, "0") + ")";
-                    }
-                    else
-                    {
-                        readExpression = resourceExpression + ".read(uint2(" + emitCallOperand(expression, 1) + "), " + emitOptionalCallOperand(expression, 2, "0") + ")";
-                    }
-                    return castTextureReadIfNeeded(expression, resource, readExpression);
-                }
-                if (methodKind == UGLC::CodeGen::TextureMemberCallKind::Write)
-                {
-                    if (isTexture2DArray)
-                    {
-                        if (expression.operands.size() > 3)
-                        {
-                            return resourceExpression + ".write(" + emitTextureWriteValue(expression, 3, metalTextureReadVectorType(resource)) + ", " + emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + ")";
-                        }
                         addDiagnostic(expression.sourceLocation, "Texture2DArray::write requires coordinate, layer, and value operands.");
                         return resourceExpression;
                     }
-                    return resourceExpression + ".write(" + emitTextureWriteValue(expression, 2, metalTextureReadVectorType(resource)) + ", " + emitCallOperand(expression, 1) + ")";
+                    const std::string coordTarget = is3D ? "uint3" : "uint2";
+                    const std::string rawCoord = emitCallOperand(expression, 1);
+                    const std::string coordType = expression.operands.size() > 1u ? canonicalMetalValueTypeName(expression.operands[1].type) : std::string();
+                    const std::string coordExpr = coordType == coordTarget ? rawCoord : coordTarget + "(" + rawCoord + ")";
+                    return resourceExpression + ".write(" + emitTextureWriteValue(expression, isArray ? 3u : 2u, metalTextureReadVectorType(resource)) +
+                           ", " + coordExpr + (isArray ? ", " + emitCallOperand(expression, 2) : "") + ")";
                 }
-                if (methodKind == UGLC::CodeGen::TextureMemberCallKind::Gather ||
-                    methodKind == UGLC::CodeGen::TextureMemberCallKind::GatherRed ||
-                    methodKind == UGLC::CodeGen::TextureMemberCallKind::GatherGreen ||
-                    methodKind == UGLC::CodeGen::TextureMemberCallKind::GatherBlue ||
-                    methodKind == UGLC::CodeGen::TextureMemberCallKind::GatherAlpha)
-                {
-                    if (isTexture2DArray)
+                case UGLC::CodeGen::TextureMemberCallKind::Gather:
+                case UGLC::CodeGen::TextureMemberCallKind::GatherRed:
+                case UGLC::CodeGen::TextureMemberCallKind::GatherGreen:
+                case UGLC::CodeGen::TextureMemberCallKind::GatherBlue:
+                case UGLC::CodeGen::TextureMemberCallKind::GatherAlpha:
+                    return resourceExpression + ".gather(" + samplePrefix + ", " + emitOptionalCallOperand(expression, extraIdx, "int2(0)") +
+                           ", " + std::string(UGLC::CodeGen::getMSLGatherComponent(methodKind)) + ")";
+                case UGLC::CodeGen::TextureMemberCallKind::GetDimensions:
+                    if (isArray || is3D)
                     {
-                        return resourceExpression + ".gather(" + emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + ", " + emitCallOperand(expression, 3) + ", " + emitOptionalCallOperand(expression, 4, "int2(0)") + ", " + std::string(UGLC::CodeGen::getMSLGatherComponent(methodKind)) + ")";
-                    }
-                    return resourceExpression + ".gather(" + emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + ", " + emitOptionalCallOperand(expression, 3, "int2(0)") + ", " + std::string(UGLC::CodeGen::getMSLGatherComponent(methodKind)) + ")";
-                }
-                if (methodKind == UGLC::CodeGen::TextureMemberCallKind::GetDimensions)
-                {
-                    if (isTexture2DArray)
-                    {
-                        return "uint3(" + resourceExpression + ".get_width(), " + resourceExpression + ".get_height(), " + resourceExpression + ".get_array_size())";
-                    }
-                    if (resource.textureDimension == UGLIR::TextureDimension::Texture3D)
-                    {
-                        return "uint3(" + resourceExpression + ".get_width(), " + resourceExpression + ".get_height(), " + resourceExpression + ".get_depth())";
+                        return "uint3(" + resourceExpression + ".get_width(), " + resourceExpression + ".get_height(), " +
+                               resourceExpression + (isArray ? ".get_array_size())" : ".get_depth())");
                     }
                     return "uint2(" + resourceExpression + ".get_width(), " + resourceExpression + ".get_height())";
+                default:
+                    addDiagnostic(expression.sourceLocation, "unsupported texture member call \"" + expression.name + "\" for Metal emission.");
+                    return resourceExpression;
                 }
-                addDiagnostic(expression.sourceLocation, "unsupported texture member call \"" + expression.name + "\" for Phase 8 MSL emission.");
-                return resourceExpression;
             }
 
             /** Returns true when an expression carries a Metal texture object value instead of a reflected resource access. */
@@ -3119,121 +3140,6 @@ namespace UGLC::CodeGen::MSLEmitter
             {
                 const UGLIR::Type *type = findType(expression.type);
                 return type != nullptr && type->kind == UGLIR::TypeKind::Texture;
-            }
-
-            /** Returns true when a texture value expression refers to a 2D array texture object. */
-            bool isTextureValue2DArrayExpression(const UGLIR::Expression &expression) const
-            {
-                const UGLIR::Type *type = findType(expression.type);
-                return type != nullptr && type->textureDimension == UGLIR::TextureDimension::Texture2DArray;
-            }
-
-            /** Returns true when a texture value expression refers to a 3D texture object. */
-            bool isTextureValue3DExpression(const UGLIR::Expression &expression) const
-            {
-                const UGLIR::Type *type = findType(expression.type);
-                return type != nullptr && type->textureDimension == UGLIR::TextureDimension::Texture3D;
-            }
-
-            /** Emits a Metal texture intrinsic when the texture operand is already a first-class texture value. */
-            std::string emitTextureValueMemberCallExpression(const UGLIR::Expression &expression,
-                                                             UGLC::CodeGen::TextureMemberCallKind methodKind)
-            {
-                if (expression.operands.empty())
-                {
-                    addDiagnostic(expression.sourceLocation, "texture value intrinsic is missing its texture operand.");
-                    return {};
-                }
-
-                const std::string textureExpression = emitExpression(expression.operands.front());
-                const bool isTexture2DArray = isTextureValue2DArrayExpression(expression.operands.front());
-                const bool isTexture3D = isTextureValue3DExpression(expression.operands.front());
-
-                if (methodKind == UGLC::CodeGen::TextureMemberCallKind::Sample)
-                {
-                    if (isTexture2DArray)
-                    {
-                        return textureExpression + ".sample(" + emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + ", " + emitCallOperand(expression, 3) + ")";
-                    }
-                    return textureExpression + ".sample(" + emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + ")";
-                }
-                if (methodKind == UGLC::CodeGen::TextureMemberCallKind::SampleLevel)
-                {
-                    if (isTexture2DArray)
-                    {
-                        return textureExpression + ".sample(" + emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + ", " + emitCallOperand(expression, 3) + ", level(" + emitCallOperand(expression, 4) + "))";
-                    }
-                    return textureExpression + ".sample(" + emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + ", level(" + emitCallOperand(expression, 3) + "))";
-                }
-                if (methodKind == UGLC::CodeGen::TextureMemberCallKind::SampleGrad)
-                {
-                    if (isTexture2DArray)
-                    {
-                        return textureExpression + ".sample(" + emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + ", " + emitCallOperand(expression, 3) + ", gradient2d(" + emitCallOperand(expression, 4) + ", " + emitCallOperand(expression, 5) + "))";
-                    }
-                    return textureExpression + ".sample(" + emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + ", gradient2d(" + emitCallOperand(expression, 3) + ", " + emitCallOperand(expression, 4) + "))";
-                }
-                if (methodKind == UGLC::CodeGen::TextureMemberCallKind::Read)
-                {
-                    if (isTexture2DArray)
-                    {
-                        return textureExpression + ".read(uint2(" + emitCallOperand(expression, 1) + "), " + emitOptionalCallOperand(expression, 2, "0") + ", " + emitOptionalCallOperand(expression, 3, "0") + ")";
-                    }
-                    if (isTexture3D)
-                    {
-                        return textureExpression + ".read(uint3(" + emitCallOperand(expression, 1) + "), " + emitOptionalCallOperand(expression, 2, "0") + ")";
-                    }
-                    return textureExpression + ".read(uint2(" + emitCallOperand(expression, 1) + "), " + emitOptionalCallOperand(expression, 2, "0") + ")";
-                }
-                if (methodKind == UGLC::CodeGen::TextureMemberCallKind::Write)
-                {
-                    const auto *type = findType(expression.operands.front().type);
-                    if (type == nullptr)
-                    {
-                        addDiagnostic(expression.sourceLocation, "texture write is missing its resource type.");
-                        return {};
-                    }
-                    MSLResourceParameter resource;
-                    resource.kind = type->resourceKind;
-                    resource.textureFormat = type->textureFormat;
-                    resource.elementType = type->elementType;
-                    if (isTexture2DArray)
-                    {
-                        if (expression.operands.size() > 3)
-                        {
-                            return textureExpression + ".write(" + emitTextureWriteValue(expression, 3, metalTextureReadVectorType(resource)) + ", " + emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + ")";
-                        }
-                        addDiagnostic(expression.sourceLocation, "Texture2DArray::write requires coordinate, layer, and value operands.");
-                        return textureExpression;
-                    }
-                    return textureExpression + ".write(" + emitTextureWriteValue(expression, 2, metalTextureReadVectorType(resource)) + ", " + emitCallOperand(expression, 1) + ")";
-                }
-                if (methodKind == UGLC::CodeGen::TextureMemberCallKind::Gather ||
-                    methodKind == UGLC::CodeGen::TextureMemberCallKind::GatherRed ||
-                    methodKind == UGLC::CodeGen::TextureMemberCallKind::GatherGreen ||
-                    methodKind == UGLC::CodeGen::TextureMemberCallKind::GatherBlue ||
-                    methodKind == UGLC::CodeGen::TextureMemberCallKind::GatherAlpha)
-                {
-                    if (isTexture2DArray)
-                    {
-                        return textureExpression + ".gather(" + emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + ", " + emitCallOperand(expression, 3) + ", " + emitOptionalCallOperand(expression, 4, "int2(0)") + ", " + std::string(UGLC::CodeGen::getMSLGatherComponent(methodKind)) + ")";
-                    }
-                    return textureExpression + ".gather(" + emitCallOperand(expression, 1) + ", " + emitCallOperand(expression, 2) + ", " + emitOptionalCallOperand(expression, 3, "int2(0)") + ", " + std::string(UGLC::CodeGen::getMSLGatherComponent(methodKind)) + ")";
-                }
-                if (methodKind == UGLC::CodeGen::TextureMemberCallKind::GetDimensions)
-                {
-                    if (isTexture2DArray)
-                    {
-                        return "uint3(" + textureExpression + ".get_width(), " + textureExpression + ".get_height(), " + textureExpression + ".get_array_size())";
-                    }
-                    if (isTexture3D)
-                    {
-                        return "uint3(" + textureExpression + ".get_width(), " + textureExpression + ".get_height(), " + textureExpression + ".get_depth())";
-                    }
-                    return "uint2(" + textureExpression + ".get_width(), " + textureExpression + ".get_height())";
-                }
-                addDiagnostic(expression.sourceLocation, "unsupported texture value member call \"" + expression.name + "\" for Metal emission.");
-                return textureExpression;
             }
 
             /** Casts a Metal texture read expression when the DSL result type is narrower than the Metal texture scalar. */
@@ -3267,10 +3173,22 @@ namespace UGLC::CodeGen::MSLEmitter
             /** Returns the generated arithmetic function that preserves a half result boundary. */
             std::string halfArithmeticFunctionName(const std::string &op) const
             {
-                if (op == "+") return "__uglc_half_add";
-                if (op == "-") return "__uglc_half_subtract";
-                if (op == "*") return "__uglc_half_multiply";
-                if (op == "/") return "__uglc_half_divide";
+                if (op == "+")
+                {
+                    return "__uglc_half_add";
+                }
+                if (op == "-")
+                {
+                    return "__uglc_half_subtract";
+                }
+                if (op == "*")
+                {
+                    return "__uglc_half_multiply";
+                }
+                if (op == "/")
+                {
+                    return "__uglc_half_divide";
+                }
                 return {};
             }
 
@@ -3293,13 +3211,20 @@ namespace UGLC::CodeGen::MSLEmitter
                 const auto target = describeValueType(conversion.type);
                 if (!target.has_value() || target->scalarKind != UGLIR::ScalarKind::Half || target->matrixColumns != 0u ||
                     operand.kind != UGLIR::ExpressionKind::Binary || operand.operands.size() != 2u)
+                {
                     return {};
+                }
                 const auto source = describeValueType(operand.type);
                 if (!source.has_value() || source->scalarKind != UGLIR::ScalarKind::Float || source->matrixColumns != 0u ||
                     (source->vectorWidth > 1u && source->vectorWidth != target->vectorWidth))
+                {
                     return {};
+                }
                 const std::string functionName = halfArithmeticFunctionName(operand.operatorName);
-                if (functionName.empty()) return {};
+                if (functionName.empty())
+                {
+                    return {};
+                }
                 const std::string floatType = target->vectorWidth <= 1u ? "float" : "float" + std::to_string(target->vectorWidth);
                 return functionName + "<" + canonicalMetalValueTypeName(conversion.type) + ">(" +
                        emitOperandValueConvertedToType(operand.operands[0], floatType, floatType) + ", " +
@@ -3316,7 +3241,9 @@ namespace UGLC::CodeGen::MSLEmitter
                 }
                 const UGLIR::Expression &operand = expression.operands.front();
                 if (const std::string arithmetic = emitRoundedHalfBinary(expression, operand); !arithmetic.empty())
+                {
                     return arithmetic;
+                }
                 const std::string operandExpression = emitExpression(operand);
                 if (isVoidType(expression.type))
                 {
@@ -3334,8 +3261,12 @@ namespace UGLC::CodeGen::MSLEmitter
             std::string emitConstructExpression(const UGLIR::Expression &expression)
             {
                 if (expression.operands.size() == 1u)
+                {
                     if (const std::string arithmetic = emitRoundedHalfBinary(expression, expression.operands.front()); !arithmetic.empty())
+                    {
                         return arithmetic;
+                    }
+                }
                 const UGLIR::Type *constructType = findType(expression.type);
                 if (constructType != nullptr && constructType->role == UGLIR::TypeRole::SwizzleProxy && expression.operands.size() == 1)
                 {
@@ -3436,17 +3367,13 @@ namespace UGLC::CodeGen::MSLEmitter
                                                 constructedType != nullptr &&
                                                 constructedType->kind == UGLIR::TypeKind::Struct &&
                                                 !expression.operands.empty();
-                std::string result = targetTypeName + (useAggregateBraces ? "{" : "(");
-                for (size_t index = 0; index < expression.operands.size(); ++index)
+                std::vector<std::string> emittedOperands;
+                emittedOperands.reserve(expression.operands.size());
+                for (const UGLIR::Expression &operand : expression.operands)
                 {
-                    result += emitExpression(expression.operands[index]);
-                    if (index + 1 < expression.operands.size())
-                    {
-                        result += ", ";
-                    }
+                    emittedOperands.push_back(emitExpression(operand));
                 }
-                result += useAggregateBraces ? "}" : ")";
-                return result;
+                return targetTypeName + (useAggregateBraces ? "{" : "(") + joinCommaSeparated(emittedOperands) + (useAggregateBraces ? "}" : ")");
             }
 
             /** Emits a parenthesized binary expression. */
@@ -3502,7 +3429,9 @@ namespace UGLC::CodeGen::MSLEmitter
                 {
                     const auto baseType = describeValueType(base->operands[0].type);
                     if (!baseType.has_value() || baseType->vectorWidth <= 1u || baseType->matrixColumns != 0u)
+                    {
                         break;
+                    }
                     selectors.push_back(base);
                     base = &base->operands[0];
                 }
@@ -3512,7 +3441,9 @@ namespace UGLC::CodeGen::MSLEmitter
                 {
                     const UGLIR::Expression &selector = *selectors[index - 1u];
                     if (selector.kind == UGLIR::ExpressionKind::MemberRef)
+                    {
                         destination += "." + selector.name;
+                    }
                     else
                     {
                         const std::string indexName = "__uglc_index" + std::to_string(index);
@@ -3537,7 +3468,9 @@ namespace UGLC::CodeGen::MSLEmitter
                 if (const auto valueType = describeValueType(expression.type);
                     op != "=" && !expression.computationType.empty() && valueType.has_value() &&
                     valueType->scalarKind == UGLIR::ScalarKind::Half)
+                {
                     return emitHalfCompoundStore(expression);
+                }
                 std::string value = emitExpression(expression.operands[1]);
                 return "(" + emitExpression(expression.operands[0]) + " " + op + " " + value + ")";
             }
@@ -3545,8 +3478,26 @@ namespace UGLC::CodeGen::MSLEmitter
             /** Returns the resource parameter reached by a member-reference expression when it names a reflected resource. */
             const MSLResourceParameter *findResourceParameterForExpression(const UGLIR::Expression &expression) const
             {
+                if (expression.kind == UGLIR::ExpressionKind::DeclRef)
+                {
+                    if (isShadowedByLocalOrParameter(expression.name))
+                    {
+                        return nullptr;
+                    }
+                    const auto direct = mResourcesByUGLIRName.find(expression.name);
+                    return direct == mResourcesByUGLIRName.end() ? nullptr : &direct->second;
+                }
+                if (expression.kind != UGLIR::ExpressionKind::MemberRef &&
+                    expression.kind != UGLIR::ExpressionKind::Cast &&
+                    expression.kind != UGLIR::ExpressionKind::Construct)
+                {
+                    return nullptr;
+                }
                 const UGLIR::ResourceBinding *resource = UGLIR::findReflectedResource(mModule, expression);
-                if (resource == nullptr) return nullptr;
+                if (resource == nullptr)
+                {
+                    return nullptr;
+                }
                 const auto iter = mResourcesByUGLIRName.find(resource->name);
                 return iter == mResourcesByUGLIRName.end() ? nullptr : &iter->second;
             }
@@ -3563,7 +3514,6 @@ namespace UGLC::CodeGen::MSLEmitter
                     return resourceNameForAccessExpression(expression.operands.front());
                 }
                 if ((expression.kind == UGLIR::ExpressionKind::Cast ||
-                     expression.kind == UGLIR::ExpressionKind::Load ||
                      expression.kind == UGLIR::ExpressionKind::Construct) &&
                     !expression.operands.empty())
                 {
@@ -3589,21 +3539,10 @@ namespace UGLC::CodeGen::MSLEmitter
         };
     } // namespace
 
-    UGLIRToMSLEmissionResult emitModuleAsMSL(const UGLIR::Module &module, const MSLResourceLayout &resourceLayout)
-    {
-        UGLIRToMSLEmissionResult validationFailure;
-        for (const UGLIR::UGLIRValidationDiagnostic &diagnostic : UGLIR::validateModule(module))
-        {
-            validationFailure.diagnostics.push_back({diagnostic.sourceLocation, diagnostic.message});
-        }
-        if (!validationFailure.diagnostics.empty()) { return validationFailure; }
-        UGLIRToMSLEmitter emitter(module, resourceLayout);
-        return emitter.run();
-    }
-
     UGLIRToMSLEmissionResult emitModuleAsMSL(const UGLIR::Module &module)
     {
-        return emitModuleAsMSL(module, MSLResourceLayout{});
+        UGLIRToMSLEmitter emitter(module);
+        return emitter.run();
     }
 
     /** Converts the emission diagnostics into structured records for DiagnosticsEngine reporting. */

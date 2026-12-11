@@ -1,30 +1,28 @@
 #include "MRenderPassEncoder.hpp"
 #include "MBindGroup.hpp"
-#include "MBufferTableLayout.hpp"
-#include "MBindGroupLayout.hpp"
 #include "MBuffer.hpp"
 #include "MCommandEncoder.hpp"
 #include "MDevice.hpp"
 #include "MEnumUtils.hpp"
 #include "MQuerySet.hpp"
 #include "MRenderPipeline.hpp"
-#include "MPipelineLayout.hpp"
 #include "MTexture.hpp"
-#include "MTextureView.hpp"
+#include <GVMRHI/Private/ArgumentValidation.hpp>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
+
 namespace GVM::RHI::Metal
 {
     namespace
     {
-        const MRenderPipeline &getActivePipeline(const DrawCommandCacheData &cacheData, const char *operationName)
+        bool isBindlessAttachmentView(const TextureView &view) noexcept
         {
-            if (cacheData.pipeline == nullptr)
-            {
-                throw std::runtime_error(std::string(operationName) + " requires a render pipeline to be bound first");
-            }
+            const TextureImpl *tex = !view.isNull() ? view->getSourceTexture() : nullptr;
+            return tex != nullptr && (static_cast<const MTexture *>(tex)->getUsage() & TextureUsage::TextureBinding) != 0u;
+        }
 
+        const MRenderPipeline &getActivePipeline(const DrawCommandCacheData &cacheData)
+        {
+            GVM_REQUIRE(cacheData.pipeline != nullptr, "Render draw requires a render pipeline to be bound first.");
             return *static_cast<MRenderPipeline *>(cacheData.pipeline.get());
         }
 
@@ -32,302 +30,186 @@ namespace GVM::RHI::Metal
         {
             switch (primitiveType)
             {
-            case MTL::PrimitiveType::PrimitiveTypePoint:
-                return MIndirectRenderCommandDrawPrimitiveType::point;
-            case MTL::PrimitiveType::PrimitiveTypeLine:
-                return MIndirectRenderCommandDrawPrimitiveType::line;
-            case MTL::PrimitiveType::PrimitiveTypeLineStrip:
-                return MIndirectRenderCommandDrawPrimitiveType::lineStrip;
-            case MTL::PrimitiveType::PrimitiveTypeTriangle:
-                return MIndirectRenderCommandDrawPrimitiveType::triangle;
-            case MTL::PrimitiveType::PrimitiveTypeTriangleStrip:
-                return MIndirectRenderCommandDrawPrimitiveType::triangleStrip;
+            case MTL::PrimitiveTypePoint: return MIndirectRenderCommandDrawPrimitiveType::point;
+            case MTL::PrimitiveTypeLine: return MIndirectRenderCommandDrawPrimitiveType::line;
+            case MTL::PrimitiveTypeLineStrip: return MIndirectRenderCommandDrawPrimitiveType::lineStrip;
+            case MTL::PrimitiveTypeTriangle: return MIndirectRenderCommandDrawPrimitiveType::triangle;
+            case MTL::PrimitiveTypeTriangleStrip: return MIndirectRenderCommandDrawPrimitiveType::triangleStrip;
             }
-
-            throw std::runtime_error("Unsupported Metal primitive type for indirect draw conversion");
+            GVM_FATAL("Unsupported Metal primitive type for indirect draw conversion.");
         }
-
-        MTL::RenderPassDescriptor *translateRenderPassDescriptor(MDevice *device, MTL::RenderPassDescriptor *nativePass, const RenderPassDescriptor &pass)
-        {
-
-            int colorAttachmentCounter = 0;
-            for (const auto &colorAttachment : pass.colorAttachments)
-            {
-                auto nativeTextureView = static_cast<MTextureView *>(device->mTextureViewPool.getByHandle(colorAttachment.view))->getNativeTextureView();
-                MTL::RenderPassColorAttachmentDescriptor *colorAttachmentDescriptor = nativePass->colorAttachments()->object(colorAttachmentCounter);
-                colorAttachmentDescriptor->setClearColor(translateClearColorToMTL(colorAttachment.clearValue));
-                colorAttachmentDescriptor->setLoadAction(translateLoadActionToMTL(colorAttachment.loadOp));
-                colorAttachmentDescriptor->setStoreAction(translateStoreActionToMTL(colorAttachment.storeOp));
-                colorAttachmentDescriptor->setTexture(nativeTextureView);
-                colorAttachmentCounter++;
-            }
-            if (pass.depthStencilAttachment.view.isNull() == false)
-            {
-                auto nativeTextureView = static_cast<MTextureView *>(device->mTextureViewPool.getByHandle(pass.depthStencilAttachment.view))->getNativeTextureView();
-                MTL::RenderPassDepthAttachmentDescriptor *depthAttachmentDescriptor = nativePass->depthAttachment();
-                depthAttachmentDescriptor->setClearDepth((double)pass.depthStencilAttachment.depthClearValue);
-                depthAttachmentDescriptor->setLoadAction(translateLoadActionToMTL(pass.depthStencilAttachment.depthLoadOp));
-                depthAttachmentDescriptor->setStoreAction(translateStoreActionToMTL(pass.depthStencilAttachment.depthStoreOp));
-                depthAttachmentDescriptor->setTexture(nativeTextureView);
-            }
-
-            return nativePass;
-        }
-
-        void configureRenderTimestampWrites(MTL::RenderPassDescriptor *nativePass, const PassTimestampWrites &timestampWrites)
-        {
-            MQuerySet *querySet = validateMetalTimestampWrites("MRenderPassEncoder::end", timestampWrites);
-            if (querySet == nullptr)
-            {
-                return;
-            }
-
-            auto *attachment = nativePass->sampleBufferAttachments()->object(0);
-            attachment->setSampleBuffer(querySet->getNativeCounterSampleBuffer());
-            attachment->setStartOfVertexSampleIndex(toMetalCounterSampleIndex(timestampWrites.beginningOfPassWriteIndex));
-            attachment->setEndOfVertexSampleIndex(MTL::CounterDontSample);
-            attachment->setStartOfFragmentSampleIndex(MTL::CounterDontSample);
-            attachment->setEndOfFragmentSampleIndex(toMetalCounterSampleIndex(timestampWrites.endOfPassWriteIndex));
-        }
-
-        void configureRenderPassCounterWrites(MTL::RenderPassDescriptor *nativePass, const PassCounterWrites &counterWrites)
-        {
-            MQuerySet *stageQuerySet = validateMetalPassCounterWrites(
-                "MRenderPassEncoder::init",
-                QueryType::PassCounterStageUtilization,
-                counterWrites.stageUtilizationQuerySet,
-                counterWrites.stageUtilizationBeginIndex,
-                counterWrites.stageUtilizationEndIndex);
-            if (stageQuerySet != nullptr)
-            {
-                auto *attachment = nativePass->sampleBufferAttachments()->object(1);
-                attachment->setSampleBuffer(stageQuerySet->getNativeCounterSampleBuffer());
-                attachment->setStartOfVertexSampleIndex(toMetalCounterSampleIndex(counterWrites.stageUtilizationBeginIndex));
-                attachment->setEndOfVertexSampleIndex(toMetalCounterSampleIndex(counterWrites.stageUtilizationEndIndex));
-                attachment->setStartOfFragmentSampleIndex(MTL::CounterDontSample);
-                attachment->setEndOfFragmentSampleIndex(MTL::CounterDontSample);
-            }
-
-            MQuerySet *statisticQuerySet = validateMetalPassCounterWrites(
-                "MRenderPassEncoder::init",
-                QueryType::PassCounterStatistic,
-                counterWrites.statisticQuerySet,
-                counterWrites.statisticBeginIndex,
-                counterWrites.statisticEndIndex);
-            if (statisticQuerySet != nullptr)
-            {
-                auto *attachment = nativePass->sampleBufferAttachments()->object(2);
-                attachment->setSampleBuffer(statisticQuerySet->getNativeCounterSampleBuffer());
-                attachment->setStartOfVertexSampleIndex(toMetalCounterSampleIndex(counterWrites.statisticBeginIndex));
-                attachment->setEndOfVertexSampleIndex(toMetalCounterSampleIndex(counterWrites.statisticEndIndex));
-                attachment->setStartOfFragmentSampleIndex(MTL::CounterDontSample);
-                attachment->setEndOfFragmentSampleIndex(MTL::CounterDontSample);
-            }
-        }
-
     } // namespace
-    MRenderPassEncoder::MRenderPassEncoder()
-    {
-    }
 
     MRenderPassEncoder::~MRenderPassEncoder()
     {
+        GVM_REQUIRE(mEnded, "MRenderPassEncoder destroyed without calling end().");
     }
 
-    void MRenderPassEncoder::init(MDevice *device, GVM::RHI::CommandEncoder commandEncoder, const RenderPassDescriptor &descriptor)
+    void MRenderPassEncoder::init(MDevice *device, MCommandEncoder *commandEncoder, const RenderPassDescriptor &descriptor)
     {
-        this->mDevice = device;
-        this->mDescriptor = descriptor;
-        this->mEnded = false;
-        this->mNativeRenderEncoder = nullptr;
-        this->mNativeRenderEncoderDesp = nullptr;
-        this->mWeakCommandEncoder = commandEncoder.get();
-        this->mCommandBuffer = eastl::static_pointer_cast<GVM::RHI::Metal::MCommandEncoder>(commandEncoder)->getNativeCommandEncoder();
+        mDevice = device;
+        mDescriptor = descriptor;
+        mEnded = false;
+        mRecordingPipeline = nullptr;
+        mHasRecordedArguments = false;
+        mNativeRenderEncoder = nullptr;
+        mWeakCommandEncoder = commandEncoder;
+        mCommandBuffer = commandEncoder->getNativeCommandEncoder();
         mArgumentAllocations.clear();
         mIndexBuffers.clear();
         mIndirectDraws.clear();
+        mRecorder.init(descriptor);
 
-        eastl::vector<Private::RenderPassAttachmentExtent> attachments;
-        attachments.reserve(descriptor.colorAttachments.size() + 1u);
-        for (const auto &colorAttachment : descriptor.colorAttachments)
+        for (const auto &att : descriptor.colorAttachments)
         {
-            auto *attachmentView = static_cast<MTextureView *>(colorAttachment.view.get());
-            attachments.push_back({
-                attachmentView != nullptr ? attachmentView->getParentTexture() : nullptr,
-                attachmentView != nullptr ? attachmentView->getWidth() : 0u,
-                attachmentView != nullptr ? attachmentView->getHeight() : 0u,
-                attachmentView != nullptr ? attachmentView->getDescriptor().arrayLayerCount : 0u,
-            });
+            mWeakCommandEncoder->retainTextureView(att.view);
         }
-        if (descriptor.depthStencilAttachment.view.isNull() == false)
+        if (!descriptor.depthStencilAttachment.view.isNull())
         {
-            auto *depthStencilView = static_cast<MTextureView *>(descriptor.depthStencilAttachment.view.get());
-            attachments.push_back({
-                depthStencilView->getParentTexture(),
-                depthStencilView->getWidth(),
-                depthStencilView->getHeight(),
-                depthStencilView->getDescriptor().arrayLayerCount,
-            });
+            mWeakCommandEncoder->retainTextureView(descriptor.depthStencilAttachment.view);
         }
-        Private::RenderPassRecorderLimits limits = {};
-        limits.maxBindGroups = MetalBindGroupCount;
-        limits.maxVertexBuffers = MetalMaxVertexBufferCount;
-        limits.maxDrawIndirectCount = UINT32_MAX;
-        limits.maxIndirectCountDrawCount = device->getMaxIndirectCountDraws();
-        limits.multiDrawIndirect = true;
-        limits.drawIndirectCount = true;
-        mRecorder.init(descriptor, attachments, limits);
-
-        if (descriptor.colorAttachments.empty() == false)
+        const TextureView &primaryView = !descriptor.colorAttachments.empty()
+            ? descriptor.colorAttachments[0].view
+            : descriptor.depthStencilAttachment.view;
+        if (!primaryView.isNull())
         {
-            attachmentWidth = static_cast<MTextureView *>(descriptor.colorAttachments[0].view.get())->getParentTexture()->getWidth();
-            attachmentHeight = static_cast<MTextureView *>(descriptor.colorAttachments[0].view.get())->getParentTexture()->getHeight();
-        }
-        else
-        {
-            attachmentWidth = static_cast<MTextureView *>(descriptor.depthStencilAttachment.view.get())->getParentTexture()->getWidth();
-            attachmentHeight = static_cast<MTextureView *>(descriptor.depthStencilAttachment.view.get())->getParentTexture()->getHeight();
+            attachmentWidth = primaryView->getWidth();
+            attachmentHeight = primaryView->getHeight();
         }
     }
 
     void MRenderPassEncoder::setScissorRect(uint32_t x, uint32_t y, uint32_t width, uint32_t height)
     {
-        ensureOpen("MRenderPassEncoder::setScissorRect");
+        GVM_REQUIRE(!mEnded, "MRenderPassEncoder::setScissorRect called on a closed render pass.");
         mRecorder.setScissorRect(x, y, width, height);
     }
 
     void MRenderPassEncoder::setViewport(float x, float y, float width, float height, float minDepth, float maxDepth)
     {
-        ensureOpen("MRenderPassEncoder::setViewport");
+        GVM_REQUIRE(!mEnded, "MRenderPassEncoder::setViewport called on a closed render pass.");
         mRecorder.setViewport(x, y, width, height, minDepth, maxDepth);
     }
 
     void MRenderPassEncoder::drawFullscreenTexture(Texture source, const RenderToSwapchainDescriptor &descriptor)
     {
-        ensureOpen("MRenderPassEncoder::drawFullscreenTexture");
-        mRecorder.addFullscreenTextureSource(source);
+        GVM_REQUIRE(!mEnded, "MRenderPassEncoder::drawFullscreenTexture called on a closed render pass.");
+        GVM_REQUIRE(!mDescriptor.colorAttachments.empty() && !mDescriptor.colorAttachments[0].view.isNull(),
+            "MRenderPassEncoder::drawFullscreenTexture requires a color attachment.");
+        mWeakCommandEncoder->retainTexture(source);
         auto *targetView = static_cast<MTextureView *>(mDescriptor.colorAttachments[0].view.get());
-
         setViewport(0.0f, 0.0f, static_cast<float>(attachmentWidth), static_cast<float>(attachmentHeight), 0.0f, 1.0f);
-        setScissorRect(0, 0, attachmentWidth, attachmentHeight);
-        mDevice->getFullscreenTextureExecutor().encode(*this, source, targetView->getParentTexture()->getFormat(), descriptor);
+        setScissorRect(0u, 0u, attachmentWidth, attachmentHeight);
+        mDevice->getFullscreenTextureExecutor().encode(*this, source, targetView->getFormat(), descriptor);
+    }
+
+    bool MRenderPassEncoder::recordingPipelineDeclaresArguments() const
+    {
+        if (mRecordingPipeline == nullptr || mRecordingPipeline->getDescriptor().layout == nullptr)
+        {
+            return false;
+        }
+        const auto *layout = static_cast<const MPipelineLayout *>(mRecordingPipeline->getDescriptor().layout.get());
+        return layout->getDescriptor().arguments.byteSize != 0u;
     }
 
     void MRenderPassEncoder::setPipeline(RenderPipeline pipeline)
     {
-        ensureOpen("MRenderPassEncoder::setPipeline");
-        Private::RenderPassPipelineFacts facts = {};
-        if (pipeline != nullptr)
+        GVM_REQUIRE(!mEnded, "MRenderPassEncoder::setPipeline called on a closed render pass.");
+        GVM_REQUIRE(pipeline != nullptr, "MRenderPassEncoder::setPipeline requires a non-null render pipeline.");
+        auto *impl = static_cast<MRenderPipeline *>(pipeline.get());
+        if (mRecordingPipeline != impl)
         {
-            auto *impl = static_cast<MRenderPipeline *>(pipeline.get());
-            facts.descriptor = &impl->getDescriptor();
-            facts.layout = impl->getDescriptor().layout;
-            auto *layout = static_cast<MPipelineLayout *>(impl->getDescriptor().layout.get());
-            facts.layoutDescriptor = layout != nullptr ? &layout->getDescriptor() : nullptr;
-            facts.pixelLocalInputAttachmentCount = 0u;
-            facts.supportsDrawPixels = impl->isPixelLocalFramebufferFetchPipeline();
+            mRecordingPipeline = impl;
+            mHasRecordedArguments = false;
         }
-        mRecorder.setPipeline(pipeline, facts);
+        mRecorder.setPipeline(pipeline, &impl->getDescriptor());
     }
 
     void MRenderPassEncoder::setArguments(Arguments arguments)
     {
-        ensureOpen("MRenderPassEncoder::setArguments");
-        auto *snapshot = dynamic_cast<MArguments *>(arguments.get());
-        if (snapshot == nullptr)
-        {
-            throw std::invalid_argument("Render Args snapshot does not belong to the selected pipeline layout.");
-        }
-        mRecorder.checkArguments(snapshot->getLayout());
-        const auto allocation = static_cast<MCommandEncoder *>(mWeakCommandEncoder)->allocateArguments(eastl::move(arguments));
-        const uint32_t payload = static_cast<uint32_t>(mArgumentAllocations.size());
-        mRecorder.setArguments(snapshot->getRenderTextureUses(), payload);
+        GVM_REQUIRE(!mEnded, "MRenderPassEncoder::setArguments called on a closed render pass.");
+        GVM_REQUIRE(mRecordingPipeline != nullptr, "MRenderPassEncoder::setArguments requires a bound render pipeline.");
+        auto *snapshot = static_cast<MArguments *>(arguments.get());
+        GVM_REQUIRE(snapshot != nullptr, "MRenderPassEncoder::setArguments requires a non-null Args snapshot.");
+        GVM_REQUIRE(snapshot->getLayout() == mRecordingPipeline->getDescriptor().layout,
+            "Render Args snapshot does not belong to the selected pipeline layout.");
+        const auto allocation = mWeakCommandEncoder->allocateArguments(eastl::move(arguments));
+        mRecorder.setArguments(static_cast<uint32_t>(mArgumentAllocations.size()));
         mArgumentAllocations.push_back(allocation);
-
+        mHasRecordedArguments = true;
     }
 
     void MRenderPassEncoder::setBindGroup(BindGroup group, uint32_t groupIndex)
     {
-        ensureOpen("MRenderPassEncoder::setBindGroup");
-        if (group == nullptr)
-        {
-            throw std::invalid_argument("MRenderPassEncoder::setBindGroup requires a valid bind group.");
-        }
-        auto *metalGroup = static_cast<MBindGroup *>(group.get());
-        mRecorder.setBindGroup(group, groupIndex, metalGroup->getDescriptor().layout, metalGroup->getRenderTextureUses());
+        GVM_REQUIRE(!mEnded, "MRenderPassEncoder::setBindGroup called on a closed render pass.");
+        GVM_REQUIRE(group != nullptr && groupIndex < MetalBindGroupCount,
+            "MRenderPassEncoder::setBindGroup requires a valid bind group within MetalBindGroupCount.");
+        mRecorder.setBindGroup(group, groupIndex);
+        mWeakCommandEncoder->retainBindGroup(group);
     }
 
     void MRenderPassEncoder::setVertexBuffer(BufferRange buffer, uint32_t slot)
     {
-        ensureOpen("MRenderPassEncoder::setVertexBuffer");
+        GVM_REQUIRE(!mEnded, "MRenderPassEncoder::setVertexBuffer called on a closed render pass.");
+        GVM_REQUIRE(slot < MetalMaxVertexBufferCount, "MRenderPassEncoder::setVertexBuffer slot exceeds MetalMaxVertexBufferCount.");
+        (void)resolveBufferRange(*mDevice, buffer, BufferUsage::Vertex, 1u);
         mRecorder.setVertexBuffer(buffer, slot);
+        mWeakCommandEncoder->retainBuffer(buffer.buffer);
     }
 
     void MRenderPassEncoder::setIndexBuffer(BufferRange buffer, IndexFormat format)
     {
-        ensureOpen("MRenderPassEncoder::setIndexBuffer");
-        const uint32_t alignment = Private::RenderPassRecorder::getIndexFormatSize(format);
-        auto &source = resolveBufferRange(*mDevice, buffer, BufferUsage::Index, alignment);
-        const uint32_t payload = static_cast<uint32_t>(mIndexBuffers.size());
-        mRecorder.setIndexBuffer(buffer, format, payload);
+        GVM_REQUIRE(!mEnded, "MRenderPassEncoder::setIndexBuffer called on a closed render pass.");
+        auto &source = resolveBufferRange(*mDevice, buffer, BufferUsage::Index, Private::RenderPassRecorder::getIndexFormatSize(format));
+        mRecorder.setIndexBuffer(buffer, format, static_cast<uint32_t>(mIndexBuffers.size()));
         mIndexBuffers.push_back(NS::RetainPtr(source.getNativeBuffer()));
+        mWeakCommandEncoder->retainBuffer(buffer.buffer);
     }
 
     void MRenderPassEncoder::draw(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance)
     {
-        ensureOpen("MRenderPassEncoder::draw");
+        GVM_REQUIRE(!mEnded, "MRenderPassEncoder::draw called on a closed render pass.");
+        Private::requireArgumentSnapshot(recordingPipelineDeclaresArguments(), mHasRecordedArguments);
         mRecorder.draw(vertexCount, instanceCount, firstVertex, firstInstance);
     }
 
     void MRenderPassEncoder::drawIndexed(uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t baseVertex, uint32_t firstInstance)
     {
-        ensureOpen("MRenderPassEncoder::drawIndexed");
+        GVM_REQUIRE(!mEnded, "MRenderPassEncoder::drawIndexed called on a closed render pass.");
+        Private::requireArgumentSnapshot(recordingPipelineDeclaresArguments(), mHasRecordedArguments);
         mRecorder.drawIndexed(indexCount, instanceCount, firstIndex, baseVertex, firstInstance);
     }
 
-    void MRenderPassEncoder::drawIndirect(BufferRange indirectBuffer, uint32_t indirectCommandCount, uint32_t stride)
+    void MRenderPassEncoder::recordDrawIndirectCommon(BufferRange indirectBuffer, uint32_t count, uint32_t stride, bool indexed)
     {
-        ensureOpen("MRenderPassEncoder::drawIndirect");
-        if (indirectCommandCount == 0u)
+        GVM_REQUIRE(!mEnded, "MRenderPassEncoder::drawIndirect called on a closed render pass.");
+        Private::requireArgumentSnapshot(recordingPipelineDeclaresArguments(), mHasRecordedArguments);
+        if (count == 0u)
         {
             return;
         }
         auto &source = resolveBufferRange(*mDevice, indirectBuffer, BufferUsage::Indirect, 4u);
-        const uint32_t payload = static_cast<uint32_t>(mIndirectDraws.size());
-        mRecorder.drawIndirect(indirectBuffer, indirectCommandCount, stride, false, payload);
+        mRecorder.drawIndirect(indirectBuffer, count, stride, indexed, static_cast<uint32_t>(mIndirectDraws.size()));
         MIndirectDrawState entry;
         entry.nativeIndirectBuffer = NS::RetainPtr(source.getNativeBuffer());
-        if (indirectCommandCount > 1u)
+        if (indexed || count > 1u)
         {
             entry.indirectCommands = source.getIndirectCommandCache();
         }
         mIndirectDraws.push_back(eastl::move(entry));
+        mWeakCommandEncoder->retainBuffer(indirectBuffer.buffer);
     }
 
-    void MRenderPassEncoder::drawIndexedIndirect(BufferRange indirectBuffer, uint32_t indirectCommandCount, uint32_t stride)
+    void MRenderPassEncoder::recordDrawIndirectCountCommon(
+        BufferRange indirectBuffer, BufferRange countBuffer, uint32_t maxDrawCount, uint32_t stride, bool indexed)
     {
-        ensureOpen("MRenderPassEncoder::drawIndexedIndirect");
-        if (indirectCommandCount == 0u)
-        {
-            return;
-        }
-        auto &source = resolveBufferRange(*mDevice, indirectBuffer, BufferUsage::Indirect, 4u);
-        const uint32_t payload = static_cast<uint32_t>(mIndirectDraws.size());
-        mRecorder.drawIndirect(indirectBuffer, indirectCommandCount, stride, true, payload);
-        MIndirectDrawState entry;
-        entry.nativeIndirectBuffer = NS::RetainPtr(source.getNativeBuffer());
-        entry.indirectCommands = source.getIndirectCommandCache();
-        mIndirectDraws.push_back(eastl::move(entry));
-    }
-
-    /** Records explicit GPU-counted inputs independently of shader arguments. */
-    void MRenderPassEncoder::drawIndirectCount(BufferRange indirectBuffer, BufferRange countBuffer, uint32_t maxDrawCount, uint32_t stride)
-    {
-        ensureOpen("MRenderPassEncoder::drawIndirectCount");
+        GVM_REQUIRE(!mEnded, "MRenderPassEncoder::drawIndirectCount called on a closed render pass.");
+        Private::requireArgumentSnapshot(recordingPipelineDeclaresArguments(), mHasRecordedArguments);
+        GVM_REQUIRE(maxDrawCount <= mDevice->getMaxIndirectCountDraws(),
+            "MRenderPassEncoder::drawIndirectCount maxDrawCount exceeds Metal device limit.");
         auto &source = resolveBufferRange(*mDevice, indirectBuffer, BufferUsage::Indirect, 4u);
         auto &counter = resolveBufferRange(*mDevice, countBuffer, BufferUsage::Indirect, 4u);
-        const uint32_t payload = static_cast<uint32_t>(mIndirectDraws.size());
-        if (!mRecorder.drawIndirectCount(indirectBuffer, countBuffer, maxDrawCount, stride, false, payload))
+        if (!mRecorder.drawIndirectCount(indirectBuffer, countBuffer, maxDrawCount, stride, indexed, static_cast<uint32_t>(mIndirectDraws.size())))
         {
             return;
         }
@@ -336,182 +218,181 @@ namespace GVM::RHI::Metal
         entry.nativeCountBuffer = NS::RetainPtr(counter.getNativeBuffer());
         entry.indirectCommands = source.getIndirectCommandCache();
         mIndirectDraws.push_back(eastl::move(entry));
+        mWeakCommandEncoder->retainBuffer(indirectBuffer.buffer);
+        mWeakCommandEncoder->retainBuffer(countBuffer.buffer);
     }
 
-    /** Records explicit GPU-counted inputs independently of shader arguments. */
-    void MRenderPassEncoder::drawIndexedIndirectCount(BufferRange indirectBuffer, BufferRange countBuffer, uint32_t maxDrawCount, uint32_t stride)
-    {
-        ensureOpen("MRenderPassEncoder::drawIndexedIndirectCount");
-        auto &source = resolveBufferRange(*mDevice, indirectBuffer, BufferUsage::Indirect, 4u);
-        auto &counter = resolveBufferRange(*mDevice, countBuffer, BufferUsage::Indirect, 4u);
-        const uint32_t payload = static_cast<uint32_t>(mIndirectDraws.size());
-        if (!mRecorder.drawIndirectCount(indirectBuffer, countBuffer, maxDrawCount, stride, true, payload))
-        {
-            return;
-        }
-        MIndirectDrawState entry;
-        entry.nativeIndirectBuffer = NS::RetainPtr(source.getNativeBuffer());
-        entry.nativeCountBuffer = NS::RetainPtr(counter.getNativeBuffer());
-        entry.indirectCommands = source.getIndirectCommandCache();
-        mIndirectDraws.push_back(eastl::move(entry));
-    }
+    void MRenderPassEncoder::drawIndirect(BufferRange b, uint32_t n, uint32_t s) { recordDrawIndirectCommon(b, n, s, false); }
+    void MRenderPassEncoder::drawIndexedIndirect(BufferRange b, uint32_t n, uint32_t s) { recordDrawIndirectCommon(b, n, s, true); }
+    void MRenderPassEncoder::drawIndirectCount(BufferRange b, BufferRange c, uint32_t n, uint32_t s) { recordDrawIndirectCountCommon(b, c, n, s, false); }
+    void MRenderPassEncoder::drawIndexedIndirectCount(BufferRange b, BufferRange c, uint32_t n, uint32_t s) { recordDrawIndirectCountCommon(b, c, n, s, true); }
 
     void MRenderPassEncoder::drawPixels()
     {
-        ensureOpen("MRenderPassEncoder::drawPixels");
+        GVM_REQUIRE(!mEnded, "MRenderPassEncoder::drawPixels called on a closed render pass.");
+        Private::requireArgumentSnapshot(recordingPipelineDeclaresArguments(), mHasRecordedArguments);
         mRecorder.drawPixels();
     }
 
     void MRenderPassEncoder::nextPixelLocalPass()
     {
-        ensureOpen("MRenderPassEncoder::nextPixelLocalPass");
+        GVM_REQUIRE(!mEnded, "MRenderPassEncoder::nextPixelLocalPass called on a closed render pass.");
+        mRecordingPipeline = nullptr;
+        mHasRecordedArguments = false;
         mRecorder.nextPixelLocalPass();
     }
 
     void MRenderPassEncoder::prepareIndirectCommands()
     {
+        if (mIndirectDraws.empty())
+        {
+            return;
+        }
         eastl::vector<MIndirectIndexedRenderCommandConvertOptions> options;
         IndirectConversionCounts conversionCounts;
         DrawCommandCacheData state{};
         for (const auto &command : mRecorder.getCommands())
         {
-            if (const auto *indexBinding = eastl::get_if<Private::RenderSetIndexBuffer>(&command))
+            if (const auto *ib = eastl::get_if<Private::RenderSetIndexBuffer>(&command))
             {
-                state.indexBuffer = indexBinding->buffer;
-                state.indexFormat = indexBinding->format;
-                state.indexBufferPayload = indexBinding->payload;
+                state.indexBuffer = ib->buffer;
+                state.indexFormat = ib->format;
+                state.indexBufferPayload = ib->payload;
                 state.hasIndexBuffer = true;
-                continue;
             }
-            if (const auto *pipelineBinding = eastl::get_if<Private::RenderSetPipeline>(&command))
+            else if (const auto *pipe = eastl::get_if<Private::RenderSetPipeline>(&command))
             {
-                state.pipeline = pipelineBinding->pipeline;
-                continue;
+                state.pipeline = pipe->pipeline;
             }
-            if (const auto *draw = eastl::get_if<Private::RenderDrawIndirect>(&command))
+            else if (const auto *draw = eastl::get_if<Private::RenderDrawIndirect>(&command))
             {
                 prepareIndirectDraw(*draw, mIndirectDraws[draw->payload], state, conversionCounts, options);
             }
         }
-        if (options.empty())
+        if (!options.empty())
         {
-            return;
+            mDevice->getIndirectIndexedRenderCommandConvertShaderExecutor()->execute(*mCommandBuffer, mDescriptor.label, options);
         }
-        MCommandEncoder::DeferredRenderPrepassScope prepassScope(
-            static_cast<MCommandEncoder *>(mWeakCommandEncoder));
-        mDevice->getIndirectIndexedRenderCommandConvertShaderExecutor()->execute(
-            mWeakCommandEncoder, mDescriptor.label, options);
     }
 
     void MRenderPassEncoder::prepareIndirectDraw(const Private::RenderDrawIndirect &draw,
         MIndirectDrawState &entry, const DrawCommandCacheData &state, IndirectConversionCounts &counts,
         eastl::vector<MIndirectIndexedRenderCommandConvertOptions> &options)
     {
-        const auto &pipeline = getActivePipeline(state, draw.indexed ? "drawIndexedIndirect" : "drawIndirect");
+        const auto &pipeline = getActivePipeline(state);
         if (!draw.indexed && draw.maxCount <= 1u && draw.counter.buffer.isNull())
         {
             return;
         }
-        MIndirectIndexedRenderCommandConvertOptions conversion{
+        MIndirectIndexedRenderCommandConvertOptions conv{
             .indirectCommandCount = draw.maxCount,
             .indirectCommandStride = draw.stride,
-            .indirectRenderCommandDrawPrimitiveType =
-                translatePrimitiveTypeToIndirectToken(pipeline.getPrimitiveType()),
+            .indirectRenderCommandDrawPrimitiveType = translatePrimitiveTypeToIndirectToken(pipeline.getPrimitiveType()),
             .commandType = draw.indexed ? MTL::IndirectCommandTypeDrawIndexed : MTL::IndirectCommandTypeDraw,
             .indirectBuffer = draw.commands,
             .nativeIndirectBuffer = entry.nativeIndirectBuffer.get(),
         };
         if (draw.indexed)
         {
-            conversion.indexType = translateIndexFormatToMTL(state.indexFormat);
-            conversion.indexBuffer = state.indexBuffer;
-            conversion.nativeIndexBuffer = mIndexBuffers[state.indexBufferPayload].get();
+            conv.indexType = translateIndexFormatToMTL(state.indexFormat);
+            conv.indexBuffer = state.indexBuffer;
+            conv.nativeIndexBuffer = mIndexBuffers[state.indexBufferPayload].get();
         }
-        if (draw.counter.buffer.isNull() == false)
+        if (!draw.counter.buffer.isNull())
         {
-            conversion.nativeCountBuffer = entry.nativeCountBuffer.get();
-            conversion.countAddress = conversion.nativeCountBuffer->gpuAddress() + draw.counter.offset;
+            conv.nativeCountBuffer = entry.nativeCountBuffer.get();
+            conv.countAddress = conv.nativeCountBuffer->gpuAddress() + draw.counter.offset;
         }
-        entry.nativeICB = assignIndirectCommandBuffer(conversion, counts, *entry.indirectCommands);
-        entry.nativeExecutionRangeBuffer = draw.counter.buffer.isNull() == false ? conversion.nativeICBArgumentBuffer : nullptr;
-        options.push_back(conversion);
-    }
-
-    MTL::IndirectCommandBuffer *MRenderPassEncoder::assignIndirectCommandBuffer(
-        MIndirectIndexedRenderCommandConvertOptions &options,
-        IndirectConversionCounts &counts, NativeIndirectCommandBufferCache &cache)
-    {
-        auto &bufferCounts = counts[options.nativeIndirectBuffer];
-        const uint32_t typeIndex = options.commandType == MTL::IndirectCommandTypeDraw ? 0u : 1u;
-        const uint32_t slot = bufferCounts[typeIndex]++;
-        const auto &allocation = getOrCreateNativeICB(*mDevice, cache,
-            options.indirectCommandCount, options.commandType, *mCommandBuffer->commandQueue(), slot);
-        options.nativeICB = allocation.commands.get();
-        options.nativeICBArgumentBuffer = allocation.argumentBuffer.get();
-        return options.nativeICB;
+        const uint32_t slot = counts[conv.nativeIndirectBuffer][conv.commandType == MTL::IndirectCommandTypeDraw ? 0u : 1u]++;
+        entry.nativeAllocation = getOrCreateNativeICB(*mDevice, *entry.indirectCommands, conv.indirectCommandCount, conv.commandType, *mCommandBuffer->commandQueue(), slot);
+        conv.nativeICB = entry.nativeAllocation.commands.get();
+        conv.nativeICBArgumentBuffer = entry.nativeAllocation.argumentBuffer.get();
+        options.push_back(conv);
     }
 
     void MRenderPassEncoder::beginNativeRenderPass(MCommandEncoder &commandEncoder)
     {
-        mNativeRenderEncoderDesp = MTL::RenderPassDescriptor::alloc()->init();
-        translateRenderPassDescriptor(mDevice, mNativeRenderEncoderDesp, mDescriptor);
-        configureRenderTimestampWrites(mNativeRenderEncoderDesp, mDescriptor.timestampWrites);
-        configureRenderPassCounterWrites(mNativeRenderEncoderDesp, mDescriptor.counterWrites);
-        if (mDescriptor.timestampWrites.querySet != nullptr)
+        const auto nativePass = NS::TransferPtr(MTL::RenderPassDescriptor::alloc()->init());
+        for (size_t i = 0u; i < mDescriptor.colorAttachments.size(); ++i)
         {
-            commandEncoder.retainQuerySet(mDescriptor.timestampWrites.querySet);
+            const auto &att = mDescriptor.colorAttachments[i];
+            auto *cad = nativePass->colorAttachments()->object(i);
+            cad->setClearColor(translateClearColorToMTL(att.clearValue));
+            cad->setLoadAction(translateLoadActionToMTL(att.loadOp));
+            cad->setStoreAction(translateStoreActionToMTL(att.storeOp));
+            cad->setTexture(static_cast<MTextureView *>(att.view.get())->getNativeTextureView());
+            if (isBindlessAttachmentView(att.view))
+            {
+                mWroteBindlessTexture = true;
+            }
         }
-        if (mDescriptor.counterWrites.stageUtilizationQuerySet != nullptr)
+        if (!mDescriptor.depthStencilAttachment.view.isNull())
         {
-            commandEncoder.retainQuerySet(mDescriptor.counterWrites.stageUtilizationQuerySet);
+            const auto &ds = mDescriptor.depthStencilAttachment;
+            auto *dad = nativePass->depthAttachment();
+            dad->setClearDepth(static_cast<double>(ds.depthClearValue));
+            dad->setLoadAction(translateLoadActionToMTL(ds.depthLoadOp));
+            dad->setStoreAction(translateStoreActionToMTL(ds.depthStoreOp));
+            dad->setTexture(static_cast<MTextureView *>(ds.view.get())->getNativeTextureView());
+            if (isBindlessAttachmentView(ds.view))
+            {
+                mWroteBindlessTexture = true;
+            }
         }
-        if (mDescriptor.counterWrites.statisticQuerySet != nullptr)
+        configureMetalPassQueryWrites(
+            "MRenderPassEncoder::end", "MRenderPassEncoder::init",
+            mDescriptor.timestampWrites, mDescriptor.counterWrites,
+            [&](uint32_t slot, MQuerySet *qs, uint32_t beginIdx, uint32_t endIdx, bool isTimestamp)
+            {
+                auto *att = nativePass->sampleBufferAttachments()->object(slot);
+                att->setSampleBuffer(qs->getNativeCounterSampleBuffer());
+                att->setStartOfVertexSampleIndex(toMetalCounterSampleIndex(beginIdx));
+                att->setEndOfVertexSampleIndex(MTL::CounterDontSample);
+                att->setStartOfFragmentSampleIndex(MTL::CounterDontSample);
+                att->setEndOfFragmentSampleIndex(toMetalCounterSampleIndex(endIdx));
+            },
+            [&](const QuerySet &qs) { commandEncoder.retainQuerySet(qs); });
+
+        mNativeRenderEncoder = mCommandBuffer->renderCommandEncoder(nativePass.get());
+        GVM_REQUIRE(mNativeRenderEncoder != nullptr, "MRenderPassEncoder failed to create a native Metal render command encoder.");
+        if (MTL::Fence *fence = commandEncoder.getBindlessWriteFence())
         {
-            commandEncoder.retainQuerySet(mDescriptor.counterWrites.statisticQuerySet);
+            mNativeRenderEncoder->waitForFence(fence, MTL::RenderStageVertex | MTL::RenderStageFragment);
         }
-        mNativeRenderEncoder = mCommandBuffer->renderCommandEncoder(mNativeRenderEncoderDesp);
-        if (mDescriptor.label.empty() == false)
+        if (!mDescriptor.label.empty())
         {
             mNativeRenderEncoder->setLabel(NS::String::string(mDescriptor.label.c_str(), NS::UTF8StringEncoding));
         }
-        mNativeRenderEncoderDesp->release();
     }
 
-    /** Prepares independent indirect results and replays the original render-state sequence. */
     void MRenderPassEncoder::end()
     {
-        if (mEnded)
-        {
-            throw std::runtime_error("MRenderPassEncoder::end called after end().");
-        }
-        ensureOpen("MRenderPassEncoder::end");
-        mDescriptor.pixelLocal.attachmentAccesses = mRecorder.end();
-        auto &commandEncoder = *static_cast<MCommandEncoder *>(mWeakCommandEncoder);
+        GVM_REQUIRE(!mEnded && mDevice != nullptr && mWeakCommandEncoder != nullptr && mCommandBuffer != nullptr,
+            "MRenderPassEncoder::end called on a closed or uninitialized render pass encoder.");
+        const auto autoreleasePool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+        (void)mRecorder.end();
+        auto &commandEncoder = *mWeakCommandEncoder;
         prepareIndirectCommands();
         beginNativeRenderPass(commandEncoder);
-        try
+        replayCommand();
+        if (mWroteBindlessTexture)
         {
-            replayCommand();
+            if (MTL::Fence *fence = commandEncoder.acquireBindlessWriteFence())
+            {
+                mNativeRenderEncoder->updateFence(fence, MTL::RenderStageFragment);
+            }
         }
-        catch (const std::exception &error)
-        {
-            this->mNativeRenderEncoder->endEncoding();
-            commandEncoder.notifyPassEnded();
-            mEnded = true;
-            throw std::runtime_error(
-                std::string("Metal render pass '") +
-                mDescriptor.label.c_str() +
-                "': " +
-                error.what());
-        }
-        this->mNativeRenderEncoder->endEncoding();
+        mNativeRenderEncoder->endEncoding();
+        mNativeRenderEncoder = nullptr;
         commandEncoder.notifyPassEnded();
+        mRecorder.clear();
+        mArgumentAllocations.clear();
+        mIndexBuffers.clear();
+        mIndirectDraws.clear();
+        mDescriptor = {};
+        mRecordingPipeline = nullptr;
+        mHasRecordedArguments = false;
         mEnded = true;
-    }
-
-    MTL::RenderCommandEncoder *MRenderPassEncoder::getNativeRenderEncoder() const
-    {
-        return this->mNativeRenderEncoder;
     }
 
     void MRenderPassEncoder::replayCommand()
@@ -519,224 +400,140 @@ namespace GVM::RHI::Metal
         DrawCommandCacheData cacheData{};
         for (const auto &cmd : mRecorder.getCommands())
         {
-            eastl::visit(
-                [&](auto &&arg) {
-                    using T = std::decay_t<decltype(arg)>;
-                    if constexpr (std::is_same_v<T, Private::RenderSetScissorRect>)
+            eastl::visit([&](const auto &arg)
+            {
+                using T = std::decay_t<decltype(arg)>;
+                if constexpr (std::is_same_v<T, Private::RenderSetScissorRect>)
+                {
+                    const uint32_t cx = std::min(arg.x, attachmentWidth);
+                    const uint32_t cy = std::min(arg.y, attachmentHeight);
+                    mNativeRenderEncoder->setScissorRect(MTL::ScissorRect{cx, cy, std::min(arg.width, attachmentWidth - cx), std::min(arg.height, attachmentHeight - cy)});
+                }
+                else if constexpr (std::is_same_v<T, Private::RenderSetViewport>)
+                {
+                    mNativeRenderEncoder->setViewport(MTL::Viewport{arg.x, arg.y, arg.width, arg.height, arg.minDepth, arg.maxDepth});
+                }
+                else if constexpr (std::is_same_v<T, Private::RenderSetPipeline>)
+                {
+                    if (cacheData.pipeline != arg.pipeline)
                     {
-                        setScissorRectInternal(arg);
-                    }
-                    else if constexpr (std::is_same_v<T, Private::RenderSetViewport>)
-                    {
-                        setViewportInternal(arg);
-                    }
-                    else if constexpr (std::is_same_v<T, Private::RenderSetPipeline>)
-                    {
-                        if (cacheData.pipeline == nullptr || cacheData.pipeline != arg.pipeline)
+                        cacheData.pipeline = arg.pipeline;
+                        cacheData.bindgroups.clear();
+                        auto *mpipe = static_cast<MRenderPipeline *>(arg.pipeline.get());
+                        mNativeRenderEncoder->setRenderPipelineState(mpipe->getNativePipelineState());
+                        if (auto *depth = mpipe->getNativeDepthState())
                         {
-                            cacheData.pipeline = arg.pipeline;
-                            cacheData.bindgroups.clear();
-                            setPipelineInternal(arg);
-                            for (const auto &binding : cacheData.vertexBuffers)
-                            {
-                                setVertexBufferInternal(binding.second);
-                            }
+                            mNativeRenderEncoder->setDepthStencilState(depth);
                         }
+                        mNativeRenderEncoder->setCullMode(mpipe->getCullMode());
+                        mNativeRenderEncoder->setFrontFacingWinding(mpipe->getFrontFaceWinding());
+                        mNativeRenderEncoder->setDepthBias(mpipe->getDepthBias(), mpipe->getDepthBiasSlopeScale(), mpipe->getDepthBiasClamp());
                     }
-                    else if constexpr (std::is_same_v<T, Private::RenderSetBindGroup>)
+                }
+                else if constexpr (std::is_same_v<T, Private::RenderSetBindGroup>)
+                {
+                    const auto it = cacheData.bindgroups.find(arg.index);
+                    if (it == cacheData.bindgroups.end() || it->second != arg.group)
                     {
-                        const auto &it = cacheData.bindgroups.find(arg.index);
-                        if (it != cacheData.bindgroups.end() && it->second != arg.group)
-                        {
-                            setBindGroupInternal(arg, cacheData);
-                            cacheData.bindgroups[arg.index] = arg.group;
-                        }
-                        if (it == cacheData.bindgroups.end())
-                        {
-                            cacheData.bindgroups.emplace(arg.index, arg.group);
-                            setBindGroupInternal(arg, cacheData);
-                        }
+                        cacheData.bindgroups[arg.index] = arg.group;
+                        setBindGroupInternal(arg, cacheData);
                     }
-                    else if constexpr (std::is_same_v<T, Private::RenderSetArguments>)
+                }
+                else if constexpr (std::is_same_v<T, Private::RenderSetArguments>)
+                {
+                    const auto &alloc = mArgumentAllocations[arg.payload];
+                    auto *snapshot = static_cast<MArguments *>(alloc.arguments.get());
+                    snapshot->trackUsage(*mNativeRenderEncoder);
+                    if (snapshot->writesRenderBindless())
                     {
-                        const auto &allocation = mArgumentAllocations[arg.payload];
-                        auto *snapshot = static_cast<MArguments *>(allocation.arguments.get());
-                        snapshot->trackUsage(*mNativeRenderEncoder);
-                        if (allocation.buffer != nullptr)
-                        {
-                            mNativeRenderEncoder->setVertexBuffer(allocation.buffer, allocation.offset, MetalArgumentRootBufferIndex);
-                            mNativeRenderEncoder->setFragmentBuffer(allocation.buffer, allocation.offset, MetalArgumentRootBufferIndex);
-                        }
+                        mWroteBindlessTexture = true;
                     }
-                    else if constexpr (std::is_same_v<T, Private::RenderSetVertexBuffer>)
+                    if (alloc.buffer != nullptr)
                     {
-                        cacheData.vertexBuffers[arg.slot] = arg;
-                        setVertexBufferInternal(arg);
+                        mNativeRenderEncoder->setVertexBuffer(alloc.buffer, alloc.offset, MetalArgumentRootBufferIndex);
+                        mNativeRenderEncoder->setFragmentBuffer(alloc.buffer, alloc.offset, MetalArgumentRootBufferIndex);
                     }
-                    else if constexpr (std::is_same_v<T, Private::RenderSetIndexBuffer>)
-                    {
-                        cacheData.indexBuffer = arg.buffer;
-                        cacheData.indexFormat = arg.format;
-                        cacheData.indexBufferPayload = arg.payload;
-                        cacheData.hasIndexBuffer = true;
-                    }
-                    else if constexpr (std::is_same_v<T, Private::RenderDraw>)
-                    {
-                        drawInternal(arg, cacheData);
-                    }
-                    else if constexpr (std::is_same_v<T, Private::RenderDrawIndexed>)
-                    {
-                        drawIndexedInternal(arg, cacheData);
-                    }
-                    else if constexpr (std::is_same_v<T, Private::RenderDrawIndirect>)
-                    {
-                        drawIndirectInternal(arg, cacheData);
-                    }
-                    else if constexpr (std::is_same_v<T, Private::RenderDrawPixels>)
-                    {
-                        drawPixelsInternal(arg, cacheData);
-                    }
-                    else if constexpr (std::is_same_v<T, Private::RenderNextPixelLocalPass>)
-                    {
-                        // Metal framebuffer-fetch pixel-local passes do not have a Vulkan-style subpass transition to replay here.
-                        // The command only advances pixel-local access analysis before encoder creation.
-                    }
-                },
-                cmd);
+                }
+                else if constexpr (std::is_same_v<T, Private::RenderSetVertexBuffer>)
+                {
+                    mNativeRenderEncoder->setVertexBuffer(static_cast<MBuffer *>(arg.buffer.buffer.get())->getNativeBuffer(), arg.buffer.offset, metalVertexBufferIndex(arg.slot));
+                }
+                else if constexpr (std::is_same_v<T, Private::RenderSetIndexBuffer>)
+                {
+                    cacheData.indexBuffer = arg.buffer;
+                    cacheData.indexFormat = arg.format;
+                    cacheData.indexBufferPayload = arg.payload;
+                    cacheData.hasIndexBuffer = true;
+                }
+                else if constexpr (std::is_same_v<T, Private::RenderDraw>)
+                {
+                    mNativeRenderEncoder->drawPrimitives(getActivePipeline(cacheData).getPrimitiveType(), arg.firstVertex, arg.vertexCount, arg.instanceCount, arg.firstInstance);
+                }
+                else if constexpr (std::is_same_v<T, Private::RenderDrawIndexed>)
+                {
+                    const uint64_t elemSize = Private::RenderPassRecorder::getIndexFormatSize(cacheData.indexFormat);
+                    mNativeRenderEncoder->drawIndexedPrimitives(getActivePipeline(cacheData).getPrimitiveType(), arg.indexCount,
+                        translateIndexFormatToMTL(cacheData.indexFormat), mIndexBuffers[cacheData.indexBufferPayload].get(),
+                        cacheData.indexBuffer.offset + uint64_t(arg.firstIndex) * elemSize, arg.instanceCount, arg.baseVertex, arg.firstInstance);
+                }
+                else if constexpr (std::is_same_v<T, Private::RenderDrawIndirect>)
+                {
+                    drawIndirectInternal(arg, cacheData);
+                }
+                else if constexpr (std::is_same_v<T, Private::RenderDrawPixels>)
+                {
+                    mNativeRenderEncoder->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0), NS::UInteger(3));
+                }
+            }, cmd);
         }
-    }
-
-    void MRenderPassEncoder::setScissorRectInternal(const Private::RenderSetScissorRect &descriptor)
-    {
-        MTL::ScissorRect scissorRect;
-        scissorRect.x = descriptor.x;
-        scissorRect.y = descriptor.y;
-        scissorRect.width = std::min(descriptor.width, attachmentWidth);
-        scissorRect.height = std::min(descriptor.height, attachmentHeight);
-        this->mNativeRenderEncoder->setScissorRect(scissorRect);
-    }
-
-    void MRenderPassEncoder::setViewportInternal(const Private::RenderSetViewport &descriptor)
-    {
-        MTL::Viewport viewport;
-        viewport.originX = descriptor.x;
-        viewport.originY = descriptor.y;
-        viewport.width = std::min(descriptor.width, float(attachmentWidth));
-        viewport.height = std::min(descriptor.height, float(attachmentHeight));
-        viewport.znear = descriptor.minDepth;
-        viewport.zfar = descriptor.maxDepth;
-        this->mNativeRenderEncoder->setViewport(viewport);
-    }
-
-    void MRenderPassEncoder::setPipelineInternal(const Private::RenderSetPipeline &descriptor)
-    {
-        auto mpipe = eastl::static_pointer_cast<MRenderPipeline>(descriptor.pipeline);
-        this->mNativeRenderEncoder->setRenderPipelineState(mpipe->getNativePipelineState());
-        auto depthState = mpipe->getNativeDepthState();
-        if (depthState != nullptr)
-        {
-            this->mNativeRenderEncoder->setDepthStencilState(depthState);
-        }
-        this->mNativeRenderEncoder->setCullMode(mpipe->getCullMode());
-        this->mNativeRenderEncoder->setFrontFacingWinding(mpipe->getFrontFaceWinding());
-        this->mNativeRenderEncoder->setDepthBias(mpipe->getDepthBias(), mpipe->getDepthBiasSlopeScale(), mpipe->getDepthBiasClamp());
     }
 
     void MRenderPassEncoder::setBindGroupInternal(const Private::RenderSetBindGroup &descriptor, const DrawCommandCacheData &cacheData)
     {
-        auto metalBindGroup = eastl::static_pointer_cast<MBindGroup>(descriptor.group);
-        const uint32_t bindingIndex = descriptor.index;
-        auto renderPipeline = eastl::static_pointer_cast<MRenderPipeline>(cacheData.pipeline);
-        const auto bindGroupLayout = eastl::static_pointer_cast<MBindGroupLayout>(metalBindGroup->getDescriptor().layout);
-        GVM::RHI::ShaderStageFlags visibilityMask = GVM::RHI::ShaderStage::None;
-        for (const auto &entry : bindGroupLayout->getDescriptor().entries)
+        auto *metalGroup = static_cast<MBindGroup *>(descriptor.group.get());
+        auto *renderPipeline = static_cast<MRenderPipeline *>(cacheData.pipeline.get());
+        const ShaderStageFlags vis = static_cast<MBindGroupLayout *>(metalGroup->getDescriptor().layout.get())->getVisibilityMask();
+        const bool bindVert = (vis & ShaderStage::Vertex) != 0u || (renderPipeline != nullptr && renderPipeline->usesVertexArgumentBuffer(descriptor.index));
+        const bool bindFrag = (vis & ShaderStage::Fragment) != 0u || (renderPipeline != nullptr && renderPipeline->usesFragmentArgumentBuffer(descriptor.index));
+        metalGroup->trackUsage(mNativeRenderEncoder, (bindVert ? MTL::RenderStageVertex : 0) | (bindFrag ? MTL::RenderStageFragment : 0));
+        if (metalGroup->writesRenderBindless())
         {
-            visibilityMask |= entry.visibility;
+            mWroteBindlessTexture = true;
         }
-
-        const bool bindVertexFromLayout = (visibilityMask & GVM::RHI::ShaderStage::Vertex) != 0;
-        const bool bindFragmentFromLayout = (visibilityMask & GVM::RHI::ShaderStage::Fragment) != 0;
-        const bool useReflection = renderPipeline != nullptr;
-        const bool bindVertexStage =
-            bindVertexFromLayout || (useReflection && renderPipeline->usesVertexArgumentBuffer(bindingIndex));
-        const bool bindFragmentStage =
-            bindFragmentFromLayout || (useReflection && renderPipeline->usesFragmentArgumentBuffer(bindingIndex));
-
-        const MTL::RenderStages stages = (bindVertexStage ? MTL::RenderStageVertex : 0) |
-            (bindFragmentStage ? MTL::RenderStageFragment : 0);
-        metalBindGroup->trackUsage(this->mNativeRenderEncoder, stages);
-        if (bindVertexStage)
+        if (bindVert)
         {
-            mNativeRenderEncoder->setVertexBuffer(metalBindGroup->getNativeBuffer(), 0, bindingIndex);
+            mNativeRenderEncoder->setVertexBuffer(metalGroup->getNativeBuffer(), 0u, descriptor.index);
         }
-        if (bindFragmentStage)
+        if (bindFrag)
         {
-            mNativeRenderEncoder->setFragmentBuffer(metalBindGroup->getNativeBuffer(), 0, bindingIndex);
+            mNativeRenderEncoder->setFragmentBuffer(metalGroup->getNativeBuffer(), 0u, descriptor.index);
         }
     }
 
-    void MRenderPassEncoder::setVertexBufferInternal(const Private::RenderSetVertexBuffer &descriptor)
-    {
-
-        this->mNativeRenderEncoder->setVertexBuffer(static_cast<MBuffer *>(descriptor.buffer.buffer.get())->getNativeBuffer(), descriptor.buffer.offset, metalVertexBufferIndex(descriptor.slot));
-    }
-
-    void MRenderPassEncoder::drawInternal(const Private::RenderDraw &descriptor, const DrawCommandCacheData &cacheData)
-    {
-        const auto &pipeline = getActivePipeline(cacheData, "draw");
-        this->mNativeRenderEncoder->drawPrimitives(pipeline.getPrimitiveType(), descriptor.firstVertex, descriptor.vertexCount, descriptor.instanceCount, descriptor.firstInstance);
-    }
-
-    void MRenderPassEncoder::drawIndexedInternal(const Private::RenderDrawIndexed &descriptor, const DrawCommandCacheData &cacheData)
-    {
-        const auto &pipeline = getActivePipeline(cacheData, "drawIndexed");
-        const uint64_t elementSize = Private::RenderPassRecorder::getIndexFormatSize(cacheData.indexFormat);
-        const uint64_t indexAdditionalOffset = uint64_t(descriptor.firstIndex) * elementSize;
-        const auto &range = cacheData.indexBuffer;
-        this->mNativeRenderEncoder->drawIndexedPrimitives(pipeline.getPrimitiveType(), descriptor.indexCount,
-            translateIndexFormatToMTL(cacheData.indexFormat), mIndexBuffers[cacheData.indexBufferPayload].get(),
-            range.offset + indexAdditionalOffset, descriptor.instanceCount, descriptor.baseVertex, descriptor.firstInstance);
-    }
-
-    /** Executes the recorded indirect result or the existing native single-command path. */
     void MRenderPassEncoder::drawIndirectInternal(const Private::RenderDrawIndirect &descriptor, const DrawCommandCacheData &cacheData)
     {
-        const auto &pipeline = getActivePipeline(cacheData, descriptor.indexed ? "drawIndexedIndirect" : "drawIndirect");
+        const auto &pipeline = getActivePipeline(cacheData);
         const MIndirectDrawState &entry = mIndirectDraws[descriptor.payload];
         if (!descriptor.indexed && descriptor.maxCount == 1u && descriptor.counter.buffer.isNull())
         {
-            this->mNativeRenderEncoder->drawPrimitives(
-                pipeline.getPrimitiveType(),
-                entry.nativeIndirectBuffer.get(),
-                descriptor.commands.offset);
+            mNativeRenderEncoder->drawPrimitives(pipeline.getPrimitiveType(), entry.nativeIndirectBuffer.get(), descriptor.commands.offset);
             return;
         }
-
-        if (descriptor.counter.buffer.isNull() == false)
+        if (descriptor.indexed && cacheData.hasIndexBuffer && cacheData.indexBufferPayload < mIndexBuffers.size())
         {
-            mNativeRenderEncoder->executeCommandsInBuffer(entry.nativeICB,
-                entry.nativeExecutionRangeBuffer, NativeIndirectCommandBuffer::ExecutionRangeOffset);
+            if (MTL::Buffer *nativeIb = mIndexBuffers[cacheData.indexBufferPayload].get())
+            {
+                mNativeRenderEncoder->useResource(nativeIb, MTL::ResourceUsageRead, MTL::RenderStageVertex);
+            }
+        }
+        if (!descriptor.counter.buffer.isNull())
+        {
+            mNativeRenderEncoder->executeCommandsInBuffer(entry.nativeAllocation.commands.get(),
+                entry.nativeAllocation.argumentBuffer.get(), NativeIndirectCommandBuffer::ExecutionRangeOffset);
         }
         else
         {
-            mNativeRenderEncoder->executeCommandsInBuffer(entry.nativeICB,
-                NS::Range(0, descriptor.maxCount));
+            mNativeRenderEncoder->executeCommandsInBuffer(entry.nativeAllocation.commands.get(), NS::Range(0, descriptor.maxCount));
         }
     }
-
-    void MRenderPassEncoder::drawPixelsInternal(const Private::RenderDrawPixels &descriptor, const DrawCommandCacheData &cacheData)
-    {
-        (void)descriptor;
-        (void)cacheData;
-        this->mNativeRenderEncoder->drawPrimitives(MTL::PrimitiveType::PrimitiveTypeTriangle, NS::UInteger(0), NS::UInteger(3));
-    }
-
-    void MRenderPassEncoder::ensureOpen(const char *apiName) const
-    {
-        if (mEnded || mDevice == nullptr || mWeakCommandEncoder == nullptr || mCommandBuffer == nullptr)
-        {
-            throw std::runtime_error(std::string(apiName) + " called on a closed or uninitialized render pass encoder.");
-        }
-    }
-
 } // namespace GVM::RHI::Metal

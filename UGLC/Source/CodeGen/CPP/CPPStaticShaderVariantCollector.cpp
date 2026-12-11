@@ -55,7 +55,7 @@ namespace UGLC::CodeGen::CPP
 
         const std::string wrapperName = mVisitor.getClassCanonicalName(recordDecl);
         const bool isShaderWrapper = wrapperName == "UGL::RenderClass" || wrapperName == "UGL::ComputeClass";
-        const bool isMaterializedWrapper = isShaderWrapper || wrapperName == mUGLRenderSetName || wrapperName == mUGLBindGroupName;
+        const bool isMaterializedWrapper = isShaderWrapper || wrapperName == mUGLRenderSetName || wrapperName == mUGLRenderSetViewName || wrapperName == mUGLBindGroupName;
         if (!isMaterializedWrapper)
         {
             return;

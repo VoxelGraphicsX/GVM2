@@ -210,9 +210,7 @@ namespace
 #endif
 
         logStep("Creating GVM instance and device.");
-        ctx.instance = GVM::RHI::createInstance({
-            .diagnosticsOverlay = {.enabled = GVM::RHI::True},
-        });
+        ctx.instance = GVM::RHI::createInstance({});
         ctx.rawDevice = ctx.instance->createDevice();
         if (ctx.instance == nullptr || ctx.rawDevice == nullptr)
         {
@@ -271,13 +269,7 @@ namespace
             }
         }
 #endif
-        ctx.swapchain = ctx.instance->createSwapchain({
-            .nativeSurface = nativeSurface,
-#if defined(__APPLE__)
-            .A = nativeSurface.surface,
-            .B = &swapchainExtent,
-#endif
-        });
+        ctx.swapchain = ctx.instance->createSwapchain({.nativeSurface = nativeSurface});
         if (ctx.swapchain == nullptr)
         {
             throw std::runtime_error("Failed to create swapchain.");

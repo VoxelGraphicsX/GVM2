@@ -38,7 +38,7 @@ namespace UGLC::CodeGen::CPP
 
         bool renderTargetHasPixelLocalAttachment(const clang::CXXRecordDecl *recordDecl) const;
         bool isPixelLocalAttachmentType(const clang::QualType &type) const;
-        void validateAttachmentValueObjectVarOrThrow(const clang::VarDecl *decl) const;
+        void validateAttachmentValueObjectVar(const clang::VarDecl *decl) const;
         void validateInputAndReadUsage(const clang::CXXRecordDecl *decl, const clang::FunctionDecl *allowedPixelFunction) const;
 
         void accumulateReadAccess(const clang::FunctionDecl *shaderFunc, PixelLocalAttachmentAccessMask &access) const;
@@ -47,12 +47,12 @@ namespace UGLC::CodeGen::CPP
             const PixelLocalFieldAnalysis::RenderTargetWriteFieldAnalysis &writeAnalysis,
             bool isPixelOnlyOperation,
             PixelLocalAttachmentAccessMask &access) const;
-        void validateEntryAccessOrThrow(
+        void validateEntryAccess(
             const clang::FunctionDecl *shaderFunc,
             const PixelLocalAttachmentAccessMask &access,
             const PixelLocalFieldAnalysis::RenderTargetWriteFieldAnalysis &writeAnalysis) const;
         std::optional<PixelLocalAttachmentAccessMask> resolveRenderClassAccess(const clang::CXXRecordDecl *renderClassDecl) const;
-        void validatePassExpressionOrThrow(const clang::Expr *expr) const;
+        void validatePassExpression(const clang::Expr *expr) const;
 
         std::string resolveLoadOp(const clang::FieldDecl *fieldDecl) const;
         std::string resolveStoreOp(const clang::FieldDecl *fieldDecl) const;

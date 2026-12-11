@@ -24,14 +24,6 @@
     "sha256": "62d2d642c7d054d4fb4c9b42faad617d6c88fcd91e317f8035aa9f277cc159c3"
   },
   {
-    "component": "cxxopts",
-    "version": "v3.3.1",
-    "license": "MIT",
-    "source": "https://github.com/jarro2783/cxxopts/tree/v3.3.1",
-    "file": "cxxopts.txt",
-    "sha256": "aa324fbe633a96546bebca975fbbab65caa175894bd00cfa13d7335e7363400c"
-  },
-  {
     "component": "nlohmann-json",
     "version": "v3.12.0",
     "license": "MIT",
@@ -160,22 +152,6 @@
     "sha256": "c703fb8266409f5660523b307bbefd2bc8d7b92c848d0b973e6dd8640a5389f7"
   },
   {
-    "component": "DirectXShaderCompiler",
-    "version": "v1.8.2505.1",
-    "license": "LLVM and Microsoft licenses",
-    "source": "https://github.com/microsoft/DirectXShaderCompiler/tree/v1.8.2505.1",
-    "file": "DirectXShaderCompiler.txt",
-    "sha256": "27a49e35d1da96eba18fba54bc882667ff0ff8c0254f16f2b6e165d605ba7df8"
-  },
-  {
-    "component": "DirectXShaderCompiler-ThirdParty",
-    "version": "v1.8.2505.1",
-    "license": "See notices",
-    "source": "https://github.com/microsoft/DirectXShaderCompiler/tree/v1.8.2505.1",
-    "file": "DirectXShaderCompiler-ThirdParty.txt",
-    "sha256": "19512a5d0a015ef16d167272c164da49a604614a786206212a80ad486ed0be6d"
-  },
-  {
     "component": "PowerVR",
     "version": "vendored",
     "license": "MIT",
@@ -254,5 +230,29 @@
     "source": "cmake/CPM.cmake",
     "file": "CPM-cmake.txt",
     "sha256": "3aafe9e1362da8601bc811671b9b2501412c9aaa60d95c69dcc035904a1aceb7"
+  },
+  {
+    "component": "marl",
+    "version": "b8406ab0a82524170ead6dd6c371b579bbc28b3e",
+    "license": "Apache-2.0",
+    "source": "https://github.com/google/marl/tree/b8406ab0a82524170ead6dd6c371b579bbc28b3e",
+    "file": "marl.txt",
+    "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"
+  },
+  {
+    "component": "Vulkan-Loader",
+    "version": "1.4.363.1 (fa218055ff4948b159f31d43f800c808a13d51df)",
+    "license": "Apache-2.0",
+    "source": "https://github.com/KhronosGroup/Vulkan-Loader/tree/fa218055ff4948b159f31d43f800c808a13d51df",
+    "file": "Vulkan-Loader.txt",
+    "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"
+  },
+  {
+    "component": "KosmicKrisp",
+    "version": "1.4.363.1 (Mesa 269a955c898df283fc36f4827643769068cf3d29)",
+    "license": "MIT",
+    "source": "https://gitlab.freedesktop.org/mesa/mesa",
+    "file": "KosmicKrisp.txt",
+    "sha256": "5fa3f310c645c07c07388a7a598e434875ac497db256d4414447655952a5d472"
   }
 ]

@@ -1,5 +1,114 @@
 include(CMakeFindDependencyMacro)
-include("${CMAKE_CURRENT_LIST_DIR}/GVMSharedDependencies.cmake")
-gvm_provide_shared_dependencies()
 
-@GVM_PACKAGE_FMT_DEPENDENCY_BLOCK@
+function(_gvm_provide_installed_dependencies pkg_prefix)
+    get_property(_gvm_provider GLOBAL PROPERTY GVM_SHARED_DEPENDENCY_PROVIDER)
+    if(_gvm_provider AND NOT _gvm_provider STREQUAL CMAKE_CURRENT_FUNCTION_LIST_DIR)
+        message(FATAL_ERROR "GVM dependencies were already provided by another GVM source tree or SDK. Use one GVM distribution throughout the build.")
+    endif()
+    if(NOT _gvm_provider)
+        foreach(_target EABase EASTL glm glm::glm glm-header-only glm::glm-header-only GVM::GLM GVMDeps::glm GVMDeps::EASTL)
+            if(TARGET "${_target}")
+                message(FATAL_ERROR "GVM requires its own fixed GLM/EASTL dependencies, but target '${_target}' already exists. Add or find GVM first, then link GVM::GLM and GVM::EASTL instead of providing another copy.")
+            endif()
+        endforeach()
+        foreach(_package EABase EASTL glm)
+            if(_package IN_LIST CPM_PACKAGES)
+                message(FATAL_ERROR "GVM requires its own fixed GLM/EASTL dependencies; CPM package '${_package}' was already registered. Add or find GVM before requesting these dependencies.")
+            endif()
+        endforeach()
+
+        set(_gvm_config_include "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/dependencies/include")
+        set(_gvm_deps_include "${pkg_prefix}/@CMAKE_INSTALL_INCLUDEDIR@/GVMDeps")
+        set(_gvm_eabase_include "${_gvm_deps_include}/EABase")
+        set(_gvm_eastl_include "${_gvm_deps_include}/EASTL")
+        set(_gvm_glm_include "${_gvm_deps_include}/glm")
+        set(_gvm_eastl_library "${pkg_prefix}/@CMAKE_INSTALL_LIBDIR@/GVMDeps/@GVM_BUNDLED_EASTL_LIB_NAME@")
+
+        foreach(_required_path "${_gvm_config_include}" "${_gvm_eabase_include}" "${_gvm_eastl_include}" "${_gvm_glm_include}" "${_gvm_eastl_library}")
+            if(NOT EXISTS "${_required_path}")
+                message(FATAL_ERROR "Installed GVM SDK is incomplete: missing bundled dependency path '${_required_path}'.")
+            endif()
+        endforeach()
+
+        add_library(EABase INTERFACE IMPORTED GLOBAL)
+        set_target_properties(EABase PROPERTIES
+            INTERFACE_INCLUDE_DIRECTORIES "${_gvm_eabase_include}"
+            INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_gvm_eabase_include}"
+        )
+
+        add_library(EASTL STATIC IMPORTED GLOBAL)
+        set_target_properties(EASTL PROPERTIES
+            IMPORTED_LOCATION "${_gvm_eastl_library}"
+            INTERFACE_INCLUDE_DIRECTORIES "${_gvm_eastl_include};${_gvm_config_include}"
+            INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_gvm_eastl_include}"
+            INTERFACE_COMPILE_DEFINITIONS "EASTL_USER_CONFIG_HEADER=\"GVM/Dependencies/EASTLConfig.h\";EASTL_USER_DEFINED_ALLOCATOR=1"
+            INTERFACE_LINK_LIBRARIES "EABase"
+        )
+        if(ANDROID)
+            set_property(TARGET EASTL APPEND PROPERTY INTERFACE_LINK_LIBRARIES log)
+        endif()
+
+        add_library(glm-header-only INTERFACE IMPORTED GLOBAL)
+        set_target_properties(glm-header-only PROPERTIES
+            INTERFACE_INCLUDE_DIRECTORIES "${_gvm_glm_include};${_gvm_config_include}"
+            INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_gvm_glm_include}"
+            INTERFACE_COMPILE_FEATURES "cxx_std_20"
+        )
+        if(MSVC)
+            set_property(TARGET glm-header-only APPEND PROPERTY INTERFACE_COMPILE_OPTIONS
+                "$<$<COMPILE_LANGUAGE:CXX>:/FIGVM/Dependencies/GLMConfig.h>")
+        else()
+            set_property(TARGET glm-header-only APPEND PROPERTY INTERFACE_COMPILE_OPTIONS
+                "$<$<COMPILE_LANGUAGE:CXX,OBJCXX>:SHELL:-include GVM/Dependencies/GLMConfig.h>")
+        endif()
+
+        add_library(glm INTERFACE IMPORTED GLOBAL)
+        set_target_properties(glm PROPERTIES INTERFACE_LINK_LIBRARIES "glm-header-only")
+        add_library(glm::glm ALIAS glm)
+        add_library(glm::glm-header-only ALIAS glm-header-only)
+        add_library(GVM::GLM ALIAS glm)
+
+        add_library(GVMDeps::glm INTERFACE IMPORTED GLOBAL)
+        set_target_properties(GVMDeps::glm PROPERTIES INTERFACE_LINK_LIBRARIES "glm")
+        add_library(GVMDeps::EASTL INTERFACE IMPORTED GLOBAL)
+        set_target_properties(GVMDeps::EASTL PROPERTIES INTERFACE_LINK_LIBRARIES "EASTL")
+
+        set_property(GLOBAL PROPERTY GVM_SHARED_DEPENDENCY_PROVIDER "${CMAKE_CURRENT_FUNCTION_LIST_DIR}")
+    endif()
+endfunction()
+
+_gvm_provide_installed_dependencies("${PACKAGE_PREFIX_DIR}")
+
+if(@GVM_RHI_ENABLE_LOGGING@)
+    if(NOT TARGET fmt::fmt AND NOT TARGET fmt)
+        set(_gvm_fmt_include "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@/GVMDeps/fmt")
+        set(_gvm_fmt_library "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/GVMDeps/@GVM_BUNDLED_FMT_LIB_NAME@")
+        foreach(_required_path "${_gvm_fmt_include}" "${_gvm_fmt_library}")
+            if(NOT EXISTS "${_required_path}")
+                message(FATAL_ERROR "Installed GVM SDK is incomplete: missing bundled fmt dependency path '${_required_path}'.")
+            endif()
+        endforeach()
+        add_library(fmt::fmt STATIC IMPORTED GLOBAL)
+        set_target_properties(fmt::fmt PROPERTIES
+            IMPORTED_LOCATION "${_gvm_fmt_library}"
+            INTERFACE_INCLUDE_DIRECTORIES "${_gvm_fmt_include}"
+            INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_gvm_fmt_include}"
+            INTERFACE_COMPILE_FEATURES "cxx_std_11"
+        )
+        if(MSVC)
+            set_property(TARGET fmt::fmt APPEND PROPERTY INTERFACE_COMPILE_OPTIONS
+                "$<$<COMPILE_LANGUAGE:CXX>:/utf-8>")
+        endif()
+        unset(_gvm_fmt_include)
+        unset(_gvm_fmt_library)
+        unset(_required_path)
+    endif()
+    if(NOT TARGET GVMDeps::fmt)
+        add_library(GVMDeps::fmt INTERFACE IMPORTED GLOBAL)
+        if(TARGET fmt::fmt)
+            set_target_properties(GVMDeps::fmt PROPERTIES INTERFACE_LINK_LIBRARIES "fmt::fmt")
+        elseif(TARGET fmt)
+            set_target_properties(GVMDeps::fmt PROPERTIES INTERFACE_LINK_LIBRARIES "fmt")
+        endif()
+    endif()
+endif()

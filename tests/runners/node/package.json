@@ -10,8 +10,6 @@
     "test:asan:vulkan": "node ./cli.mjs run --profile macos-asan --group all --backend vulkan",
     "test:tsan:metal": "node ./cli.mjs run --profile macos-tsan --group all --backend metal",
     "test:tsan:vulkan": "node ./cli.mjs run --profile macos-tsan --group all --backend vulkan",
-    "test:overlay-off:metal": "node ./cli.mjs run --profile macos-overlay-off --group all --backend metal",
-    "test:overlay-off:vulkan": "node ./cli.mjs run --profile macos-overlay-off --group all --backend vulkan",
     "test:cpu-probes:metal": "node ./cli.mjs run --profile macos-cpu-probes --group all --backend metal",
     "test:cpu-probes:vulkan": "node ./cli.mjs run --profile macos-cpu-probes --group all --backend vulkan",
     "test:unit": "node ./cli.mjs run --profile macos-debug --group unit --backend metal",

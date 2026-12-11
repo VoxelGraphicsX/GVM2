@@ -1,36 +1,45 @@
 #pragma once
 #include "GRenderSetInternalCommand.hpp"
-#include <EASTL/shared_ptr.h>
-#include <EASTL/unique_ptr.h>
-#include <EASTL/unordered_map.h>
+#include "RenderSetViewData.hpp"
 #include <EASTL/vector.h>
 #include <xGEFoundation/xMath.hpp>
+
 namespace GVM::Core
 {
-
-    // ======================================================================================
-    // [优化核心 2] 批量拷贝命令集
-    // 作用：直接存储 RHI 能够识别的结构，不再存储业务逻辑结构。
-    // ======================================================================================
-    struct RenderComponentBatchedCopyCommand
+    /**
+     * Batches disjoint arbitrary-byte buffer copy regions destined for one RenderSet backing buffer.
+     * Both Host MainQueue and TaskGraph ComputePass paths execute this exact region list via the
+     * shared arbitrary-byte RHI compute copy kernel (zero unaligned blit fallback).
+     */
+    struct GVM_CORE_API RenderComponentBatchedCopyCommand
     {
-        // Keep individual regions bounded so one oversized copy does not dominate a batch.
-        static constexpr uint32_t MaxCopyBytesPerRegion = 4u * 1024u;
+        static constexpr uint32_t MaxCopyBytesPerRegion = 64u * 1024u;
 
-        // 对应的 GPU 缓冲组件句柄
-        RenderComponentHandle targetComponent;
-        // RHI 拷贝指令列表 (SrcOffset 是相对于 mTotalBuffer 的偏移)
+        RenderComponentHandle targetComponent = 0;
         eastl::vector<GVM::RHI::BufferCopyRegion> regions;
-        // 上传到 GPU 的指令 Buffer
         GVM::RHI::Buffer gpuCommandBuffer;
-        GVM::RHI::Device device;
+        uint64_t totalBytes = 0u;
 
         void create(GVM::RHI::Device device);
 
+        /** Resolves any overlapping destination intervals so only the latest recorded source slice survives per byte. */
+        void resolveOverlappingRegions();
+
         void add(uint32_t tSrcOffset, uint32_t tDstOffset, uint32_t tSize);
-        bool isEmpty() const
+
+        [[nodiscard]] bool isEmpty() const noexcept
         {
             return regions.empty();
+        }
+
+        [[nodiscard]] uint32_t regionCount() const noexcept
+        {
+            return static_cast<uint32_t>(regions.size());
+        }
+
+        [[nodiscard]] const GVM::RHI::Buffer &gpuBuffer() const noexcept
+        {
+            return gpuCommandBuffer;
         }
 
         void destroy();

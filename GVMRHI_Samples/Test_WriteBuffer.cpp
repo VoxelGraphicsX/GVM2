@@ -50,10 +50,9 @@ int main()
     SDL_Window *window = SDL_CreateWindow("SDL Metal", -1, -1, screen_width, screen_height, SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE);
     SDL_Renderer *renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
     GVM::RHI::Instance instance = GVM::RHI::createInstance({
-        .diagnosticsOverlay = {.enabled = GVM::RHI::True},
     });
     GVM::RHI::Device device = instance->createDevice();
-    GVM::RHI::Swapchain swapchain = instance->createSwapchain({.A = SDL_RenderGetMetalLayer(renderer)});
+    GVM::RHI::Swapchain swapchain = instance->createSwapchain({.nativeSurface = {.kind = GVM::RHI::NativeSurfaceKind::MetalLayer, .surface = SDL_RenderGetMetalLayer(renderer)}});
 
     GVM::RHI::Texture texture = device->createTexture({.size = {screen_width, screen_height, 1}, .mipLevelCount = 1, .format = GVM::RHI::TextureFormat::RGBA8Unorm, .usage = GVM::RHI::TextureUsage::TextureBinding | GVM::RHI::TextureUsage::StorageBinding, .label = "TextureQuad_Texture"});
 
@@ -134,12 +133,12 @@ int main()
             swapchain->present();
         }
     }
-    device->freeBuffer(vertexBuffer);
-    device->freeBuffer(indexBuffer);
-    device->freeSampler(sampler);
+    vertexBuffer.reset();
+    indexBuffer.reset();
+    sampler.reset();
 
-    device->freeBuffer(buffer);
-    device->freeTexture(texture);
+    buffer.reset();
+    texture.reset();
 
     instance->destroy();
     SDL_DestroyRenderer(renderer);

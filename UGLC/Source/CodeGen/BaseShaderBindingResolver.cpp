@@ -1,13 +1,10 @@
-#include "BaseShaderBindingResolver.hpp"
-
 #include "BaseASTVisitor.hpp"
-#include "HLSL/HLSLTextureTypes.hpp"
 #include "MSL/MSLTextureTypes.hpp"
 #include "UGLC.Constants.hpp"
+#include "UGLIR/UGLIRTextureFormatTable.hpp"
 
 #include <algorithm>
 #include <functional>
-#include <stdexcept>
 #include <unordered_set>
 
 namespace UGLC::CodeGen
@@ -16,48 +13,36 @@ namespace UGLC::CodeGen
     {
         std::string normalizeUGLScalarVectorCanonicalName(const std::string &canonicalName)
         {
-            if (canonicalName == "float" || canonicalName == "float1" || canonicalName == "UGL::float1")
-            {
-                return "UGL::float";
-            }
-            if (canonicalName == "float2" || canonicalName == "float3" || canonicalName == "float4")
-            {
-                return "UGL::" + canonicalName;
-            }
-            if (canonicalName == "int" || canonicalName == "int1" || canonicalName == "UGL::int1")
-            {
-                return "UGL::int";
-            }
-            if (canonicalName == "int2" || canonicalName == "int3" || canonicalName == "int4")
-            {
-                return "UGL::" + canonicalName;
-            }
-            if (canonicalName == "uint" || canonicalName == "uint1" || canonicalName == "unsigned int" || canonicalName == "UGL::uint1")
+            if (canonicalName == "unsigned int")
             {
                 return "UGL::uint";
             }
-            if (canonicalName == "uint2" || canonicalName == "uint3" || canonicalName == "uint4")
+            static constexpr std::string_view kScalars[] = {"float", "int", "uint", "half", "bool"};
+            for (const std::string_view base : kScalars)
             {
-                return "UGL::" + canonicalName;
+                const std::string baseStr(base);
+                if (canonicalName == baseStr || canonicalName == baseStr + "1" || canonicalName == "UGL::" + baseStr + "1")
+                {
+                    return "UGL::" + baseStr;
+                }
+                if (canonicalName == baseStr + "2" || canonicalName == baseStr + "3" || canonicalName == baseStr + "4")
+                {
+                    return "UGL::" + canonicalName;
+                }
             }
-            if (canonicalName == "half" || canonicalName == "half1" || canonicalName == "UGL::half1")
-            {
-                return "UGL::half";
-            }
-            if (canonicalName == "half2" || canonicalName == "half3" || canonicalName == "half4")
-            {
-                return "UGL::" + canonicalName;
-            }
-            if (canonicalName == "bool" || canonicalName == "bool1" || canonicalName == "UGL::bool1")
-            {
-                return "UGL::bool";
-            }
-            if (canonicalName == "bool2" || canonicalName == "bool3" || canonicalName == "bool4")
-            {
-                return "UGL::" + canonicalName;
-            }
-
             return canonicalName;
+        }
+
+        bool matchesUGLScalarOrVector(const std::string &canonicalName, const std::string_view base)
+        {
+            const std::string prefix = "UGL::" + std::string(base);
+            if (canonicalName == prefix)
+            {
+                return true;
+            }
+            return canonicalName.size() == prefix.size() + 1 &&
+                   canonicalName.starts_with(prefix) &&
+                   canonicalName.back() >= '2' && canonicalName.back() <= '4';
         }
 
         std::string buildShaderTypePath(const std::vector<std::string> &segments)
@@ -66,7 +51,6 @@ namespace UGLC::CodeGen
             {
                 return "<element>";
             }
-
             std::string result;
             for (const auto &segment : segments)
             {
@@ -90,391 +74,354 @@ namespace UGLC::CodeGen
             {
                 return false;
             }
-            if (canonicalName == "_Bool" || canonicalName == "bool" || canonicalName == "std::nullptr_t")
-            {
-                return true;
-            }
             if (canonicalName.starts_with("UGL::"))
             {
                 return true;
             }
-            if (canonicalName == "float" || canonicalName == "double" || canonicalName == "half")
+            static constexpr std::string_view kLeafNames[] = {
+                "_Bool", "bool", "std::nullptr_t", "float", "double", "half",
+                "int", "unsigned int", "short", "unsigned short", "char", "unsigned char",
+                "long", "unsigned long", "long long", "unsigned long long",
+            };
+            for (const std::string_view candidate : kLeafNames)
             {
-                return true;
-            }
-            if (canonicalName == "int" || canonicalName == "unsigned int" || canonicalName == "short" || canonicalName == "unsigned short" ||
-                canonicalName == "char" || canonicalName == "unsigned char" || canonicalName == "long" || canonicalName == "unsigned long" ||
-                canonicalName == "long long" || canonicalName == "unsigned long long")
-            {
-                return true;
+                if (canonicalName == candidate)
+                {
+                    return true;
+                }
             }
             return false;
         }
-    } // namespace
 
-    BaseShaderBindingResolver::BaseShaderBindingResolver(BaseASTVisitor &visitor)
-        : mVisitor(visitor)
-    {
-    }
-
-    BaseShaderTextureSampleType BaseShaderBindingResolver::resolveTextureSampleType(const clang::QualType &sampleType,
-                                                                                       const clang::FieldDecl *fieldDecl,
-                                                                                       const clang::CXXRecordDecl *bindGroupDecl,
-                                                                                       int unwrapDepth) const
-    {
-        if (unwrapDepth > 8)
+        std::string bindGroupFieldPrefix(const clang::CXXRecordDecl *bindGroupDecl, const clang::FieldDecl *fieldDecl)
         {
-            throw std::runtime_error("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                     + "\" field \"" + fieldDecl->getNameAsString()
-                                     + "\" exceeded sampled texture type resolution depth while inspecting \""
-                                     + mVisitor.generateTypeCanonicalName(sampleType) + "\".");
+            return "BindGroup \"" + bindGroupDecl->getQualifiedNameAsString() + "\" field \"" + fieldDecl->getNameAsString() + "\"";
         }
 
-        const clang::QualType resolvedType = mVisitor.getUnqualifiedType(sampleType);
-        const std::string canonicalName = normalizeUGLScalarVectorCanonicalName(mVisitor.generateTypeCanonicalName(resolvedType));
-        std::string diagnosticTypeName = mVisitor.generateTypeCanonicalName(resolvedType);
-        if (diagnosticTypeName == "_Bool")
+        BaseShaderTextureSampleType resolveTextureSampleType(BaseASTVisitor &visitor,
+                                                             const clang::QualType &sampleType,
+                                                             const clang::FieldDecl *fieldDecl,
+                                                             const clang::CXXRecordDecl *bindGroupDecl,
+                                                             int unwrapDepth = 0)
         {
-            diagnosticTypeName = "bool";
-        }
+            if (unwrapDepth > 8)
+            {
+                visitor.reportError(fieldDecl, bindGroupFieldPrefix(bindGroupDecl, fieldDecl)
+                                               + " exceeded sampled texture type resolution depth while inspecting \""
+                                               + visitor.generateTypeCanonicalName(sampleType) + "\".");
+                return BaseShaderTextureSampleType::Float;
+            }
+            const clang::QualType resolvedType = visitor.getUnqualifiedType(sampleType);
+            const std::string canonicalName = normalizeUGLScalarVectorCanonicalName(visitor.generateTypeCanonicalName(resolvedType));
+            std::string diagnosticTypeName = visitor.generateTypeCanonicalName(resolvedType);
+            if (diagnosticTypeName == "_Bool")
+            {
+                diagnosticTypeName = "bool";
+            }
 
-        if (resolvedType->isBooleanType() ||
-            canonicalName == "UGL::bool" ||
-            canonicalName == "UGL::bool2" ||
-            canonicalName == "UGL::bool3" ||
-            canonicalName == "UGL::bool4")
-        {
-            throw std::runtime_error("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                     + "\" field \"" + fieldDecl->getNameAsString()
-                                     + "\" uses unsupported sampled texture type \"" + diagnosticTypeName
-                                     + "\". Supported sampled texture element types must resolve to float/half, signed integer, unsigned integer, or UGL::TextureFormat::Depth*.");
-        }
+            auto reportUnsupportedSampledType = [&]() {
+                visitor.reportError(fieldDecl, bindGroupFieldPrefix(bindGroupDecl, fieldDecl)
+                                               + " uses unsupported sampled texture type \"" + diagnosticTypeName
+                                               + "\". Supported sampled texture element types must resolve to float/half, signed integer, unsigned integer, or UGL::TextureFormat::Depth*.");
+            };
 
-        if (canonicalName.starts_with("UGL::TextureFormat::Depth"))
-        {
-            return BaseShaderTextureSampleType::Depth;
-        }
-
-        if (resolvedType->isRealFloatingType() ||
-            canonicalName == "UGL::half" ||
-            canonicalName == "UGL::half2" ||
-            canonicalName == "UGL::half3" ||
-            canonicalName == "UGL::half4" ||
-            canonicalName == "UGL::float" ||
-            canonicalName == "UGL::float2" ||
-            canonicalName == "UGL::float3" ||
-            canonicalName == "UGL::float4")
-        {
+            if (resolvedType->isBooleanType() || matchesUGLScalarOrVector(canonicalName, "bool"))
+            {
+                reportUnsupportedSampledType();
+                return BaseShaderTextureSampleType::Float;
+            }
+            if (canonicalName.starts_with("UGL::TextureFormat::Depth"))
+            {
+                return BaseShaderTextureSampleType::Depth;
+            }
+            if (resolvedType->isRealFloatingType() || matchesUGLScalarOrVector(canonicalName, "half") || matchesUGLScalarOrVector(canonicalName, "float"))
+            {
+                return BaseShaderTextureSampleType::Float;
+            }
+            if (resolvedType->isUnsignedIntegerType() || matchesUGLScalarOrVector(canonicalName, "uint"))
+            {
+                return BaseShaderTextureSampleType::Uint;
+            }
+            if (resolvedType->isSignedIntegerType() || matchesUGLScalarOrVector(canonicalName, "int"))
+            {
+                return BaseShaderTextureSampleType::Sint;
+            }
+            if (auto trueType = visitor.resolveRecordNestedTrueType(resolvedType))
+            {
+                return resolveTextureSampleType(visitor, *trueType, fieldDecl, bindGroupDecl, unwrapDepth + 1);
+            }
+            reportUnsupportedSampledType();
             return BaseShaderTextureSampleType::Float;
         }
 
-        if (resolvedType->isUnsignedIntegerType() ||
-            canonicalName == "UGL::uint" ||
-            canonicalName == "UGL::uint2" ||
-            canonicalName == "UGL::uint3" ||
-            canonicalName == "UGL::uint4")
+        clang::QualType requireConcreteTypeTemplateArgument(BaseASTVisitor &visitor,
+                                                            const clang::QualType &resourceType,
+                                                            size_t index,
+                                                            const clang::FieldDecl *fieldDecl,
+                                                            const clang::CXXRecordDecl *bindGroupDecl)
         {
-            return BaseShaderTextureSampleType::Uint;
+            const auto templateArgs = visitor.getTemplateArgumentsFromType(resourceType);
+            if (templateArgs.size() != index + 1)
+            {
+                visitor.reportError(fieldDecl, bindGroupFieldPrefix(bindGroupDecl, fieldDecl)
+                                               + " is declared as \"" + visitor.generateTypeCanonicalName(resourceType)
+                                               + "\", but it requires exactly " + std::to_string(index + 1)
+                                               + " template argument" + (index == 0 ? "" : "s") + ".");
+                return {};
+            }
+            if (templateArgs[index].getKind() != clang::TemplateArgument::Type || templateArgs[index].getAsType().isNull())
+            {
+                visitor.reportError(fieldDecl, bindGroupFieldPrefix(bindGroupDecl, fieldDecl)
+                                               + " is declared as \"" + visitor.generateTypeCanonicalName(resourceType)
+                                               + "\", but template argument " + std::to_string(index) + " must be a concrete type.");
+                return {};
+            }
+            return visitor.getUnqualifiedType(templateArgs[index].getAsType());
         }
 
-        if (resolvedType->isSignedIntegerType() ||
-            canonicalName == "UGL::int" ||
-            canonicalName == "UGL::int2" ||
-            canonicalName == "UGL::int3" ||
-            canonicalName == "UGL::int4")
+        void validateShaderBufferElementType(BaseASTVisitor &visitor,
+                                             const clang::QualType &elementType,
+                                             const clang::FieldDecl *fieldDecl,
+                                             const clang::CXXRecordDecl *bindGroupDecl,
+                                             const std::string &wrapperTypeName)
         {
-            return BaseShaderTextureSampleType::Sint;
-        }
+            if (elementType.isNull() || visitor.hasError())
+            {
+                return;
+            }
+            std::unordered_set<const clang::CXXRecordDecl *> visitedRecords;
+            std::function<void(const clang::QualType &, std::vector<std::string> &)> validateType = [&](const clang::QualType &qt, std::vector<std::string> &path) {
+                if (visitor.hasError() || qt.isNull())
+                {
+                    return;
+                }
+                const clang::QualType rawCanonical = visitor.Context == nullptr ? qt : visitor.Context->getCanonicalType(qt);
+                const std::string rawTypeName = qt.getAsString();
 
-        if (auto trueType = mVisitor.resolveRecordNestedTrueType(resolvedType))
-        {
-            return resolveTextureSampleType(*trueType, fieldDecl, bindGroupDecl, unwrapDepth + 1);
-        }
+                auto reportIllegalMember = [&](const std::string &offendingType, const std::string &reason) {
+                    visitor.reportError(fieldDecl, bindGroupFieldPrefix(bindGroupDecl, fieldDecl)
+                                                   + " uses " + wrapperTypeName + " element type \"" + visitor.generateTypeCanonicalName(elementType)
+                                                   + "\", but member path \"" + buildShaderTypePath(path)
+                                                   + "\" resolves to illegal shader data type \"" + offendingType + "\". " + reason);
+                };
 
-        throw std::runtime_error("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                 + "\" field \"" + fieldDecl->getNameAsString()
-                                 + "\" uses unsupported sampled texture type \"" + diagnosticTypeName
-                                 + "\". Supported sampled texture element types must resolve to float/half, signed integer, unsigned integer, or UGL::TextureFormat::Depth*.");
-    }
+                // Check references, pointers, functions, and arrays BEFORE getUnqualifiedType strips them.
+                if (rawCanonical->isReferenceType())
+                {
+                    reportIllegalMember(rawTypeName, wrapperTypeName + " element types cannot contain references.");
+                    return;
+                }
+                if (rawCanonical->isPointerType() || rawCanonical->isMemberPointerType() || rawCanonical->isFunctionPointerType())
+                {
+                    reportIllegalMember(rawTypeName, wrapperTypeName + " element types cannot contain pointers.");
+                    return;
+                }
+                if (rawCanonical->isFunctionType())
+                {
+                    reportIllegalMember(rawTypeName, wrapperTypeName + " element types cannot contain functions.");
+                    return;
+                }
+                if (const auto *arrayType = llvm::dyn_cast<clang::ArrayType>(rawCanonical.getTypePtrOrNull()))
+                {
+                    path.emplace_back("[]");
+                    validateType(arrayType->getElementType(), path);
+                    path.pop_back();
+                    return;
+                }
 
-    std::vector<clang::TemplateArgument> BaseShaderBindingResolver::requireTemplateArguments(const clang::QualType &resourceType,
-                                                                                             size_t expectedCount,
-                                                                                             const clang::FieldDecl *fieldDecl,
-                                                                                             const clang::CXXRecordDecl *bindGroupDecl) const
-    {
-        const auto templateArgs = mVisitor.getTemplateArgumentsFromType(resourceType);
-        if (templateArgs.size() != expectedCount)
-        {
-            throw std::runtime_error("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                     + "\" field \"" + fieldDecl->getNameAsString()
-                                     + "\" is declared as \""
-                                     + mVisitor.generateTypeCanonicalName(resourceType)
-                                     + "\", but it requires exactly " + std::to_string(expectedCount)
-                                     + " template argument" + (expectedCount == 1 ? "" : "s") + ".");
-        }
-        return templateArgs;
-    }
+                const clang::QualType resolvedType = visitor.getUnqualifiedType(qt);
+                const clang::QualType semanticType = visitor.Context == nullptr ? resolvedType : visitor.Context->getCanonicalType(resolvedType);
+                const std::string typeName = visitor.generateTypeCanonicalName(resolvedType);
 
-    clang::QualType BaseShaderBindingResolver::requireConcreteTypeTemplateArgument(const clang::QualType &resourceType,
-                                                                                   size_t index,
-                                                                                   const clang::FieldDecl *fieldDecl,
-                                                                                   const clang::CXXRecordDecl *bindGroupDecl) const
-    {
-        const auto templateArgs = requireTemplateArguments(resourceType, index + 1, fieldDecl, bindGroupDecl);
-        if (templateArgs[index].getKind() != clang::TemplateArgument::Type || templateArgs[index].getAsType().isNull())
-        {
-            throw std::runtime_error("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                     + "\" field \"" + fieldDecl->getNameAsString()
-                                     + "\" is declared as \""
-                                     + mVisitor.generateTypeCanonicalName(resourceType)
-                                     + "\", but template argument " + std::to_string(index)
-                                     + " must be a concrete type.");
-        }
-        return mVisitor.getUnqualifiedType(templateArgs[index].getAsType());
-    }
-
-    void BaseShaderBindingResolver::validateShaderBufferElementType(const clang::QualType &elementType,
-                                                                    const clang::FieldDecl *fieldDecl,
-                                                                    const clang::CXXRecordDecl *bindGroupDecl,
-                                                                    const std::string &wrapperTypeName) const
-    {
-        std::unordered_set<const clang::CXXRecordDecl *> visitedRecords;
-        std::function<void(const clang::QualType &, std::vector<std::string> &)> validateType = [&](const clang::QualType &qt, std::vector<std::string> &path) {
-            const clang::QualType resolvedType = mVisitor.getUnqualifiedType(qt);
-            const clang::QualType semanticType = mVisitor.Context == nullptr ? resolvedType : mVisitor.Context->getCanonicalType(resolvedType);
-            const std::string typeName = mVisitor.generateTypeCanonicalName(resolvedType);
-
-            auto throwIllegalMember = [&](const std::string &reason) {
-                throw std::runtime_error("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                         + "\" field \"" + fieldDecl->getNameAsString()
-                                         + "\" uses " + wrapperTypeName + " element type \""
-                                         + mVisitor.generateTypeCanonicalName(elementType)
-                                         + "\", but member path \"" + buildShaderTypePath(path)
-                                         + "\" resolves to illegal shader data type \"" + typeName + "\". " + reason);
+                if (visitor.isShaderResourceOrBindingType(resolvedType) || visitor.isShaderResourceOrBindingType(semanticType))
+                {
+                    reportIllegalMember(typeName, wrapperTypeName + " element types may only contain plain shader data. Nested textures, samplers, bind groups, render sets, and host resource handles are not allowed.");
+                    return;
+                }
+                if (semanticType->isBuiltinType() || semanticType->isEnumeralType() || isKnownLeafShaderValueType(typeName))
+                {
+                    return;
+                }
+                const auto *recordDecl = semanticType->getAsCXXRecordDecl();
+                if (recordDecl == nullptr || !visitedRecords.emplace(recordDecl->getCanonicalDecl()).second)
+                {
+                    return;
+                }
+                const auto *definition = recordDecl->getDefinition();
+                if (definition == nullptr)
+                {
+                    return;
+                }
+                for (const auto &base : definition->bases())
+                {
+                    validateType(base.getType(), path);
+                    if (visitor.hasError()) { return; }
+                }
+                for (const auto *nestedField : definition->fields())
+                {
+                    path.emplace_back(nestedField->getNameAsString());
+                    validateType(nestedField->getType(), path);
+                    path.pop_back();
+                    if (visitor.hasError()) { return; }
+                }
             };
+            std::vector<std::string> path;
+            validateType(elementType, path);
+        }
 
-            if (semanticType->isReferenceType())
-            {
-                throwIllegalMember(wrapperTypeName + " element types cannot contain references.");
-            }
-            if (semanticType->isPointerType() || semanticType->isMemberPointerType() || semanticType->isFunctionPointerType())
-            {
-                throwIllegalMember(wrapperTypeName + " element types cannot contain pointers.");
-            }
-            if (semanticType->isFunctionType())
-            {
-                throwIllegalMember(wrapperTypeName + " element types cannot contain functions.");
-            }
-
-            if (mVisitor.isShaderResourceOrBindingType(resolvedType) || mVisitor.isShaderResourceOrBindingType(semanticType))
-            {
-                throwIllegalMember(wrapperTypeName + " element types may only contain plain shader data. Nested textures, samplers, bind groups, render sets, and host resource handles are not allowed.");
-            }
-
-            if (const auto *arrayType = llvm::dyn_cast<clang::ArrayType>(semanticType.getTypePtrOrNull()))
-            {
-                path.emplace_back("[]");
-                validateType(arrayType->getElementType(), path);
-                path.pop_back();
-                return;
-            }
-
-            if (semanticType->isBuiltinType() || semanticType->isEnumeralType() || isKnownLeafShaderValueType(typeName))
+        void validateStorageTextureElementType(BaseASTVisitor &visitor,
+                                               const clang::QualType &elementType,
+                                               const clang::FieldDecl *fieldDecl,
+                                               const clang::CXXRecordDecl *bindGroupDecl,
+                                               const std::string &resourceTypeName)
+        {
+            if (elementType.isNull() || visitor.hasError())
             {
                 return;
             }
-
-            const auto *recordDecl = semanticType->getAsCXXRecordDecl();
-            if (recordDecl == nullptr)
+            const std::string canonicalName = visitor.generateTypeCanonicalName(visitor.getUnqualifiedType(elementType));
+            if (!canonicalName.starts_with("UGL::TextureFormat::"))
             {
+                visitor.reportError(fieldDecl, bindGroupFieldPrefix(bindGroupDecl, fieldDecl)
+                                               + " is declared as \"" + resourceTypeName
+                                               + "\", but read-write storage textures require a UGL::TextureFormat::* template argument. Found \""
+                                               + canonicalName + "\".");
                 return;
             }
-
-            recordDecl = recordDecl->getCanonicalDecl();
-            if (!visitedRecords.emplace(recordDecl).second)
+            if (canonicalName.starts_with("UGL::TextureFormat::Depth"))
             {
+                visitor.reportError(fieldDecl, bindGroupFieldPrefix(bindGroupDecl, fieldDecl)
+                                               + " uses storage texture format \"" + canonicalName
+                                               + "\", but depth formats are read-only sampled textures and cannot be used with " + resourceTypeName + ".");
                 return;
             }
-
-            for (const auto *nestedField : recordDecl->fields())
+            if (!UGLIR::isSupportedStorageTextureFormatToken(canonicalName))
             {
-                path.emplace_back(nestedField->getNameAsString());
-                validateType(nestedField->getType(), path);
-                path.pop_back();
+                visitor.reportError(fieldDecl, bindGroupFieldPrefix(bindGroupDecl, fieldDecl)
+                                               + " uses unsupported storage texture format \"" + canonicalName
+                                               + "\". UGLC currently only accepts storage texture formats with a valid MSL lowering and an explicit Vulkan image format lowering.");
             }
-        };
-
-        std::vector<std::string> path;
-        validateType(elementType, path);
-    }
-
-    void BaseShaderBindingResolver::validateStorageTextureElementType(const clang::QualType &elementType,
-                                                                      const clang::FieldDecl *fieldDecl,
-                                                                      const clang::CXXRecordDecl *bindGroupDecl,
-                                                                      const std::string &resourceTypeName) const
-    {
-        const clang::QualType resolvedType = mVisitor.getUnqualifiedType(elementType);
-        const std::string canonicalName = mVisitor.generateTypeCanonicalName(resolvedType);
-        if (!canonicalName.starts_with("UGL::TextureFormat::"))
-        {
-            throw std::runtime_error("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                     + "\" field \"" + fieldDecl->getNameAsString()
-                                     + "\" is declared as \"" + resourceTypeName
-                                     + "\", but read-write storage textures require a UGL::TextureFormat::* template argument. Found \""
-                                     + canonicalName + "\".");
         }
 
-        if (canonicalName.starts_with("UGL::TextureFormat::Depth"))
+        std::vector<BindGroupFieldBindingInfo> resolveFieldBindings(BaseASTVisitor &visitor,
+                                                                    const clang::CXXRecordDecl *bindGroupDecl,
+                                                                    const clang::FunctionDecl *createFunc)
         {
-            throw std::runtime_error("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                     + "\" field \"" + fieldDecl->getNameAsString()
-                                     + "\" uses storage texture format \"" + canonicalName
-                                     + "\", but depth formats are read-only sampled textures and cannot be used with "
-                                     + resourceTypeName + ".");
-        }
+            std::vector<BindGroupFieldBindingInfo> result;
+            if (bindGroupDecl == nullptr)
+            {
+                return result;
+            }
+            if (createFunc == nullptr)
+            {
+                createFunc = visitor.getMethodFromClass(bindGroupDecl, mUGLCTORFunctionName, visitor.makeCreateMethodLookupOptions());
+                if (visitor.hasError())
+                {
+                    return {};
+                }
+            }
 
-        try
-        {
-            UGLC::CodeGen::HLSL::MakeFormatToVectorTypeForStorageTexture(canonicalName);
-            UGLC::CodeGen::HLSL::MakeVulkanImageFormatForStorageTexture(canonicalName);
-            UGLC::CodeGen::MSL::MakeFormatToVectorTypeForStorageTexture(canonicalName);
-        }
-        catch (const std::exception &)
-        {
-            throw std::runtime_error("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                     + "\" field \"" + fieldDecl->getNameAsString()
-                                     + "\" uses unsupported storage texture format \"" + canonicalName
-                                     + "\". UGLC currently only accepts storage texture formats with a valid MSL lowering and an explicit Vulkan/HLSL image_format lowering.");
-        }
-    }
+            const auto fields = visitor.getAllFieldFromRecord(bindGroupDecl);
+            result.reserve(fields.size());
 
-    std::vector<BindGroupFieldBindingInfo> BaseShaderBindingResolver::resolveFieldBindings(const clang::CXXRecordDecl *bindGroupDecl, const clang::FunctionDecl *createFunc) const
-    {
-        std::vector<BindGroupFieldBindingInfo> result;
-        if (bindGroupDecl == nullptr)
-        {
+            std::vector<std::pair<int, const clang::FieldDecl *>> usedBindings;
+            for (const auto *fieldDecl : fields)
+            {
+                const clang::Decl *bindingSourceDecl = fieldDecl;
+                if (const auto *paramDecl = visitor.getParamFromFunctionByName(createFunc, fieldDecl->getNameAsString()))
+                {
+                    bindingSourceDecl = paramDecl;
+                }
+                if (fieldDecl != nullptr && fieldDecl->isInvalidDecl())
+                {
+                    visitor.reportError(fieldDecl, bindGroupFieldPrefix(bindGroupDecl, fieldDecl)
+                                                   + " has an invalid declared type. Fix the underlying C++ type error before running UGLC code generation.");
+                    return {};
+                }
+                if (bindingSourceDecl != nullptr && bindingSourceDecl->isInvalidDecl())
+                {
+                    visitor.reportError(bindingSourceDecl, bindGroupFieldPrefix(bindGroupDecl, fieldDecl)
+                                                           + " maps to an invalid create(...) parameter declaration. Fix the underlying C++ type error before running UGLC code generation.");
+                    return {};
+                }
+
+                std::vector<std::string> bindingAttributes;
+                std::vector<std::string> legacySlotAttributes;
+                for (const auto *attr : visitor.getAllAttributes(bindingSourceDecl))
+                {
+                    const std::string rawAttribute = visitor.generateRawAttribute(attr);
+                    if (visitor.isExactIndexedAttribute(rawAttribute, mUGLAttributeBindingName))
+                    {
+                        bindingAttributes.emplace_back(rawAttribute);
+                    }
+                    else if (visitor.isExactIndexedAttribute(rawAttribute, mUGLAttributeSlotName))
+                    {
+                        legacySlotAttributes.emplace_back(rawAttribute);
+                    }
+                }
+                if (!legacySlotAttributes.empty())
+                {
+                    visitor.reportError(bindingSourceDecl, bindGroupFieldPrefix(bindGroupDecl, fieldDecl)
+                                                           + " uses legacy [[SlotN]] syntax. Bind-group resources must declare explicit [[BindingN]] attributes, while [[SlotN]] is reserved for shader-class BindGroup<...>/RenderSet<...> parameters.");
+                    return {};
+                }
+                if (bindingAttributes.empty())
+                {
+                    visitor.reportError(bindingSourceDecl, bindGroupFieldPrefix(bindGroupDecl, fieldDecl)
+                                                           + " requires an explicit [[BindingN]] attribute. Bind-group resources no longer default to declaration order.");
+                    return {};
+                }
+                if (bindingAttributes.size() > 1)
+                {
+                    visitor.reportError(bindingSourceDecl, bindGroupFieldPrefix(bindGroupDecl, fieldDecl) + " declares multiple [[BindingN]] attributes.");
+                    return {};
+                }
+
+                const int bindingIndex = visitor.getIndexedAttributeNumber(bindingAttributes.front(), mUGLAttributeBindingName);
+                if (bindingIndex < 0)
+                {
+                    visitor.reportError(bindingSourceDecl, bindGroupFieldPrefix(bindGroupDecl, fieldDecl)
+                                                           + " has an invalid binding annotation. Expected [[Binding0]], [[Binding1]], etc.");
+                    return {};
+                }
+                if (bindingIndex >= MaxBindGroupResourceBindingCount)
+                {
+                    visitor.reportError(bindingSourceDecl, bindGroupFieldPrefix(bindGroupDecl, fieldDecl)
+                                                           + " uses [[Binding" + std::to_string(bindingIndex)
+                                                           + "]], but UGLC currently only supports [[Binding0]] through [[Binding"
+                                                           + std::to_string(MaxBindGroupResourceBindingCount - 1) + "]] for bind-group resources.");
+                    return {};
+                }
+
+                const auto dup = std::find_if(usedBindings.begin(), usedBindings.end(),
+                                              [bindingIndex](const auto &entry) { return entry.first == bindingIndex; });
+                if (dup != usedBindings.end())
+                {
+                    visitor.reportError(fieldDecl, "BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
+                                                   + "\" reuses [[Binding" + std::to_string(bindingIndex)
+                                                   + "]] on both field \"" + dup->second->getNameAsString()
+                                                   + "\" and field \"" + fieldDecl->getNameAsString() + "\".");
+                    return {};
+                }
+                usedBindings.emplace_back(bindingIndex, fieldDecl);
+                result.push_back({fieldDecl, bindingIndex});
+            }
             return result;
         }
+    } // namespace
 
-        if (createFunc == nullptr)
-        {
-            createFunc = mVisitor.getMethodFromClass(bindGroupDecl, mUGLCTORFunctionName, mVisitor.makeCreateMethodLookupOptions());
-        }
-
-        const auto fields = mVisitor.getAllFieldFromRecord(bindGroupDecl);
-        result.reserve(fields.size());
-
-        std::vector<std::pair<int, const clang::FieldDecl *>> usedBindings;
-        for (const auto *fieldDecl : fields)
-        {
-            const clang::Decl *bindingSourceDecl = fieldDecl;
-            if (const auto *paramDecl = mVisitor.getParamFromFunctionByName(createFunc, fieldDecl->getNameAsString()))
-            {
-                // Bind-group resource annotations belong to the user-authored
-                // create(...) parameter surface. Prefer that source so the DSL
-                // contract stays explicit even if Clang also synthesizes field
-                // declarations behind the scenes.
-                bindingSourceDecl = paramDecl;
-            }
-
-            if (fieldDecl != nullptr && fieldDecl->isInvalidDecl())
-            {
-                throw std::runtime_error("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                         + "\" field \"" + fieldDecl->getNameAsString()
-                                         + "\" has an invalid declared type. Fix the underlying C++ type error before running UGLC code generation.");
-            }
-            if (bindingSourceDecl != nullptr && bindingSourceDecl->isInvalidDecl())
-            {
-                throw std::runtime_error("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                         + "\" field \"" + fieldDecl->getNameAsString()
-                                         + "\" maps to an invalid create(...) parameter declaration. Fix the underlying C++ type error before running UGLC code generation.");
-            }
-
-            std::vector<std::string> bindingAttributes;
-            std::vector<std::string> legacySlotAttributes;
-            for (const auto *attr : mVisitor.getAllAttributes(bindingSourceDecl))
-            {
-                const std::string rawAttribute = mVisitor.generateRawAttribute(attr);
-                if (mVisitor.isExactIndexedAttribute(rawAttribute, mUGLAttributeBindingName))
-                {
-                    bindingAttributes.emplace_back(rawAttribute);
-                }
-                else if (mVisitor.isExactIndexedAttribute(rawAttribute, mUGLAttributeSlotName))
-                {
-                    legacySlotAttributes.emplace_back(rawAttribute);
-                }
-            }
-
-            if (!legacySlotAttributes.empty())
-            {
-                throw std::runtime_error("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                         + "\" field \"" + fieldDecl->getNameAsString()
-                                         + "\" uses legacy [[SlotN]] syntax. Bind-group resources must declare explicit [[BindingN]] attributes, while [[SlotN]] is reserved for shader-class BindGroup<...>/RenderSet<...> parameters.");
-            }
-
-            if (bindingAttributes.empty())
-            {
-                throw std::runtime_error("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                         + "\" field \"" + fieldDecl->getNameAsString()
-                                         + "\" requires an explicit [[BindingN]] attribute. Bind-group resources no longer default to declaration order.");
-            }
-
-            if (bindingAttributes.size() > 1)
-            {
-                throw std::runtime_error("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                         + "\" field \"" + fieldDecl->getNameAsString()
-                                         + "\" declares multiple [[BindingN]] attributes.");
-            }
-
-            const int bindingIndex = mVisitor.getIndexedAttributeNumber(bindingAttributes.front(), mUGLAttributeBindingName);
-            if (bindingIndex < 0)
-            {
-                throw std::runtime_error("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                         + "\" field \"" + fieldDecl->getNameAsString()
-                                         + "\" has an invalid binding annotation. Expected [[Binding0]], [[Binding1]], etc.");
-            }
-            if (bindingIndex >= MaxBindGroupResourceBindingCount)
-            {
-                // Bind-group resource bindings are part of the explicit shader ABI.
-                // Reject out-of-range indices early so later backends never inherit
-                // a partially generated descriptor layout with unsupported holes.
-                throw std::runtime_error("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                         + "\" field \"" + fieldDecl->getNameAsString()
-                                         + "\" uses [[Binding" + std::to_string(bindingIndex)
-                                         + "]], but UGLC currently only supports [[Binding0]] through [[Binding"
-                                         + std::to_string(MaxBindGroupResourceBindingCount - 1)
-                                         + "]] for bind-group resources.");
-            }
-
-            const auto duplicateBindingIter = std::find_if(usedBindings.begin(), usedBindings.end(),
-                                                           [bindingIndex](const auto &entry)
-                                                           {
-                                                               return entry.first == bindingIndex;
-                                                           });
-            if (duplicateBindingIter != usedBindings.end())
-            {
-                throw std::runtime_error("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                         + "\" reuses [[Binding" + std::to_string(bindingIndex)
-                                         + "]] on both field \"" + duplicateBindingIter->second->getNameAsString()
-                                         + "\" and field \"" + fieldDecl->getNameAsString() + "\".");
-            }
-
-            usedBindings.emplace_back(bindingIndex, fieldDecl);
-            result.push_back({fieldDecl, bindingIndex});
-        }
-
-        return result;
-    }
-
-    std::vector<BaseShaderResourceBinding> BaseShaderBindingResolver::resolveResourceBindings(const clang::CXXRecordDecl *bindGroupDecl, const clang::FunctionDecl *createFunc) const
+    std::vector<BaseShaderResourceBinding> BaseASTVisitor::resolveBaseShaderResourceBindings(const clang::CXXRecordDecl *bindGroupDecl, const clang::FunctionDecl *createFunc)
     {
         std::vector<BaseShaderResourceBinding> result;
-        if (bindGroupDecl == nullptr)
+        if (bindGroupDecl == nullptr || hasError())
         {
             return result;
         }
-
-        const auto resolvedFieldBindings = resolveFieldBindings(bindGroupDecl, createFunc);
+        const auto resolvedFieldBindings = resolveFieldBindings(*this, bindGroupDecl, createFunc);
+        if (hasError())
+        {
+            return {};
+        }
         result.reserve(resolvedFieldBindings.size());
 
         for (const auto &fieldBinding : resolvedFieldBindings)
@@ -482,96 +429,88 @@ namespace UGLC::CodeGen
             BaseShaderResourceBinding baseBinding{};
             baseBinding.fieldDecl = fieldBinding.fieldDecl;
             baseBinding.bindingIndex = fieldBinding.bindingIndex;
-            baseBinding.resourceType = mVisitor.getUnqualifiedType(fieldBinding.fieldDecl->getType());
-            baseBinding.resourceTypeName = mVisitor.generateTypeCanonicalName(baseBinding.resourceType);
+            baseBinding.resourceType = getUnqualifiedType(fieldBinding.fieldDecl->getType());
+            baseBinding.resourceTypeName = generateTypeCanonicalName(baseBinding.resourceType);
 
-            if (mVisitor.checkTypeCanonicalName(baseBinding.resourceType, mUGLShaderUniformBufferName))
+            auto populateBufferBinding = [&](BaseShaderResourceKind kind, BaseShaderResourceAccess access, const char *wrapperName) {
+                baseBinding.kind = kind;
+                baseBinding.access = access;
+                baseBinding.elementType = requireConcreteTypeTemplateArgument(*this, baseBinding.resourceType, 0, fieldBinding.fieldDecl, bindGroupDecl);
+                if (hasError() || baseBinding.elementType.isNull()) { return; }
+                baseBinding.elementTypeName = generateTypeCanonicalName(baseBinding.elementType);
+                validateShaderBufferElementType(*this, baseBinding.elementType, fieldBinding.fieldDecl, bindGroupDecl, wrapperName);
+            };
+            auto matchTextureDimension = [&](std::string_view name2D, std::string_view name2DArray, std::string_view name3D,
+                                             BaseShaderTextureDimension &outDimension) -> bool {
+                if (checkTypeCanonicalName(baseBinding.resourceType, name2D))
+                {
+                    outDimension = BaseShaderTextureDimension::Texture2D;
+                    return true;
+                }
+                if (checkTypeCanonicalName(baseBinding.resourceType, name2DArray))
+                {
+                    outDimension = BaseShaderTextureDimension::Texture2DArray;
+                    return true;
+                }
+                if (checkTypeCanonicalName(baseBinding.resourceType, name3D))
+                {
+                    outDimension = BaseShaderTextureDimension::Texture3D;
+                    return true;
+                }
+                return false;
+            };
+
+            if (checkTypeCanonicalName(baseBinding.resourceType, mUGLShaderUniformBufferName))
             {
-                baseBinding.kind = BaseShaderResourceKind::UniformBuffer;
-                baseBinding.access = BaseShaderResourceAccess::ReadOnly;
-                baseBinding.elementType = requireConcreteTypeTemplateArgument(baseBinding.resourceType, 0, fieldBinding.fieldDecl, bindGroupDecl);
-                baseBinding.elementTypeName = mVisitor.generateTypeCanonicalName(baseBinding.elementType);
-                validateShaderBufferElementType(baseBinding.elementType, fieldBinding.fieldDecl, bindGroupDecl, "UniformBuffer");
+                populateBufferBinding(BaseShaderResourceKind::UniformBuffer, BaseShaderResourceAccess::ReadOnly, "UniformBuffer");
             }
-            else if (mVisitor.isLegacyStorageBufferType(baseBinding.resourceType))
+            else if (checkTypeCanonicalName(baseBinding.resourceType, mUGLShaderStructuredBufferName))
             {
-                mVisitor.throwLegacyStorageBufferMigrationError("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                                                + "\" field \"" + fieldBinding.fieldDecl->getNameAsString() + "\"");
+                populateBufferBinding(BaseShaderResourceKind::StorageBuffer, BaseShaderResourceAccess::ReadOnly, "StructuredBuffer");
             }
-            else if (mVisitor.checkTypeCanonicalName(baseBinding.resourceType, mUGLShaderStructuredBufferName))
+            else if (checkTypeCanonicalName(baseBinding.resourceType, mUGLShaderRWStructuredBufferName))
             {
-                baseBinding.kind = BaseShaderResourceKind::StorageBuffer;
-                baseBinding.access = BaseShaderResourceAccess::ReadOnly;
-                baseBinding.elementType = requireConcreteTypeTemplateArgument(baseBinding.resourceType, 0, fieldBinding.fieldDecl, bindGroupDecl);
-                baseBinding.elementTypeName = mVisitor.generateTypeCanonicalName(baseBinding.elementType);
-                validateShaderBufferElementType(baseBinding.elementType, fieldBinding.fieldDecl, bindGroupDecl, "StructuredBuffer");
+                populateBufferBinding(BaseShaderResourceKind::StorageBuffer, BaseShaderResourceAccess::ReadWrite, "RWStructuredBuffer");
             }
-            else if (mVisitor.checkTypeCanonicalName(baseBinding.resourceType, mUGLShaderRWStructuredBufferName))
-            {
-                baseBinding.kind = BaseShaderResourceKind::StorageBuffer;
-                baseBinding.access = BaseShaderResourceAccess::ReadWrite;
-                baseBinding.elementType = requireConcreteTypeTemplateArgument(baseBinding.resourceType, 0, fieldBinding.fieldDecl, bindGroupDecl);
-                baseBinding.elementTypeName = mVisitor.generateTypeCanonicalName(baseBinding.elementType);
-                validateShaderBufferElementType(baseBinding.elementType, fieldBinding.fieldDecl, bindGroupDecl, "RWStructuredBuffer");
-            }
-            else if (mVisitor.checkTypeCanonicalName(baseBinding.resourceType, mUGLShaderTexture2DName) ||
-                     mVisitor.checkTypeCanonicalName(baseBinding.resourceType, mUGLShaderTexture2DArrayName) ||
-                     mVisitor.checkTypeCanonicalName(baseBinding.resourceType, mUGLShaderTexture3DName))
+            else if (matchTextureDimension(mUGLShaderTexture2DName, mUGLShaderTexture2DArrayName, mUGLShaderTexture3DName, baseBinding.dimension))
             {
                 baseBinding.kind = BaseShaderResourceKind::SampledTexture;
-                if (mVisitor.checkTypeCanonicalName(baseBinding.resourceType, mUGLShaderTexture2DArrayName))
-                {
-                    baseBinding.dimension = BaseShaderTextureDimension::Texture2DArray;
-                }
-                else if (mVisitor.checkTypeCanonicalName(baseBinding.resourceType, mUGLShaderTexture3DName))
-                {
-                    baseBinding.dimension = BaseShaderTextureDimension::Texture3D;
-                }
-                else
-                {
-                    baseBinding.dimension = BaseShaderTextureDimension::Texture2D;
-                }
                 baseBinding.access = BaseShaderResourceAccess::ReadOnly;
-                baseBinding.elementType = requireConcreteTypeTemplateArgument(baseBinding.resourceType, 0, fieldBinding.fieldDecl, bindGroupDecl);
-                baseBinding.elementTypeName = mVisitor.generateTypeCanonicalName(baseBinding.elementType);
-                baseBinding.sampleType = resolveTextureSampleType(baseBinding.elementType, fieldBinding.fieldDecl, bindGroupDecl);
+                baseBinding.elementType = requireConcreteTypeTemplateArgument(*this, baseBinding.resourceType, 0, fieldBinding.fieldDecl, bindGroupDecl);
+                if (!hasError() && !baseBinding.elementType.isNull())
+                {
+                    baseBinding.elementTypeName = generateTypeCanonicalName(baseBinding.elementType);
+                    baseBinding.sampleType = resolveTextureSampleType(*this, baseBinding.elementType, fieldBinding.fieldDecl, bindGroupDecl);
+                }
             }
-            else if (mVisitor.checkTypeCanonicalName(baseBinding.resourceType, mUGLShaderRWTexture2DName) ||
-                     mVisitor.checkTypeCanonicalName(baseBinding.resourceType, mUGLShaderRWTexture2DArrayName) ||
-                     mVisitor.checkTypeCanonicalName(baseBinding.resourceType, mUGLShaderRWTexture3DName))
+            else if (matchTextureDimension(mUGLShaderRWTexture2DName, mUGLShaderRWTexture2DArrayName, mUGLShaderRWTexture3DName, baseBinding.dimension))
             {
                 baseBinding.kind = BaseShaderResourceKind::StorageTexture;
-                if (mVisitor.checkTypeCanonicalName(baseBinding.resourceType, mUGLShaderRWTexture2DArrayName))
-                {
-                    baseBinding.dimension = BaseShaderTextureDimension::Texture2DArray;
-                }
-                else if (mVisitor.checkTypeCanonicalName(baseBinding.resourceType, mUGLShaderRWTexture3DName))
-                {
-                    baseBinding.dimension = BaseShaderTextureDimension::Texture3D;
-                }
-                else
-                {
-                    baseBinding.dimension = BaseShaderTextureDimension::Texture2D;
-                }
                 baseBinding.access = BaseShaderResourceAccess::ReadWrite;
-                baseBinding.elementType = requireConcreteTypeTemplateArgument(baseBinding.resourceType, 0, fieldBinding.fieldDecl, bindGroupDecl);
-                baseBinding.elementTypeName = mVisitor.generateTypeCanonicalName(baseBinding.elementType);
-                validateStorageTextureElementType(baseBinding.elementType, fieldBinding.fieldDecl, bindGroupDecl, baseBinding.resourceTypeName);
+                baseBinding.elementType = requireConcreteTypeTemplateArgument(*this, baseBinding.resourceType, 0, fieldBinding.fieldDecl, bindGroupDecl);
+                if (!hasError() && !baseBinding.elementType.isNull())
+                {
+                    baseBinding.elementTypeName = generateTypeCanonicalName(baseBinding.elementType);
+                    validateStorageTextureElementType(*this, baseBinding.elementType, fieldBinding.fieldDecl, bindGroupDecl, baseBinding.resourceTypeName);
+                }
             }
-            else if (mVisitor.checkTypeCanonicalName(baseBinding.resourceType, mUGLShaderSamplerName))
+            else if (checkTypeCanonicalName(baseBinding.resourceType, mUGLShaderSamplerName))
             {
                 baseBinding.kind = BaseShaderResourceKind::Sampler;
             }
             else
             {
-                throw std::runtime_error("BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
-                                         + "\" contains unsupported field type \"" + baseBinding.resourceTypeName
-                                         + "\" on field \"" + fieldBinding.fieldDecl->getNameAsString() + "\".");
+                reportError(fieldBinding.fieldDecl, "BindGroup \"" + bindGroupDecl->getQualifiedNameAsString()
+                                                    + "\" contains unsupported field type \"" + baseBinding.resourceTypeName
+                                                    + "\" on field \"" + fieldBinding.fieldDecl->getNameAsString() + "\".");
+                return {};
             }
-
+            if (hasError())
+            {
+                return {};
+            }
             result.push_back(baseBinding);
         }
-
         return result;
     }
 } // namespace UGLC::CodeGen

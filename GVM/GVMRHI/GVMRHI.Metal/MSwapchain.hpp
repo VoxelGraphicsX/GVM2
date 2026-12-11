@@ -10,6 +10,7 @@ namespace GVM::RHI::Metal
     {
     public:
         MSwapchain();
+        ~MSwapchain() override { destroy(); }
         void init(MDevice *device, const SwapchainDescriptor &descriptor);
         MultipleElements<TextureFormat> getSupportedFormats() const override;
         TextureFormat getPreferredFormat() const override;
@@ -18,16 +19,11 @@ namespace GVM::RHI::Metal
         virtual void destroy() override;
 
     private:
-        /** Recreates the fallback texture at the given size; used only when the native swapchain
-            cannot produce a drawable for this acquire. */
-        void recreateFallbackTexture(uint32_t w, uint32_t h);
         /** Releases the drawable texture wrapper and the held native texture reference. */
         void releaseDrawableTexture();
         CA::MetalLayer *mNativeSwapchain = nullptr;
 
-        /** Fallback texture used when nextDrawable yields nil; freed when a real drawable is acquired. */
-        Texture mFallbackTexture;
-        /** Acquired drawable, retained from acquire until present commits it; empty for fallback frames. */
+        /** Acquired drawable, retained from acquire until present commits it. */
         NS::SharedPtr<CA::MetalDrawable> mAcquiredDrawable;
         /** The acquired drawable's native texture retained for the wrapper's lifetime. */
         NS::SharedPtr<MTL::Texture> mAcquiredNativeTexture;

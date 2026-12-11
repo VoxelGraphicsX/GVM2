@@ -34,7 +34,8 @@ get_property(_gvm_policy_cached CACHE CMAKE_POLICY_VERSION_MINIMUM PROPERTY TYPE
 if(NOT _gvm_policy_cached STREQUAL _gvm_caller_policy_cached)
     message(FATAL_ERROR "GVM changed the cache state of the caller's CMake policy override.")
 endif()
-if(CMAKE_VERSION VERSION_GREATER_EQUAL 4.0)
+get_target_property(_gvm_eabase_imported EABase IMPORTED)
+if(CMAKE_VERSION VERSION_GREATER_EQUAL 4.0 AND NOT _gvm_eabase_imported)
     get_target_property(_gvm_eabase_source EABase SOURCE_DIR)
     get_directory_property(_gvm_eabase_policy DIRECTORY "${_gvm_eabase_source}"
         DEFINITION CMAKE_POLICY_VERSION_MINIMUM)
@@ -81,3 +82,8 @@ add_test(NAME dependency_glm_standalone COMMAND gvm_glm_standalone)
 add_executable(gvm_eastl_standalone eastl_standalone.cpp)
 target_link_libraries(gvm_eastl_standalone PRIVATE GVM::EASTL)
 add_test(NAME dependency_eastl_standalone COMMAND gvm_eastl_standalone)
+if(WIN32)
+    set_tests_properties(dependency_eastl_standalone PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:GVM::EASTLHelper>"
+    )
+endif()

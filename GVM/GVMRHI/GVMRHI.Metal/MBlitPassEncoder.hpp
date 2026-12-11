@@ -18,15 +18,13 @@ namespace GVM::RHI::Metal
         virtual void copyTextureToTexture(const ImageCopyTexture &source, const ImageCopyTexture &destination, const Extent3D &copySize) override;
         virtual void fillBuffer(BufferRange source, uint8_t value) override;
         virtual void end() override;
-        MTL::BlitCommandEncoder *getNativeCommandEncoder() const;
 
     private:
         MTL::BlitCommandEncoder *mNativeCommandEncoder = nullptr;
         MDevice *mDevice = nullptr;
         MCommandEncoder *mWeakCommandEncoder = nullptr;
         bool mEnded = false;
-        /// Throws std::runtime_error when a pass-scoped API is called after end().
-        void ensureOpen(const char *apiName) const;
+        bool mWroteBindlessTexture = false;
     };
 
 } // namespace GVM::RHI::Metal

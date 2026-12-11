@@ -1,7 +1,7 @@
 #pragma once
 #include "IRenderNode.hpp"
 #include "RenderNode.hpp"
-#include "../Private/GraphResourceAllocation.hpp"
+#include <GVMRHI/GVMAssert.hpp>
 
 namespace GVM::Core
 {
@@ -16,15 +16,12 @@ namespace GVM::Core
         {
             static_assert(eastl::is_trivially_copyable_v<T>, "Readback elements must be trivially copyable.");
             source = RHI::BufferRange(source.buffer, source.offset, source.size);
-            if (source.size % sizeof(T) != 0)
-            {
-                throw std::invalid_argument("Graph readback does not match the requested element layout.");
-            }
+            GVM_REQUIRE(source.size % sizeof(T) == 0u, "Graph readback does not match the requested element layout.");
             auto staging = node.prepareReadback(source);
             node.resolveAfterGpu([staging = eastl::move(staging), size = source.size]() -> eastl::any
             {
                 eastl::vector<T> values(size / sizeof(T));
-                staging->read(0, values.data(), size);
+                Private::readMappedBuffer(staging, 0, values.data(), size);
                 return values;
             });
             return {};
@@ -42,14 +39,11 @@ namespace GVM::Core
         {
             static_assert(eastl::is_trivially_copyable_v<T>, "Texture readback elements must be trivially copyable.");
             auto staged = node.prepareTextureReadback(source);
-            if (staged.byteCount % sizeof(T) != 0)
-            {
-                throw std::invalid_argument("Graph texture readback does not match the requested element layout.");
-            }
-            node.resolveAfterGpu([staging = eastl::move(staged.allocation), size = staged.byteCount]() -> eastl::any
+            GVM_REQUIRE(staged.byteCount % sizeof(T) == 0u, "Graph texture readback does not match the requested element layout.");
+            node.resolveAfterGpu([staging = eastl::move(staged.stagingBuffer), size = staged.byteCount]() -> eastl::any
             {
                 eastl::vector<T> values(size / sizeof(T));
-                staging->read(0, values.data(), size);
+                Private::readMappedBuffer(staging, 0, values.data(), size);
                 return values;
             });
             return {};

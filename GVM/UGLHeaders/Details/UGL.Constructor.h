@@ -143,7 +143,11 @@
 #define ParamDef63(x, ...) ParamDef1(x), ParamDef62(__VA_ARGS__)
 #define ParamDef64(x, ...) ParamDef1(x), ParamDef63(__VA_ARGS__)
 
+#if defined(DISABLE_UGL) || !defined(__clang__)
+#define UGL_CTOR_FUNC
+#else
 #define UGL_CTOR_FUNC [[clang::annotate("UGLCTORFUNC")]]
+#endif
 
 #define constructor(...) \
 public:                  \

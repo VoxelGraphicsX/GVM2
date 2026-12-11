@@ -1,13 +1,14 @@
 #pragma once
 #include "VKCommon.hpp"
 #include "VKResourceStateDB.hpp"
-#include "VKTaskDependencyResolverDiagnostics.hpp"
+#include "VKDiagnostics.hpp"
+#include <EASTL/span.h>
 #include <EASTL/unordered_map.h>
 
 namespace GVM::RHI::Vulkan
 {
     /// Resolves encoder-local dependencies and records unresolved entry scopes for ordered submission reconciliation.
-    class VKTaskDependencyResolver final
+    class GVM_RHI_TEST_API VKTaskDependencyResolver final
     {
     public:
         /// Describes one bound byte range used by a dispatch or render pass.
@@ -32,14 +33,12 @@ namespace GVM::RHI::Vulkan
         void init(const VKQueue &queue);
         /// Makes the selected buffer range ready for its actual next access.
         void synchronizeBufferRange(vk::CommandBuffer commandBuffer, VKBuffer &buffer, uint64_t offset, uint64_t size, vk::PipelineStageFlags2 stages, vk::AccessFlags2 accesses);
-        /// Unions all uses at one command boundary before advancing each byte interval once; scratch lists may be moved in.
-        void synchronizeBufferRanges(vk::CommandBuffer commandBuffer, eastl::vector<BufferRangeSyncRequest> requests);
+        /// Unions all uses at one command boundary before advancing each byte interval once, sorting requests in place.
+        void synchronizeBufferRanges(vk::CommandBuffer commandBuffer, eastl::span<BufferRangeSyncRequest> requests);
         /** Unions prechecked view uses before advancing each image cell once; all uses of one image must share a layout. */
         void synchronizeTextureViews(vk::CommandBuffer commandBuffer, eastl::vector<TextureSubresourceSyncRequest> requests);
         /// Transitions and synchronizes only the specified image subresources.
         void synchronizeTextureSubresources(vk::CommandBuffer commandBuffer, VKTexture &texture, vk::ImageLayout layout, vk::PipelineStageFlags2 stages, vk::AccessFlags2 accesses, TextureAspectFlags aspect = TextureAspect::All, uint32_t mip = 0, uint32_t mipCount = 0, uint32_t layer = 0, uint32_t layerCount = 0);
-        /// Handles externally owned WSI images using their explicit access scope.
-        static bool transitionImageState(vk::CommandBuffer commandBuffer, vk::Image image, const vk::ImageSubresourceRange &range, vk::ImageLayout &layout, vk::PipelineStageFlags2 &stages, vk::AccessFlags2 &accesses, vk::ImageLayout newLayout, vk::PipelineStageFlags2 newStages, vk::AccessFlags2 newAccesses);
         /// Makes touched CPU-readable buffers visible to the host and reports encoder synchronization metrics.
         void finalize(vk::CommandBuffer commandBuffer);
         /// Builds this encoder's entry barriers and advances only the supplied uncommitted submission overlay.

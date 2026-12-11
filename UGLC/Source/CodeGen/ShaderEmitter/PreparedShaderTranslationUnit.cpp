@@ -1,12 +1,9 @@
 #include "PreparedShaderTranslationUnit.hpp"
-#include <CodeGen/DiagnosticError.hpp>
 
 #include <CodeGen/Diagnostics.hpp>
 #include <CodeGen/BaseASTVisitor.hpp>
-#include <CodeGen/ShaderSourceEmitter.hpp>
 #include <CodeGen/UGLIR/UGLIRLowering.hpp>
 #include <CodeGen/UGLIR/UGLIRSourceVerifier.hpp>
-#include <CodeGen/UGLIR/UGLIRVerifier.hpp>
 #include <CodeGen/UGLIR/UGLIRDump.hpp>
 #include <CodeGen/UGLIR/UGLIRNameUtils.hpp>
 #include <CodeGen/UGLIR/UGLIRTypeUtils.hpp>
@@ -15,11 +12,12 @@
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Attr.h>
 #include <clang/AST/DeclCXX.h>
+#include <clang/AST/DeclTemplate.h>
 #include <clang/Basic/DiagnosticSema.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Sema/Sema.h>
 #include <llvm/ADT/SmallPtrSet.h>
-#include <stdexcept>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -28,39 +26,6 @@ namespace UGLC::CodeGen::ShaderEmitter
 {
     namespace
     {
-        /// Recognizes an explicit graph export; host generation still validates its complete effect contract.
-        bool hasTaskGraphEntry(const clang::DeclContext &declarations)
-        {
-            for (const auto *declaration : declarations.decls())
-            {
-                if (const auto *scope = llvm::dyn_cast<clang::NamespaceDecl>(declaration))
-                {
-                    if (hasTaskGraphEntry(*scope))
-                    {
-                        return true;
-                    }
-                }
-                const auto *function = llvm::dyn_cast<clang::FunctionDecl>(declaration);
-                if (function == nullptr || !function->doesThisDeclarationHaveABody())
-                {
-                    continue;
-                }
-                const auto *output = function->getReturnType()->getAsCXXRecordDecl();
-                if (output == nullptr || output->getQualifiedNameAsString() != "UGL::Task")
-                {
-                    continue;
-                }
-                for (const auto *attribute : function->specific_attrs<clang::AnnotateAttr>())
-                {
-                    if (attribute->getAnnotation() == "Export")
-                    {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-
         /** Completes record and array interface types without instantiating unrelated methods. */
         void requireCompleteInterfaceType(clang::Sema &sema, clang::QualType type,
                                           clang::SourceLocation location,
@@ -86,55 +51,73 @@ namespace UGLC::CodeGen::ShaderEmitter
             }
             else if (const auto *record = type->getAsCXXRecordDecl())
             {
+                if (const auto *spec = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(record))
+                {
+                    const auto &args = spec->getTemplateArgs();
+                    for (unsigned i = 0; i < args.size(); ++i)
+                    {
+                        if (args.get(i).getKind() == clang::TemplateArgument::Type)
+                        {
+                            requireCompleteInterfaceType(sema, args.get(i).getAsType(), location, visited);
+                        }
+                    }
+                }
                 for (const auto *field : record->fields())
                 {
                     requireCompleteInterfaceType(sema, field->getType(), field->getLocation(), visited);
                 }
             }
-        }
-
-        /** Derives Metal argument-buffer mappings solely from the prepared logical interface. */
-        MSLEmitter::MSLResourceLayout buildMetalResourceLayout(const UGLIR::Reflection &reflection)
-        {
-            MSLEmitter::MSLResourceLayout result;
-            for (const auto &group : reflection.bindGroups)
+            if (const auto *tst = type->getAs<clang::TemplateSpecializationType>())
             {
-                MSLEmitter::MSLBindGroupLayout layout;
-                layout.bindGroupName = group.name;
-                layout.bindGroupTypeName = group.typeName;
-                layout.metalBufferIndex = group.bindGroupIndex;
-                for (const auto &resource : reflection.resources)
+                for (const clang::TemplateArgument &arg : tst->template_arguments())
                 {
-                    if (resource.bindGroupIndex != group.bindGroupIndex)
+                    if (arg.getKind() == clang::TemplateArgument::Type)
                     {
-                        continue;
+                        requireCompleteInterfaceType(sema, arg.getAsType(), location, visited);
                     }
-                    const auto prefix = group.name + ".";
-                    if (resource.name.rfind(prefix, 0) != 0)
-                    {
-                        throw std::runtime_error(formatUnlocatedDiagnostic("UGLIR interface: resource does not belong to its declared bind group: " + resource.name));
-                    }
-                    layout.resources.push_back({resource.name, resource.name.substr(prefix.size()), resource.bindingIndex});
                 }
-                result.bindGroups.push_back(std::move(layout));
             }
-            return result;
         }
 
-        /** Classifies the lvalue root one resolved expression chain reaches during Args write analysis. */
-        enum class ArgsLvalueRoot
+        /** Tracks the conservative monotonic set of Args resource paths an expression or local handle may alias. */
+        struct ArgsAliasSet
         {
-            None,    ///< the chain does not designate an Args resource or an unclassifiable handle
-            Argument, ///< the chain is rooted at a constructor Args parameter
-            Unknown, ///< the chain may alias an Args resource but cannot be resolved precisely
+            bool unknown = false;
+            std::vector<std::vector<std::string>> paths;
         };
 
-        /** Carries one resolved lvalue chain for Args write analysis; segments retain "[index]" tokens. */
-        struct ArgsLvalueResolution
+        /** Unions incoming alias targets into target without overwriting existing paths; returns true when target grows. */
+        bool mergeArgsAliasSet(ArgsAliasSet &target, const ArgsAliasSet &incoming)
         {
-            ArgsLvalueRoot root = ArgsLvalueRoot::None;
-            std::vector<std::string> segments;
-        };
+            static constexpr size_t MaxTrackedAliasPaths = 16u;
+            if (target.unknown)
+            {
+                return false;
+            }
+            if (incoming.unknown)
+            {
+                target.unknown = true;
+                target.paths.clear();
+                return true;
+            }
+            bool changed = false;
+            for (const auto &path : incoming.paths)
+            {
+                if (std::find(target.paths.begin(), target.paths.end(), path) != target.paths.end())
+                {
+                    continue;
+                }
+                if (target.paths.size() >= MaxTrackedAliasPaths)
+                {
+                    target.unknown = true;
+                    target.paths.clear();
+                    return true;
+                }
+                target.paths.push_back(path);
+                changed = true;
+            }
+            return changed;
+        }
 
         /** Splits a dotted or indexed Args resource path into member and "[index]" segments. */
         std::vector<std::string> splitArgsResourcePath(const std::string &path)
@@ -230,51 +213,98 @@ namespace UGLC::CodeGen::ShaderEmitter
             return argsTypeContainsHandlesImpl(module, typeName, visiting);
         }
 
-        /** Resolves the lvalue chain one expression designates, following recorded local handle aliases. */
-        ArgsLvalueResolution resolveArgsLvalue(const UGLIR::Module &module, const UGLIR::Expression &expression,
+        /** Returns the root local variable name when an lvalue chain starts at a DeclRef. */
+        std::string rootDeclRefName(const UGLIR::Expression &expression)
+        {
+            const UGLIR::Expression *current = &expression;
+            while ((current->kind == UGLIR::ExpressionKind::MemberRef ||
+                    current->kind == UGLIR::ExpressionKind::Subscript) &&
+                   !current->operands.empty())
+            {
+                current = &current->operands.front();
+            }
+            return current->kind == UGLIR::ExpressionKind::DeclRef ? current->name : std::string();
+        }
+
+        /** One lexical scope of local variable handle aliases inside a function scan. */
+        struct ArgsAliasScope
+        {
+            std::unordered_map<std::string, ArgsAliasSet> bindings;
+        };
+
+        /** Looks up the innermost lexical binding for name across active scopes. */
+        const ArgsAliasSet *findArgsAliasBinding(const std::vector<ArgsAliasScope> &scopes, const std::string &name)
+        {
+            for (auto iter = scopes.rbegin(); iter != scopes.rend(); ++iter)
+            {
+                if (const auto found = iter->bindings.find(name); found != iter->bindings.end())
+                {
+                    return &found->second;
+                }
+            }
+            return nullptr;
+        }
+
+        /** Looks up the innermost mutable lexical binding for name and outputs its scope depth. */
+        ArgsAliasSet *findMutableArgsAliasBinding(std::vector<ArgsAliasScope> &scopes, const std::string &name, size_t &scopeDepth)
+        {
+            for (size_t index = scopes.size(); index > 0u; --index)
+            {
+                auto &bindings = scopes[index - 1u].bindings;
+                if (const auto found = bindings.find(name); found != bindings.end())
+                {
+                    scopeDepth = index - 1u;
+                    return &found->second;
+                }
+            }
+            return nullptr;
+        }
+
+        /** Resolves all Args lvalue chains one expression may designate, following lexical local handle aliases. */
+        ArgsAliasSet resolveArgsLvalue(const UGLIR::Module &module, const UGLIR::Expression &expression,
             const std::unordered_set<std::string> &argumentRoots,
-            const std::unordered_map<std::string, ArgsLvalueResolution> &aliases)
+            const std::vector<ArgsAliasScope> &scopes)
         {
             switch (expression.kind)
             {
             case UGLIR::ExpressionKind::DeclRef:
             {
-                if (const auto alias = aliases.find(expression.name); alias != aliases.end())
+                if (const ArgsAliasSet *alias = findArgsAliasBinding(scopes, expression.name))
                 {
-                    return alias->second;
+                    return *alias;
                 }
                 auto segments = splitArgsResourcePath(expression.name);
                 if (!segments.empty() && argumentRoots.count(segments.front()) != 0)
                 {
-                    return {ArgsLvalueRoot::Argument, std::move(segments)};
+                    return ArgsAliasSet{.unknown = false, .paths = {std::move(segments)}};
                 }
-                // Parameters and globals never declared in this function may still alias Args resources.
+                // Unbound handle-capable globals may still alias Args resources.
                 return argsTypeContainsHandles(module, expression.type)
-                    ? ArgsLvalueResolution{ArgsLvalueRoot::Unknown, {}} : ArgsLvalueResolution{};
+                    ? ArgsAliasSet{.unknown = true} : ArgsAliasSet{};
             }
             case UGLIR::ExpressionKind::MemberRef:
             case UGLIR::ExpressionKind::Subscript:
             {
                 if (expression.operands.empty())
                 {
-                    return {ArgsLvalueRoot::Unknown, {}};
+                    return ArgsAliasSet{.unknown = true};
                 }
-                auto base = resolveArgsLvalue(module, expression.operands.front(), argumentRoots, aliases);
-                if (base.root == ArgsLvalueRoot::Argument)
+                ArgsAliasSet base = resolveArgsLvalue(module, expression.operands.front(), argumentRoots, scopes);
+                if (base.unknown)
                 {
-                    if (expression.kind == UGLIR::ExpressionKind::MemberRef)
-                    {
-                        base.segments.push_back(expression.name);
-                    }
-                    else
-                    {
-                        const auto &index = expression.operands.size() > 1 ? expression.operands[1] : expression.operands.front();
-                        base.segments.push_back(index.kind == UGLIR::ExpressionKind::Literal ? "[" + index.value + "]" : "[*]");
-                    }
                     return base;
                 }
-                if (base.root == ArgsLvalueRoot::Unknown)
+                if (!base.paths.empty())
                 {
+                    const std::string segment = expression.kind == UGLIR::ExpressionKind::MemberRef
+                        ? expression.name
+                        : ((expression.operands.size() > 1 ? expression.operands[1] : expression.operands.front()).kind == UGLIR::ExpressionKind::Literal
+                            ? "[" + (expression.operands.size() > 1 ? expression.operands[1] : expression.operands.front()).value + "]"
+                            : std::string("[*]"));
+                    for (auto &path : base.paths)
+                    {
+                        path.push_back(segment);
+                    }
                     return base;
                 }
                 // A declared local that resolved to no Args path stays unmarked; any other
@@ -282,19 +312,28 @@ namespace UGLC::CodeGen::ShaderEmitter
                 if (expression.operands.front().kind != UGLIR::ExpressionKind::DeclRef &&
                     argsTypeContainsHandles(module, expression.operands.front().type))
                 {
-                    return {ArgsLvalueRoot::Unknown, {}};
+                    return ArgsAliasSet{.unknown = true};
                 }
                 return {};
             }
             case UGLIR::ExpressionKind::ThisRef:
-                return {ArgsLvalueRoot::Unknown, {}};
+                return ArgsAliasSet{.unknown = true};
+            case UGLIR::ExpressionKind::Conditional:
+            {
+                ArgsAliasSet result{};
+                if (expression.operands.size() >= 3u)
+                {
+                    mergeArgsAliasSet(result, resolveArgsLvalue(module, expression.operands[1], argumentRoots, scopes));
+                    mergeArgsAliasSet(result, resolveArgsLvalue(module, expression.operands[2], argumentRoots, scopes));
+                }
+                return result;
+            }
             default:
             {
-                // Value, wrapper, and call expressions forward the first resolvable handle operand; a
-                // resource-typed call result is unclassifiable and conservatively treated as an alias.
-                if (expression.kind == UGLIR::ExpressionKind::Call && isArgsResourceHandleType(module, expression.type))
+                // A resource-capable call result is unclassifiable and conservatively aliases all resources.
+                if (expression.kind == UGLIR::ExpressionKind::Call && argsTypeContainsHandles(module, expression.type))
                 {
-                    return {ArgsLvalueRoot::Unknown, {}};
+                    return ArgsAliasSet{.unknown = true};
                 }
                 // A scalar result such as half4(texture->read(...)) cannot alias a handle, so its
                 // operands' resource paths must not leak into alias tracking for the result.
@@ -302,18 +341,10 @@ namespace UGLC::CodeGen::ShaderEmitter
                 {
                     return {};
                 }
-                ArgsLvalueResolution result{};
+                ArgsAliasSet result{};
                 for (const auto &operand : expression.operands)
                 {
-                    auto resolved = resolveArgsLvalue(module, operand, argumentRoots, aliases);
-                    if (resolved.root == ArgsLvalueRoot::Argument)
-                    {
-                        return resolved;
-                    }
-                    if (resolved.root == ArgsLvalueRoot::Unknown)
-                    {
-                        result = resolved;
-                    }
+                    mergeArgsAliasSet(result, resolveArgsLvalue(module, operand, argumentRoots, scopes));
                 }
                 return result;
             }
@@ -360,34 +391,53 @@ namespace UGLC::CodeGen::ShaderEmitter
             const UGLIR::Module &module;
             std::unordered_set<std::string> argumentRoots;
             std::vector<std::vector<std::string>> resourcePaths;
-            std::unordered_map<std::string, ArgsLvalueResolution> aliases;
+            std::vector<ArgsAliasScope> scopes;
             std::unordered_set<size_t> written;
             bool allWritten = false;
         };
 
-        /** Marks every writable Args resource one resolved lvalue chain can reach. */
-        void markArgsWriteTarget(ArgsWriteScan &scan, const ArgsLvalueResolution &target)
+        /** Marks every writable Args resource any alias in target can reach. */
+        void markArgsWriteTarget(ArgsWriteScan &scan, const ArgsAliasSet &target)
         {
-            if (target.root == ArgsLvalueRoot::Unknown)
+            if (target.unknown)
             {
                 scan.allWritten = true;
                 return;
             }
-            if (target.root != ArgsLvalueRoot::Argument)
+            for (const auto &writePath : target.paths)
             {
-                return;
-            }
-            for (size_t index = 0; index < scan.resourcePaths.size(); ++index)
-            {
-                if (argsResourcePathsOverlap(target.segments, scan.resourcePaths[index]))
+                for (size_t index = 0; index < scan.resourcePaths.size(); ++index)
                 {
-                    scan.written.insert(index);
+                    if (argsResourcePathsOverlap(writePath, scan.resourcePaths[index]))
+                    {
+                        scan.written.insert(index);
+                    }
+                }
+            }
+        }
+
+        /** Merges branch alias scopes back into target scopes and records the shallowest modified scope depth. */
+        void mergeArgsAliasScopes(std::vector<ArgsAliasScope> &target, const std::vector<ArgsAliasScope> &incoming,
+            size_t &minChangedScope)
+        {
+            const size_t count = std::min(target.size(), incoming.size());
+            for (size_t depth = 0u; depth < count; ++depth)
+            {
+                for (const auto &[name, aliasSet] : incoming[depth].bindings)
+                {
+                    if (const auto found = target[depth].bindings.find(name); found != target[depth].bindings.end())
+                    {
+                        if (mergeArgsAliasSet(found->second, aliasSet))
+                        {
+                            minChangedScope = std::min(minChangedScope, depth);
+                        }
+                    }
                 }
             }
         }
 
         /** Scans one expression tree for writes and unclassifiable uses that reach Args resources. */
-        void scanArgsWriteExpression(ArgsWriteScan &scan, const UGLIR::Expression &expression)
+        void scanArgsWriteExpression(ArgsWriteScan &scan, const UGLIR::Expression &expression, size_t &minChangedScope)
         {
             switch (expression.kind)
             {
@@ -395,23 +445,47 @@ namespace UGLC::CodeGen::ShaderEmitter
                 if (expression.operands.size() >= 2 && expression.operands.front().kind == UGLIR::ExpressionKind::DeclRef &&
                     argsTypeContainsHandles(scan.module, expression.operands.front().type))
                 {
-                    // Rebinding a whole variable updates the alias instead of writing a resource.
-                    auto aliased = resolveArgsLvalue(scan.module, expression.operands[1], scan.argumentRoots, scan.aliases);
-                    if (aliased.root == ArgsLvalueRoot::None)
+                    // Monotonically union handle rebindings into the lexically bound variable.
+                    ArgsAliasSet aliased = resolveArgsLvalue(scan.module, expression.operands[1], scan.argumentRoots, scan.scopes);
+                    if (!aliased.unknown && aliased.paths.empty())
                     {
-                        aliased.root = ArgsLvalueRoot::Unknown;
+                        aliased.unknown = true;
                     }
-                    scan.aliases[expression.operands.front().name] = aliased;
+                    size_t targetDepth = scan.scopes.size();
+                    if (ArgsAliasSet *slot = findMutableArgsAliasBinding(scan.scopes, expression.operands.front().name, targetDepth))
+                    {
+                        if (mergeArgsAliasSet(*slot, aliased))
+                        {
+                            minChangedScope = std::min(minChangedScope, targetDepth);
+                        }
+                    }
+                    else
+                    {
+                        markArgsWriteTarget(scan, resolveArgsLvalue(scan.module, expression.operands.front(), scan.argumentRoots, scan.scopes));
+                    }
+                }
+                else if (expression.operands.size() >= 2 && argsTypeContainsHandles(scan.module, expression.operands.front().type))
+                {
+                    const std::string localRoot = rootDeclRefName(expression.operands.front());
+                    size_t targetDepth = scan.scopes.size();
+                    if (ArgsAliasSet *slot = localRoot.empty() ? nullptr : findMutableArgsAliasBinding(scan.scopes, localRoot, targetDepth))
+                    {
+                        if (mergeArgsAliasSet(*slot, ArgsAliasSet{.unknown = true}))
+                        {
+                            minChangedScope = std::min(minChangedScope, targetDepth);
+                        }
+                    }
+                    markArgsWriteTarget(scan, resolveArgsLvalue(scan.module, expression.operands.front(), scan.argumentRoots, scan.scopes));
                 }
                 else if (!expression.operands.empty())
                 {
-                    markArgsWriteTarget(scan, resolveArgsLvalue(scan.module, expression.operands.front(), scan.argumentRoots, scan.aliases));
+                    markArgsWriteTarget(scan, resolveArgsLvalue(scan.module, expression.operands.front(), scan.argumentRoots, scan.scopes));
                 }
                 break;
             case UGLIR::ExpressionKind::Unary:
                 if ((expression.operatorName == "++" || expression.operatorName == "--") && !expression.operands.empty())
                 {
-                    markArgsWriteTarget(scan, resolveArgsLvalue(scan.module, expression.operands.front(), scan.argumentRoots, scan.aliases));
+                    markArgsWriteTarget(scan, resolveArgsLvalue(scan.module, expression.operands.front(), scan.argumentRoots, scan.scopes));
                 }
                 break;
             case UGLIR::ExpressionKind::Call:
@@ -419,7 +493,7 @@ namespace UGLC::CodeGen::ShaderEmitter
                 {
                     for (const auto &operand : expression.operands)
                     {
-                        markArgsWriteTarget(scan, resolveArgsLvalue(scan.module, operand, scan.argumentRoots, scan.aliases));
+                        markArgsWriteTarget(scan, resolveArgsLvalue(scan.module, operand, scan.argumentRoots, scan.scopes));
                     }
                 }
                 else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathModf ||
@@ -428,7 +502,7 @@ namespace UGLC::CodeGen::ShaderEmitter
                     // modf and sincos write through their trailing out-parameter operands.
                     for (size_t index = 1; index < expression.operands.size(); ++index)
                     {
-                        markArgsWriteTarget(scan, resolveArgsLvalue(scan.module, expression.operands[index], scan.argumentRoots, scan.aliases));
+                        markArgsWriteTarget(scan, resolveArgsLvalue(scan.module, expression.operands[index], scan.argumentRoots, scan.scopes));
                     }
                 }
                 break;
@@ -437,50 +511,177 @@ namespace UGLC::CodeGen::ShaderEmitter
             }
             for (const auto &operand : expression.operands)
             {
-                scanArgsWriteExpression(scan, operand);
+                scanArgsWriteExpression(scan, operand, minChangedScope);
             }
         }
 
-        /** Scans one statement tree, recording local resource-handle aliases in evaluation order. */
-        void scanArgsWriteStatement(ArgsWriteScan &scan, const UGLIR::Statement &statement)
+        /** Scans one statement tree with lexical scoping and loop-local monotonic fixed-point convergence. */
+        void scanArgsWriteStatement(ArgsWriteScan &scan, const UGLIR::Statement &statement, size_t &minChangedScope)
         {
+            if (scan.allWritten)
+            {
+                return;
+            }
+            if (statement.kind == UGLIR::StatementKind::For)
+            {
+                const UGLIR::DecodedForStatement decoded = UGLIR::decodeForStatement(statement);
+                scan.scopes.emplace_back();
+                for (size_t index = 0u; index < decoded.initCount; ++index)
+                {
+                    scanArgsWriteStatement(scan, statement.children[index], minChangedScope);
+                }
+                const size_t bodyDepth = scan.scopes.size();
+                while (!scan.allWritten)
+                {
+                    size_t iterChangedScope = std::numeric_limits<size_t>::max();
+                    if (decoded.condition != nullptr)
+                    {
+                        scanArgsWriteExpression(scan, *decoded.condition, iterChangedScope);
+                    }
+                    scan.scopes.emplace_back();
+                    for (size_t index = decoded.initCount; index < statement.children.size(); ++index)
+                    {
+                        scanArgsWriteStatement(scan, statement.children[index], iterChangedScope);
+                    }
+                    scan.scopes.pop_back();
+                    if (decoded.increment != nullptr)
+                    {
+                        scanArgsWriteExpression(scan, *decoded.increment, iterChangedScope);
+                    }
+                    if (iterChangedScope < bodyDepth - 1u)
+                    {
+                        minChangedScope = std::min(minChangedScope, iterChangedScope);
+                    }
+                    if (iterChangedScope >= bodyDepth)
+                    {
+                        break;
+                    }
+                }
+                scan.scopes.pop_back();
+                return;
+            }
+            if (statement.kind == UGLIR::StatementKind::While || statement.kind == UGLIR::StatementKind::Do)
+            {
+                const size_t bodyDepth = scan.scopes.size();
+                while (!scan.allWritten)
+                {
+                    size_t iterChangedScope = std::numeric_limits<size_t>::max();
+                    if (statement.kind == UGLIR::StatementKind::While)
+                    {
+                        for (const auto &expression : statement.expressions)
+                        {
+                            scanArgsWriteExpression(scan, expression, iterChangedScope);
+                        }
+                    }
+                    scan.scopes.emplace_back();
+                    for (const auto &child : statement.children)
+                    {
+                        scanArgsWriteStatement(scan, child, iterChangedScope);
+                    }
+                    scan.scopes.pop_back();
+                    if (statement.kind == UGLIR::StatementKind::Do)
+                    {
+                        for (const auto &expression : statement.expressions)
+                        {
+                            scanArgsWriteExpression(scan, expression, iterChangedScope);
+                        }
+                    }
+                    if (iterChangedScope < bodyDepth)
+                    {
+                        minChangedScope = std::min(minChangedScope, iterChangedScope);
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                return;
+            }
+            if (statement.kind == UGLIR::StatementKind::If)
+            {
+                for (const auto &expression : statement.expressions)
+                {
+                    scanArgsWriteExpression(scan, expression, minChangedScope);
+                }
+                const std::vector<ArgsAliasScope> beforeBranches = scan.scopes;
+                scan.scopes.emplace_back();
+                for (const auto &child : statement.children)
+                {
+                    scanArgsWriteStatement(scan, child, minChangedScope);
+                }
+                scan.scopes.pop_back();
+                std::vector<ArgsAliasScope> afterThen = std::move(scan.scopes);
+                scan.scopes = beforeBranches;
+                scan.scopes.emplace_back();
+                for (const auto &child : statement.elseChildren)
+                {
+                    scanArgsWriteStatement(scan, child, minChangedScope);
+                }
+                scan.scopes.pop_back();
+                mergeArgsAliasScopes(scan.scopes, afterThen, minChangedScope);
+                return;
+            }
+            if (statement.kind == UGLIR::StatementKind::Block)
+            {
+                scan.scopes.emplace_back();
+                for (const auto &child : statement.children)
+                {
+                    scanArgsWriteStatement(scan, child, minChangedScope);
+                }
+                scan.scopes.pop_back();
+                return;
+            }
+            if (statement.kind == UGLIR::StatementKind::Switch)
+            {
+                for (const auto &expression : statement.expressions)
+                {
+                    scanArgsWriteExpression(scan, expression, minChangedScope);
+                }
+                scan.scopes.emplace_back();
+                for (const auto &arm : statement.switchCases)
+                {
+                    for (const auto &label : arm.labels)
+                    {
+                        scanArgsWriteExpression(scan, label, minChangedScope);
+                    }
+                    for (const auto &child : arm.body)
+                    {
+                        scanArgsWriteStatement(scan, child, minChangedScope);
+                    }
+                }
+                scan.scopes.pop_back();
+                return;
+            }
+
+            // Evaluate initializer expressions before introducing a VariableDeclaration into the current scope.
             for (const auto &expression : statement.expressions)
             {
-                scanArgsWriteExpression(scan, expression);
+                scanArgsWriteExpression(scan, expression, minChangedScope);
             }
             if (statement.kind == UGLIR::StatementKind::VariableDeclaration && !statement.name.empty())
             {
-                // Track which Args path a local variable or aggregate copy was initialized from so
-                // later member/subscript chains resolve back to the same resource.
-                ArgsLvalueResolution aliased{};
+                ArgsAliasSet initialAlias{};
                 if (!statement.expressions.empty())
                 {
-                    aliased = resolveArgsLvalue(scan.module, statement.expressions.front(), scan.argumentRoots, scan.aliases);
-                    if (aliased.root == ArgsLvalueRoot::None && argsTypeContainsHandles(scan.module, statement.type))
+                    initialAlias = resolveArgsLvalue(scan.module, statement.expressions.front(), scan.argumentRoots, scan.scopes);
+                    if (!initialAlias.unknown && initialAlias.paths.empty() && argsTypeContainsHandles(scan.module, statement.type))
                     {
-                        aliased.root = ArgsLvalueRoot::Unknown;
+                        initialAlias.unknown = true;
                     }
                 }
-                scan.aliases[statement.name] = aliased;
+                else if (argsTypeContainsHandles(scan.module, statement.type))
+                {
+                    initialAlias.unknown = true;
+                }
+                scan.scopes.back().bindings[statement.name] = std::move(initialAlias);
             }
             for (const auto &child : statement.children)
             {
-                scanArgsWriteStatement(scan, child);
+                scanArgsWriteStatement(scan, child, minChangedScope);
             }
             for (const auto &child : statement.elseChildren)
             {
-                scanArgsWriteStatement(scan, child);
-            }
-            for (const auto &arm : statement.switchCases)
-            {
-                for (const auto &label : arm.labels)
-                {
-                    scanArgsWriteExpression(scan, label);
-                }
-                for (const auto &child : arm.body)
-                {
-                    scanArgsWriteStatement(scan, child);
-                }
+                scanArgsWriteStatement(scan, child, minChangedScope);
             }
         }
 
@@ -492,7 +693,7 @@ namespace UGLC::CodeGen::ShaderEmitter
             std::unordered_set<std::string> written;
         };
 
-        /** Scans one module's functions for writes to the class's writable Args resources. */
+        /** Scans one module's functions with lexical scopes and loop fixed points for writes to writable Args resources. */
         void scanArgumentResourceWrites(const UGLIR::Module &module, ArgsAccessVerdicts &verdicts)
         {
             ArgsWriteScan scan{module, {}, {}, {}, {}, false};
@@ -509,10 +710,29 @@ namespace UGLC::CodeGen::ShaderEmitter
             }
             for (const auto &function : module.functions)
             {
-                scan.aliases.clear();
+                if (scan.allWritten)
+                {
+                    break;
+                }
+                scan.scopes.clear();
+                scan.scopes.emplace_back();
+                for (const auto &parameter : function.parameters)
+                {
+                    if (parameter.name.empty())
+                    {
+                        continue;
+                    }
+                    ArgsAliasSet paramAlias{};
+                    if (argsTypeContainsHandles(module, parameter.type))
+                    {
+                        paramAlias.unknown = true;
+                    }
+                    scan.scopes.back().bindings[parameter.name] = std::move(paramAlias);
+                }
+                size_t minChangedScope = std::numeric_limits<size_t>::max();
                 for (const auto &statement : function.body)
                 {
-                    scanArgsWriteStatement(scan, statement);
+                    scanArgsWriteStatement(scan, statement, minChangedScope);
                 }
             }
             for (size_t index = 0; index < scan.resourcePaths.size(); ++index)
@@ -544,6 +764,10 @@ namespace UGLC::CodeGen::ShaderEmitter
                                                               bool argumentContractsOnly)
     {
         const auto roots = UGLIR::discoverShaderRoots(context);
+        if (context.getDiagnostics().hasErrorOccurred())
+        {
+            return {};
+        }
         llvm::SmallPtrSet<const clang::Type *, 32> completedTypes;
         for (const auto &root : roots)
         {
@@ -568,7 +792,8 @@ namespace UGLC::CodeGen::ShaderEmitter
                 }
                 if (entry->isDependentContext())
                 {
-                    throw UGLC::CodeGen::DiagnosticError(entry != nullptr ? (entry)->getLocation() : clang::SourceLocation(), clang::DiagnosticsEngine::Error, "UGLIR Sema: shader entry is not concrete.");
+                    reportClangError(context, entry->getLocation(), "UGLIR Sema: shader entry is not concrete.");
+                    return {};
                 }
                 if (!entry->hasBody() && entry->getTemplateInstantiationPattern() != nullptr)
                 {
@@ -576,11 +801,13 @@ namespace UGLC::CodeGen::ShaderEmitter
                 }
                 if (context.getDiagnostics().hasErrorOccurred())
                 {
-                    throw UGLC::CodeGen::DiagnosticError(entry != nullptr ? (entry)->getLocation() : clang::SourceLocation(), clang::DiagnosticsEngine::Error, "UGLIR Sema: shader entry instantiation failed.");
+                    reportClangError(context, entry->getLocation(), "UGLIR Sema: shader entry instantiation failed.");
+                    return {};
                 }
                 if (entry->isInvalidDecl() || !entry->hasBody())
                 {
-                    throw UGLC::CodeGen::DiagnosticError(entry != nullptr ? (entry)->getLocation() : clang::SourceLocation(), clang::DiagnosticsEngine::Error, "UGLIR Sema: shader entry has no valid concrete definition.");
+                    reportClangError(context, entry->getLocation(), "UGLIR Sema: shader entry has no valid concrete definition.");
+                    return {};
                 }
                 requireCompleteInterfaceType(sema, entry->getReturnType(), entry->getLocation(), completedTypes);
                 for (const auto *parameter : entry->parameters())
@@ -591,20 +818,21 @@ namespace UGLC::CodeGen::ShaderEmitter
         }
         if (context.getDiagnostics().hasErrorOccurred())
         {
-            throw std::runtime_error(formatUnlocatedDiagnostic("UGLIR Sema: shader interface completion failed."));
+            reportClangError(context, {}, "UGLIR Sema: shader interface completion failed.");
+            return {};
         }
 
         PreparedShaderTranslationUnit result;
         result.argumentContracts = prepareConstructorArgumentContracts(context, sema, roots, argumentContractsOnly);
         if (context.getDiagnostics().hasErrorOccurred())
         {
-            throw std::runtime_error(formatUnlocatedDiagnostic("UGLIR Sema: shader argument contract validation failed."));
+            reportClangError(context, {}, "UGLIR Sema: shader argument contract validation failed.");
+            return {};
         }
 
-        const auto verification = UGLIR::verifyTranslationUnitForUGLIR(context, roots);
-        if (!verification.diagnostics.empty())
+        if (!UGLIR::verifyTranslationUnitForUGLIR(context, roots))
         {
-            throw UGLC::CodeGen::DiagnosticError(UGLIR::collectUGLIRVerificationDiagnosticRecords(verification));
+            return {};
         }
         if (argumentContractsOnly)
         {
@@ -613,24 +841,13 @@ namespace UGLC::CodeGen::ShaderEmitter
         auto lowering = UGLIR::lowerTranslationUnitToUGLIR(context, roots);
         if (!lowering.diagnostics.empty())
         {
-            throw UGLC::CodeGen::DiagnosticError(UGLIR::collectUGLIRLoweringDiagnosticRecords(lowering));
+            reportDiagnosticRecords(context, UGLIR::collectUGLIRLoweringDiagnosticRecords(lowering));
+            return {};
         }
-        if (lowering.modules.empty() && (!roots.empty() || !hasTaskGraphEntry(*context.getTranslationUnitDecl())))
+        if (lowering.modules.empty() && !roots.empty())
         {
-            throw std::runtime_error(formatUnlocatedDiagnostic("UGLIR lowering: no shader modules were produced by the UGLIR shader pipeline."));
-        }
-        for (const auto &module : lowering.modules)
-        {
-            for (const auto &diagnostic : UGLIR::validateModule(module))
-            {
-                DiagnosticRecord record = {};
-                record.file = diagnostic.sourceLocation.file;
-                record.line = diagnostic.sourceLocation.line;
-                record.column = diagnostic.sourceLocation.column;
-                record.message = diagnostic.message;
-                record.level = clang::DiagnosticsEngine::Error;
-                throw UGLC::CodeGen::DiagnosticError({record});
-            }
+            reportClangError(context, {}, "UGLIR lowering: no shader modules were produced by the UGLIR shader pipeline.");
+            return {};
         }
 
         // A write in any entry of a shader class keeps its Args resource writable, so write
@@ -670,14 +887,13 @@ namespace UGLC::CodeGen::ShaderEmitter
             }
         }
 
-        BaseASTVisitor queries(&context, nullptr, nullptr, nullptr);
+        BaseASTVisitor queries(&context, nullptr, nullptr);
         for (auto &module : lowering.modules)
         {
             PreparedShader shader;
-            shader.metalLayout = buildMetalResourceLayout(module.reflection);
-            std::string contractClassName;
             if (module.reflection.arguments.enabled)
             {
+                std::string contractClassName;
                 for (const auto &root : roots)
                 {
                     if (UGLIR::makeUGLIRRecordSymbolName(*root.recordDecl) == module.reflection.shaderClassName)
@@ -686,9 +902,6 @@ namespace UGLC::CodeGen::ShaderEmitter
                         break;
                     }
                 }
-            }
-            if (module.reflection.arguments.enabled)
-            {
                 for (const auto &contract : result.argumentContracts)
                 {
                     if (contract.className != contractClassName)
@@ -697,7 +910,7 @@ namespace UGLC::CodeGen::ShaderEmitter
                     }
                     for (auto &resource : module.reflection.resources)
                     {
-                        if (resource.kind == UGLIR::ResourceKind::InputAttachment)
+                        if (!UGLIR::isArgumentBackedResource(resource))
                         {
                             continue;
                         }
@@ -705,8 +918,8 @@ namespace UGLC::CodeGen::ShaderEmitter
                         for (uint32_t index = 0; index < contract.parameters.size(); ++index)
                         {
                             const auto &parameterName = contract.parameters[index].name;
-                            if (resource.name != parameterName && resource.name.rfind(parameterName + ".", 0) != 0 &&
-                                resource.name.rfind(parameterName + "[", 0) != 0)
+                            if (resource.name != parameterName && !resource.name.starts_with(parameterName + ".") &&
+                                !resource.name.starts_with(parameterName + "["))
                             {
                                 continue;
                             }
@@ -731,15 +944,46 @@ namespace UGLC::CodeGen::ShaderEmitter
         return result;
     }
 
-    /** Writes the prepared IR text and reflection JSON to the selected diagnostic sink. */
-    void storePreparedShaderDebugOutputs(const PreparedShaderTranslationUnit &shaders, IShaderDebugOutputSink &sink)
+    const PreparedShader *findPreparedShader(const PreparedShaderTranslationUnit &shaders,
+                                             const clang::CXXRecordDecl &shaderClassDecl,
+                                             const std::string &entryName,
+                                             const std::string &diagnosticPrefix,
+                                             std::string &errorOut)
+    {
+        const std::string recordName = UGLIR::makeUGLIRRecordSymbolName(shaderClassDecl);
+        const std::string qualifiedName = entryName == UGLC::CodeGen::mUGLComputeShaderFunctionName ? recordName : recordName + "." + entryName;
+        const PreparedShader *match = nullptr;
+        for (const auto &shader : shaders.shaders)
+        {
+            if (shader.module.name == qualifiedName)
+            {
+                if (match != nullptr)
+                {
+                    errorOut = diagnosticPrefix + "ambiguous prepared shader identity: " + qualifiedName;
+                    return nullptr;
+                }
+                match = &shader;
+            }
+        }
+        if (match == nullptr)
+        {
+            errorOut = diagnosticPrefix + "no lowered UGLIR module matched shader class \"" + qualifiedName + "\" entry \"" + entryName + "\".";
+        }
+        return match;
+    }
+
+    /** Writes the prepared IR text to the selected diagnostic sink. */
+    bool storePreparedShaderDebugOutputs(const PreparedShaderTranslationUnit &shaders, IShaderDebugOutputSink &sink)
     {
         for (const auto &shader : shaders.shaders)
         {
             const auto &module = shader.module;
             const auto stem = UGLIR::makeUGLIRDebugArtifactStem(module.name);
-            sink.storeShaderDebugOutput("uglir/" + stem + ".uglir.txt", UGLIR::dumpModuleAsText(module));
-            sink.storeShaderDebugOutput("uglir/" + stem + ".uglir.json", UGLIR::dumpModuleAsJson(module));
+            if (!sink.storeShaderDebugOutput("uglir/" + stem + ".uglir.txt", UGLIR::dumpModuleAsText(module)))
+            {
+                return false;
+            }
         }
+        return true;
     }
 }

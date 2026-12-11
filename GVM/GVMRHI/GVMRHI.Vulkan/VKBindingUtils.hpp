@@ -1,39 +1,15 @@
 #pragma once
 
 #include "VKCommon.hpp"
-#include "VKDefines.hpp"
 #include "VKTaskDependencyResolver.hpp"
 
 #include <EASTL/array.h>
 #include <EASTL/span.h>
-#include <EASTL/string.h>
 #include <EASTL/unordered_map.h>
-#include <EASTL/unordered_set.h>
 #include <EASTL/vector.h>
 
 namespace GVM::RHI::Vulkan
 {
-    namespace Detail
-    {
-        enum class BindGroupEntryKind : uint8_t
-        {
-            Undefined,
-            Buffer,
-            Sampler,
-            TextureView,
-        };
-
-        [[nodiscard]]
-        BindGroupEntryKind getBindGroupLayoutEntryKind(const BindGroupLayoutEntry &entry);
-
-        [[nodiscard]]
-        BindGroupEntryKind getBindGroupEntryKind(const BindGroupEntry &entry);
-
-        [[nodiscard]]
-        size_t getBindGroupEntryResourceCount(const BindGroupEntry &entry, BindGroupEntryKind kind);
-
-    } // namespace Detail
-
     struct BindGroupPrepareCache
     {
         size_t bufferCount = 0u;
@@ -86,6 +62,7 @@ namespace GVM::RHI::Vulkan
         if (groupIndex < VKMaxBindGroupCount)
         {
             table.boundMask &= ~(1u << groupIndex);
+            table.slots[groupIndex] = {};
         }
     }
 
@@ -102,6 +79,11 @@ namespace GVM::RHI::Vulkan
 
     using PreparedBindGroupBindings = eastl::unordered_map<const VKBindGroup *, PreparedBindGroupBinding>;
 
+    /** Merges pipeline stages and access masks from incoming into target for matching texture subresource sync requests. */
+    void mergeTextureSyncRequest(
+        VKTaskDependencyResolver::TextureSubresourceSyncRequest &target,
+        const VKTaskDependencyResolver::TextureSubresourceSyncRequest &incoming) noexcept;
+
     /** Prepares one execution batch, combining descriptor buffers with caller-supplied Args and input uses. */
     PreparedBindGroupBindings prepareBindGroupBindings(
         vk::CommandBuffer commandBuffer,
@@ -112,29 +94,16 @@ namespace GVM::RHI::Vulkan
         eastl::span<const VKTaskDependencyResolver::TextureSubresourceSyncRequest> argumentTextures = {},
         eastl::span<const VKTaskDependencyResolver::BufferRangeSyncRequest> bufferSyncRequests = {});
 
-    bool isBindGroupCompatibleWithPipelineLayout(
-        const VKBindGroup *bindGroup,
-        const VKPipelineLayout *pipelineLayout,
-        uint32_t groupIndex);
-
-    bool isBindGroupCompatibleWithPipelineLayout(
-        const VKBindGroup &bindGroup,
-        const VKPipelineLayout &pipelineLayout,
-        uint32_t groupIndex);
-
+    /** Compares two descriptor binding states for exact handle equality. */
     bool areDescriptorBindingStatesEquivalent(
         const DescriptorBindingState &lhs,
-        const DescriptorBindingState &rhs);
+        const DescriptorBindingState &rhs) noexcept;
 
+    /** Reports whether bindingState is compatible with pipelineLayout at groupIndex. */
     bool isDescriptorBindingStateCompatibleWithPipelineLayout(
         const DescriptorBindingState &bindingState,
         const VKPipelineLayout *pipelineLayout,
-        uint32_t groupIndex);
-
-    bool isDescriptorBindingStateCompatibleWithPipelineLayout(
-        const DescriptorBindingState &bindingState,
-        const VKPipelineLayout &pipelineLayout,
-        uint32_t groupIndex);
+        uint32_t groupIndex) noexcept;
 
     /** Checks compatibility, then binds a descriptor state only when its native binding changes. */
     void bindDescriptorBindingStateIfNeeded(
@@ -155,20 +124,7 @@ namespace GVM::RHI::Vulkan
         const DescriptorBindingState &desiredState,
         DescriptorBindingTable &nativeBoundDescriptorBindings);
 
-    void bindDescriptorSet(
-        vk::CommandBuffer commandBuffer,
-        vk::PipelineBindPoint bindPoint,
-        vk::PipelineLayout pipelineLayout,
-        const VKBindGroup *bindGroup,
-        uint32_t groupIndex);
-
-    void bindDescriptorSet(
-        vk::CommandBuffer commandBuffer,
-        vk::PipelineBindPoint bindPoint,
-        vk::PipelineLayout pipelineLayout,
-        const VKBindGroup &bindGroup,
-        uint32_t groupIndex);
-
+    /** Binds one native descriptor set at groupIndex. */
     void bindDescriptorSet(
         vk::CommandBuffer commandBuffer,
         vk::PipelineBindPoint bindPoint,

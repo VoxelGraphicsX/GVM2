@@ -152,7 +152,7 @@ namespace UGL
     class BufferRange : public Usages
     {
     public:
-        BufferRange(Buffer<T, Usages> buffer, uint64_t offset = 0, uint64_t size = 0)
+        BufferRange(Buffer<T, Usages> buffer, uint64_t offset = 0, uint64_t size = WholeSize)
         {
         }
     };
@@ -472,9 +472,6 @@ namespace UGL
         virtual uint32_t getArrayLayerCount() const
         {
             return 1;
-        }
-        virtual void destroy()
-        {
         }
     };
 
@@ -991,7 +988,7 @@ namespace UGL
             using HLSLType = typename Private::BaseTexture2DArrayAccessPacker<T>::HLSLType;
 
             // Read 返回 HLSL 向量
-            HLSLType read(uint2 index, uint mipLevels = 0) const
+            HLSLType read(uint2 index, uint layerIndex = 0, uint mipLevels = 0) const
             {
                 return HLSLType();
             }

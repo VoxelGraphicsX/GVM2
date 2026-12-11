@@ -4,11 +4,11 @@
 #include "GraphPass.hpp"
 #include "../Public/Execution.hpp"
 #include "../Public/ITaskExecutor.hpp"
+#include <EASTL/deque.h>
 #include <EASTL/fixed_vector.h>
 #include <EASTL/unordered_map.h>
 #include <atomic>
 #include <condition_variable>
-#include <exception>
 #include <mutex>
 
 namespace GVM::Core::Private
@@ -34,12 +34,8 @@ namespace GVM::Core::Private
         bool wait(uint64_t timeoutNanoseconds) const;
         /// Requests cancellation without interrupting a callback that has already started.
         void cancel();
-        /// Copies a successful result and transfers exported allocations to explicit caller destruction.
+        /// Copies a successful result without waiting, rethrowing an original task failure.
         eastl::any result() const;
-        /// Locks result access and validates terminal completion before typed construction into caller storage.
-        eastl::any *beginResultClaim(bool &outSingleTransfer) const;
-        /// Releases the result claim lock, committing GPU ownership transfer only when commitSingleTransfer is true.
-        void endResultClaim(bool commitSingleTransfer, bool movedFrom) const noexcept;
 
     private:
         /// Indexes subresource read and write ranges by RHI resource identity for cross-launch-group hazard detection.
@@ -79,8 +75,7 @@ namespace GVM::Core::Private
             std::mutex coordinatorMutex;
             uint64_t nextGlobalGpuGroupId = 1;
             eastl::vector<SharedActiveGpuGroup> activeGpuGroups;
-            eastl::vector<eastl::weak_ptr<TaskExecutionState>> cpuSlotWaiters;
-            size_t cpuSlotWaiterHead = 0;
+            eastl::deque<eastl::weak_ptr<TaskExecutionState>> cpuSlotWaiters;
             eastl::vector<eastl::weak_ptr<TaskExecutionState>> gpuHazardWaiters;
         };
 
@@ -96,6 +91,7 @@ namespace GVM::Core::Private
             uint32_t nodeIndex = 0;
             RenderNodeFragment fragment;
             bool deferred = false;
+            bool opaque = false;
         };
 
         struct ActiveGpuLaunchGroup
@@ -104,10 +100,7 @@ namespace GVM::Core::Private
             uint64_t globalId = 0;
             eastl::shared_ptr<GpuGraphExecution> execution;
             eastl::vector<uint32_t> deferredNodes;
-            LaunchGroupResourceSet resources;
-            eastl::fixed_vector<uint64_t, 8, true> descendantBits;
-            eastl::vector<bool> descendants;
-            bool hasOpaque = false;
+            eastl::vector<uint8_t> descendants;
         };
 
         struct PreparedGpuLaunchGroup
@@ -124,9 +117,7 @@ namespace GVM::Core::Private
             uint64_t childId = 0;
             ExecutionStatus status = ExecutionStatus::Pending;
             eastl::any finalResult;
-            std::exception_ptr failure;
             const char *diagnostic = "";
-            eastl::vector<eastl::shared_ptr<GraphResourceAllocation>> exportedAllocations;
         };
 
         TaskExecutionState(
@@ -144,6 +135,14 @@ namespace GVM::Core::Private
         void applyChildCompletionStep(ChildCompletionStep &&step, bool &outTerminal) noexcept;
         /// Cleans up terminal execution state; populates outStep and returns true when a parent must be notified iteratively.
         bool prepareTerminalStep(ChildCompletionStep &outStep) noexcept;
+        /// Collects currently active GPU executions and child subgraphs under mMutex for lock-free cancellation.
+        void collectActiveHandlesLocked(
+            eastl::vector<eastl::shared_ptr<GpuGraphExecution>> &outGpus,
+            eastl::vector<eastl::shared_ptr<TaskExecutionState>> &outChildren) const;
+        /// Cancels collected GPU executions and iteratively cancels child subgraph trees outside mMutex.
+        static void cancelActiveHandles(
+            const eastl::vector<eastl::shared_ptr<GpuGraphExecution>> &gpus,
+            eastl::vector<eastl::shared_ptr<TaskExecutionState>> children) noexcept;
         /// Cancels this state locally under mMutex and collects direct active GPU groups and child subgraphs.
         void cancelSingleNode(
             eastl::vector<eastl::shared_ptr<GpuGraphExecution>> &outGpus,
@@ -167,10 +166,23 @@ namespace GVM::Core::Private
         void wakeCpuBudgetWaiters() noexcept;
         /// Drains and dispatches states waiting on shared GPU resource hazards outside locks.
         void wakeGpuBudgetWaiters() noexcept;
+        /// Returns true if any active GPU launch group has nodeIndex among its DAG descendants.
+        bool hasActiveGpuDescendantLocked(uint32_t nodeIndex) const noexcept;
         /// Returns true if any unsubmitted or in-flight parent GPU fragment reaches nodeIndex.
         bool hasUnfinishedGpuAncestorLocked(uint32_t nodeIndex) const;
         /// Builds an isolated plan, allocates stable slots, and makes dependency-free jobs ready.
         void prepare(eastl::function<TaskGraphOutput()> builder) noexcept;
+        /// Claims the next GPU launch group and/or ready CPU node batch under mMutex; clears mDispatching when idle.
+        bool claimDispatchStepLocked(
+            uint32_t *outIndices,
+            bool *outClaimsGpuBuild,
+            size_t &outCount,
+            PreparedGpuLaunchGroup &outPreparedGroup,
+            bool &outLaunchGroup);
+        /// Claims up to batchLimit ready CPU node indices under mMutex while enforcing the shared in-flight budget.
+        size_t claimReadyNodesLocked(uint32_t *outIndices, bool *outClaimsGpuBuild, size_t batchLimit, bool &outRetryImmediately);
+        /// Schedules a claimed batch of ready node evaluations onto the runtime executor.
+        void scheduleClaimedNodes(const uint32_t *indices, const bool *claimsGpuBuild, size_t count) noexcept;
         /// Publishes ready jobs up to the admission budget and launches non-conflicting GPU launch groups.
         void dispatchReady() noexcept;
         /// Executes an accepted node outside locks, capturing all user exceptions.
@@ -179,27 +191,30 @@ namespace GVM::Core::Private
         void finish(
             uint32_t index,
             eastl::any value,
-            std::exception_ptr failure,
             bool deferred = false,
             bool completedGpuBuild = false) noexcept;
         /// Collects non-conflicting pending GPU fragments into an active launch group under mMutex.
         bool tryCollectGpuLaunchGroupLocked(PreparedGpuLaunchGroup &outLaunchGroup, bool eagerReadbackOnly);
-        /// Reports whether strict DAG reachability from sourceNode to targetNode holds using precomputed bitsets.
-        bool isStrictDescendantBitsetLocked(uint32_t sourceNode, uint32_t targetNode) const noexcept;
-        /// Unions strict DAG descendants of rootNode into targetBits using precomputed bitsets.
-        void mergeDescendantBitsetLocked(uint32_t rootNode, eastl::fixed_vector<uint64_t, 8, true> &targetBits) const noexcept;
-        /// Marks all DAG descendants reachable from rootNode in mSuccessors when bitset precomputation is bypassed.
-        void markDescendantsLocked(uint32_t rootNode, eastl::vector<bool> &visited) const;
-        /// Marks all DAG ancestors reaching rootNode in mTasks[i].predecessors when bitset precomputation is bypassed.
-        void markAncestorsLocked(uint32_t rootNode, eastl::vector<bool> &visited) const;
+        /// Propagates external submission waits from selected fragments to their DAG descendants in the same launch group.
+        void propagateExternalWaitsLocked(
+            eastl::vector<RenderNodeFragment> &fragments,
+            const eastl::fixed_vector<uint32_t, 32, true> &nodeIndices) const;
+        /// Marks DAG nodes reachable from rootNode: strict descendants when forward is true, or rootNode and ancestors otherwise.
+        void markGraphReachableLocked(uint32_t rootNode, bool forward, eastl::vector<uint8_t> &visited) const;
+        /// Records the first non-success status and diagnostic while mMutex is held.
+        void recordFailureLocked(ExecutionStatus status, const char *diagnostic) noexcept;
+        /// Publishes terminal state when terminal is true, or resumes ready work dispatch otherwise.
+        void completeOrDispatch(bool terminal) noexcept;
         /// Compiles and launches one collected GPU launch group outside mMutex.
         void beginGpu(PreparedGpuLaunchGroup launchGroup) noexcept;
-        /// Makes one completed readback ready for the same bounded dispatch path as ordinary CPU work.
+        /// Makes one completed readback ready and offloads continuation dispatch onto the runtime executor.
         void gpuValueReady(uint32_t index) noexcept;
+        /// Runs the offloaded readback continuation on an executor worker and decrements the pending continuation count.
+        void dispatchGpuValueReady() noexcept;
         /// Schedules launch group accounting after GPU completion or failure.
-        void gpuFinished(uint64_t launchGroupId, std::exception_ptr failure) noexcept;
+        void gpuFinished(uint64_t launchGroupId, ExecutionStatus status, const char *diagnostic) noexcept;
         /// Finalizes launch group accounting after an active GPU launch group drains and unlocks dependent groups.
-        void finishGpu(uint64_t launchGroupId, std::exception_ptr failure) noexcept;
+        void finishGpu(uint64_t launchGroupId, ExecutionStatus status, const char *diagnostic) noexcept;
         /// Publishes one completed value with the execution lock held.
         void publishLocked(uint32_t index, eastl::any value);
         /// Records a scheduling failure for a job that the executor did not accept.
@@ -222,28 +237,22 @@ namespace GVM::Core::Private
         mutable std::condition_variable mCompleted;
         ExecutionStatus mStatus = ExecutionStatus::Pending;
         ExecutionStatus mStopStatus = ExecutionStatus::Pending;
-        std::exception_ptr mFailure;
         const char *mDiagnostic = "";
         eastl::vector<TaskDefinition> mTasks;
         eastl::vector<eastl::vector<uint32_t>> mSuccessors;
-        eastl::vector<uint64_t> mDescendantBits;
-        size_t mReachabilityWords = 0;
         eastl::vector<uint32_t> mPending;
         eastl::vector<uint32_t> mReady;
         eastl::vector<uint32_t> mBlockedTaskSubgraphs;
         TaskResults mResults;
         eastl::vector<PendingGpuFragment> mPendingGpuFragments;
-        mutable eastl::vector<eastl::shared_ptr<GraphResourceAllocation>> mAllocations;
         eastl::vector<eastl::function<eastl::any()>> mGpuResolvers;
         eastl::vector<bool> mGpuValuesReady;
         eastl::vector<ActiveGpuLaunchGroup> mActiveGpuLaunchGroups;
         eastl::vector<ActiveChildExecution> mActiveChildExecutions;
         uint64_t mNextGpuLaunchGroupId = 1;
         uint64_t mNextChildExecutionId = 1;
-        mutable eastl::any mFinalResult;
+        eastl::any mFinalResult;
         eastl::function<eastl::any(const eastl::any &)> mResolveOutput;
-        eastl::function<eastl::vector<const void *>(const eastl::any &)> mOutputResources;
-        eastl::vector<const void *> mExportedResources;
         uint32_t mOutput = 0;
         uint32_t mInFlight = 0;
         uint32_t mBuildingGpuInFlight = 0;
@@ -252,10 +261,9 @@ namespace GVM::Core::Private
         size_t mReadyCursor = 0;
         bool mPrepared = false;
         bool mDispatching = false;
+        bool mGpuValueReadyDispatchScheduled = false;
         bool mQueuedInCpuSlotWaiters = false;
         bool mQueuedInGpuHazardWaiters = false;
         bool mTerminalPublished = false;
-        bool mHasExportedResources = false;
-        mutable bool mExportedResourcesClaimed = false;
     };
 }

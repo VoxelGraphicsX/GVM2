@@ -125,7 +125,6 @@ namespace UGLC::CodeGen::UGLIR
         Binary,
         Unary,
         Conditional,
-        Load,
         Store,
     };
 
@@ -379,13 +378,21 @@ namespace UGLC::CodeGen::UGLIR
         uint32_t column = 0;
     };
 
+    /** Describes conservative depth-output constraints for fragment depth attachments. */
+    enum class DepthWritePattern : uint8_t
+    {
+        Any,
+        Less,
+        Greater,
+    };
+
     /** Stores one field in a structured UGLIR type while preserving declaration order. */
     struct TypeField
     {
         std::string name;
         std::string type;
-        std::string semantic;
         BuiltinSemanticKind semanticKind = BuiltinSemanticKind::None;
+        DepthWritePattern depthWritePattern = DepthWritePattern::Any;
         uint32_t semanticIndex = 0;
         uint32_t location = 0;
         uint32_t offset = 0;
@@ -410,7 +417,6 @@ namespace UGLC::CodeGen::UGLIR
         TextureFormat textureFormat = TextureFormat::Unknown;
         bool isMultisampled = false;
         TypeRole role = TypeRole::Value;
-        bool isImplementationOnly = false;
         std::vector<TypeField> fields;
         SourceLocation sourceLocation;
     };
@@ -454,6 +460,9 @@ namespace UGLC::CodeGen::UGLIR
         std::vector<Statement> children;
         std::vector<Statement> elseChildren;
         std::vector<SwitchCase> switchCases;
+        uint32_t forInitCount = 0;
+        bool forHasCondition = false;
+        bool forHasIncrement = false;
         SourceLocation sourceLocation;
     };
 
@@ -462,7 +471,6 @@ namespace UGLC::CodeGen::UGLIR
     {
         std::string name;
         std::string type;
-        std::string semantic;
         BuiltinSemanticKind semanticKind = BuiltinSemanticKind::None;
         uint32_t semanticIndex = 0;
         ParameterPassingMode passingMode = ParameterPassingMode::Value;
@@ -491,12 +499,20 @@ namespace UGLC::CodeGen::UGLIR
     {
         std::string name;
         std::string type;
-        std::string semantic;
         BuiltinSemanticKind semanticKind = BuiltinSemanticKind::None;
+        DepthWritePattern depthWritePattern = DepthWritePattern::Any;
         uint32_t semanticIndex = 0;
         uint32_t location = 0;
         uint32_t index = 0;
         SourceLocation sourceLocation;
+    };
+
+    /** Identifies how a reflected shader resource is bound at the pipeline ABI boundary. */
+    enum class ResourceBackingKind : uint8_t
+    {
+        BindGroup,
+        ArgumentRoot,
+        InputAttachment,
     };
 
     /** Stores one backend-neutral resource binding entry for runtime reflection. */
@@ -504,6 +520,9 @@ namespace UGLC::CodeGen::UGLIR
     {
         std::string name;
         ResourceKind kind = ResourceKind::Unknown;
+        ResourceBackingKind backing = ResourceBackingKind::BindGroup;
+        /** For RenderSetView-owned sub-resources in Args mode, stores the owning RenderSetView parameter path. */
+        std::string ownerParamPath;
         uint32_t bindGroupIndex = 0;
         uint32_t bindingIndex = 0;
         AccessMode accessMode = AccessMode::Read;
@@ -531,6 +550,21 @@ namespace UGLC::CodeGen::UGLIR
         }
     };
 
+    /** Returns true when a reflected resource is backed by the per-invocation Args root rather than a bind group or subpass attachment. */
+    inline bool isArgumentBackedResource(const ResourceBinding &resource) noexcept
+    {
+        return resource.backing == ResourceBackingKind::ArgumentRoot || !resource.argumentType.empty();
+    }
+
+    /** Returns true when an Args-backed TextureComponent is encoded as a 16-byte bindless-handle storage buffer (ptr + len). */
+    inline bool isBindlessTextureHandleBufferResource(const ResourceBinding &resource) noexcept
+    {
+        return isArgumentBackedResource(resource) &&
+               resource.kind == ResourceKind::Texture &&
+               resource.resourceRole == ResourceRole::TextureValue &&
+               resource.arrayCount > 1u;
+    }
+
     /** Maps one ordinary Args leaf to fixed 32-bit scalar words, independently of CPU object padding. */
     struct ArgumentValueBinding
     {
@@ -551,6 +585,7 @@ namespace UGLC::CodeGen::UGLIR
     struct ArgumentLayout
     {
         bool enabled = false;
+        bool usesBindlessResourceTable = false;
         uint32_t byteSize = 0;
         uint32_t valueByteSize = 0;
         std::vector<ArgumentValueBinding> values;

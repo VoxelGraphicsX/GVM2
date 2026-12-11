@@ -1,16 +1,43 @@
 import test from 'node:test';
-import { getTestRegistry } from './test-registry.mjs';
+import { getTestRegistry, getTestSelection } from './test-registry.mjs';
 import assert from 'node:assert/strict';
-import { inspectGoogleTestReport, inspectReadbackReport, requiredUglirTargets, validateUglirSelection } from './execution-contract.mjs';
+import {
+  detectSanitizerDiagnostics,
+  inspectGoogleTestReport,
+  inspectReadbackReport,
+  requiredUglirTargets,
+  validateUglirSelection
+} from './execution-contract.mjs';
 
-test('UGLIR is required independently of the optional Legacy build', () => {
+test('UGLIR is required as the sole shader pipeline', () => {
   const registry = requiredUglirTargets.map(target => ({ target, group: 'uglir' }));
   assert.doesNotThrow(() => validateUglirSelection(false, registry, registry, true));
-  assert.throws(() => validateUglirSelection(true, registry, registry, true), /not registered.*legacy/);
   assert.throws(() => validateUglirSelection(false, registry.slice(1), registry, true), /not registered/);
   assert.throws(() => validateUglirSelection(false, registry, registry.slice(1), true), /omits required/);
   assert.throws(() => validateUglirSelection(false, registry, [], true), /no executable/);
   assert.throws(() => validateUglirSelection(false, [...registry, registry[0]], registry), /duplicate/);
+});
+
+test('real test registry has unique targets and covers all required UGLIR targets for all and uglir groups', () => {
+  const registry = getTestRegistry('/source', '/build', { backend: 'metal' });
+  const allSelection = getTestSelection(registry, 'all');
+  const uglirSelection = getTestSelection(registry, 'uglir');
+  assert.doesNotThrow(() => validateUglirSelection(false, registry, allSelection, true));
+  assert.doesNotThrow(() => validateUglirSelection(false, registry, uglirSelection, true));
+});
+
+test('sanitizer diagnostics are detected reliably and clean logs pass', () => {
+  assert.equal(detectSanitizerDiagnostics('[  PASSED  ] 12 tests.\n').detected, false);
+  for (const sample of [
+    '==1234==ERROR: AddressSanitizer: heap-use-after-free on address 0x10',
+    'WARNING: ThreadSanitizer: data race (pid=1234)',
+    'GVM/GVMRHI/GVMRHI.hpp:42:9: runtime error: signed integer overflow',
+    'SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior foo.cpp:10:5'
+  ]) {
+    const result = detectSanitizerDiagnostics(sample);
+    assert.equal(result.detected, true, sample);
+    assert.equal(result.matches.length, 1, sample);
+  }
 });
 
 test('missing, empty and incomplete GoogleTest reports cannot pass', () => {

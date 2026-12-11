@@ -4,17 +4,23 @@
 
 namespace GVM::RHI::Private
 {
-    /** Backend-created compute shader module for the shared multi-region copy kernel. */
-    struct BufferCopyMultipleRegionShader
+    /** Backend shader descriptor and entry point for the shared arbitrary-byte multi-region copy kernel. */
+    struct BufferCopyMultipleRegionShaderSource
     {
-        ShaderModule module;
+        const ShaderModuleDescriptor *moduleDescriptor = nullptr;
         const char *entryPoint = nullptr;
     };
 
-    /**
-     * Backend-resolved inputs of one copyBufferToBufferMultipleRegion call. Usage flags and the CPU view
-     * come from the backend because BufferImpl does not expose them publicly.
-     */
+    /** Device-retained shader, layouts, and compute pipeline for copyBufferToBufferMultipleRegion. */
+    struct BufferCopyMultipleRegionResources
+    {
+        ShaderModule shaderModule = {};
+        BindGroupLayout bindGroupLayout = {};
+        PipelineLayout pipelineLayout = {};
+        ComputePipeline pipeline = {};
+    };
+
+    /** Backend-resolved inputs of one copyBufferToBufferMultipleRegion call. */
     struct BufferCopyMultipleRegionInputs
     {
         Buffer source;
@@ -23,46 +29,34 @@ namespace GVM::RHI::Private
         BufferUsageFlags sourceUsage = 0;
         BufferUsageFlags destinationUsage = 0;
         BufferUsageFlags regionsUsage = 0;
-        const BufferCopyRegion *cpuRegions = nullptr;
         uint32_t regionCount = 0;
     };
 
+    /** Verifies buffer preconditions for one multi-region buffer copy without iterating regions on the CPU. */
+    void validateBufferCopyMultipleRegion(const BufferCopyMultipleRegionInputs &inputs);
+
     /**
-     * Copies BufferCopyRegion lists through a compute kernel using only public RHI objects, so every
-     * backend shares one implementation.
+     * Builds the immutable shader module, layouts, and compute pipeline retained by a backend device so
+     * DeviceObjectCache::releaseUnreferenced never evicts the hot multi-region copy pipeline across frames.
+     */
+    BufferCopyMultipleRegionResources createBufferCopyMultipleRegionResources(
+        DeviceImpl &device,
+        const BufferCopyMultipleRegionShaderSource &shaderSource);
+
+    /**
+     * Encodes a validated BufferCopyRegion list onto encoder using the device-retained pipeline resources.
      *
      * Shader contract:
-     * - Bind group 0 has three bindings: binding 0 the source as a read-only storage buffer, binding 1 the
-     *   destination as a read-write storage buffer, and binding 2 the regions as a read-only storage buffer.
+     * - Bind group 0 has three bindings: binding 0 source (ReadOnly Storage), binding 1 destination
+     *   (ReadWrite Storage), binding 2 regions (ReadOnly Storage).
      * - Each region occupies three uint32 values: srcOffset, dstOffset, and size, all in bytes.
-     * - The workgroup size is 64x1x1. The workgroup index is the region index and the workgroup's threads
-     *   copy that region's 4-byte words cooperatively.
+     * - Workgroup size is 64x1x1, 1 workgroup per region; interior aligned 4-byte words copy at full
+     *   bandwidth while partial head/tail bytes update atomically so disjoint regions sharing a word never race.
+     * - Overwrites the encoder's active compute pipeline and bind group 0.
      */
-    class BufferCopyMultipleRegionExecutor
-    {
-    public:
-        /**
-         * Builds the bind group layout, pipeline layout, and compute pipeline for the shared kernel.
-         * The shader module must implement the contract documented on this class.
-         */
-        void init(DeviceImpl &device, const BufferCopyMultipleRegionShader &shader);
-
-        /** Validates one call on the CPU; call it before obtaining the encoder so a rejected call leaves no queue state behind. */
-        void validate(const BufferCopyMultipleRegionInputs &inputs) const;
-
-        /**
-         * Records one bind group and dispatch per chunk of at most 65472 regions into the encoder; the
-         * inputs must already have passed validate(). Chunking keeps every dispatch below the guaranteed
-         * 65535-workgroup limit, and 65472 * 12 bytes stays a multiple of 256 so every chunk range
-         * satisfies the maximum minStorageBufferOffsetAlignment.
-         */
-        void encode(ComputePassEncoderImpl &encoder, const BufferCopyMultipleRegionInputs &inputs);
-
-    private:
-        DeviceImpl *mDevice = nullptr;
-        BufferCopyMultipleRegionShader mShader = {};
-        ComputePipeline mPipeline;
-        BindGroupLayout mBindGroupLayout;
-        PipelineLayout mPipelineLayout;
-    };
+    void encodeBufferCopyMultipleRegion(
+        DeviceImpl &device,
+        ComputePassEncoderImpl &encoder,
+        const BufferCopyMultipleRegionResources &resources,
+        const BufferCopyMultipleRegionInputs &inputs);
 } // namespace GVM::RHI::Private

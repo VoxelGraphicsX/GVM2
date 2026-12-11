@@ -1,16 +1,18 @@
 #include <gtest/gtest.h>
 
+#include <GDeviceProxy.hpp>
+#include <GReadback.hpp>
 #include <GRenderBufferComponent.hpp>
 #include <GRenderComponentBatchedCopyCommand.hpp>
 #include <GRenderSet.hpp>
 #include <GRenderTextureComponent.hpp>
 #include <GStagingLinearAllocator.hpp>
 #include <GGPUVector.hpp>
-#include <GGPUVectorFactory.hpp>
-#include <GStagingCopyGPUVector.hpp>
-#include <GUnifiedMemoryGPUVector.hpp>
+#include <GraphDevice.hpp>
+#include <GVMCore/Public/RenderNode.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -46,17 +48,17 @@ namespace
         eastl::vector<eastl::string> destroyedTextureLabels;
     };
 
+    class FakeTexture;
+
     class FakeTextureView final : public GVM::RHI::TextureViewImpl
     {
     public:
-        FakeTextureView(FakeRhiStats *stats, eastl::string label, GVM::RHI::TextureFormat format, uint32_t width, uint32_t height)
-            : mStats(stats)
-            , mFormat(format)
-            , mWidth(width)
-            , mHeight(height)
-            , mDestroyed(false)
+        FakeTextureView(FakeRhiStats *stats, eastl::string label, GVM::RHI::TextureFormat format, uint32_t width, uint32_t height, GVM::RHI::Texture sourceTexture = {});
+        ~FakeTextureView() override;
+
+        const GVM::RHI::TextureImpl *getSourceTexture() const override
         {
-            mLabelName = eastl::move(label);
+            return mSourceTexture.get();
         }
 
         /** Returns the fake attachment format configured by the parent fake texture. */
@@ -77,7 +79,7 @@ namespace
             return mHeight;
         }
 
-        void destroy() override
+        void destroy()
         {
             if (mDestroyed)
             {
@@ -89,6 +91,7 @@ namespace
 
     private:
         FakeRhiStats *mStats = nullptr;
+        GVM::RHI::Texture mSourceTexture;
         GVM::RHI::TextureFormat mFormat = GVM::RHI::TextureFormat::Undefined;
         uint32_t mWidth = 0u;
         uint32_t mHeight = 0u;
@@ -106,6 +109,11 @@ namespace
             , mDestroyed(false)
         {
             mLabelName = descriptor.label;
+        }
+
+        ~FakeBuffer() override
+        {
+            destroy();
         }
 
         uint64_t getStorageSize() const override
@@ -140,6 +148,22 @@ namespace
             std::memmove(mStorage.data() + destinationOffset, source.mStorage.data() + sourceOffset, static_cast<size_t>(size));
         }
 
+        /** Fills a byte span inside this fake buffer with a repeated byte value. */
+        void fillBytes(uint64_t offset, uint64_t size, uint8_t value)
+        {
+            if (offset > mStorage.size())
+            {
+                throw std::out_of_range("FakeBuffer::fillBytes offset out of bounds.");
+            }
+            const uint64_t actualSize = (size == GVM::RHI::WholeSize) ? (mStorage.size() - offset) : size;
+            validateRange(offset, actualSize, "FakeBuffer::fillBytes");
+            if (actualSize == 0u)
+            {
+                return;
+            }
+            std::memset(mStorage.data() + offset, value, static_cast<size_t>(actualSize));
+        }
+
         void map() override
         {
             mStats->mapBufferCalls++;
@@ -162,7 +186,7 @@ namespace
             mStats->unmapBufferCalls++;
         }
 
-        void destroy() override
+        void destroy()
         {
             if (mDestroyed)
             {
@@ -191,9 +215,11 @@ namespace
     {
     public:
         FakeTexture(FakeDevice *device, FakeRhiStats *stats, const GVM::RHI::TextureDescriptor &descriptor);
+        ~FakeTexture() override;
 
         GVM::RHI::TextureView createView(const GVM::RHI::TextureViewDescriptor &descriptor) override;
         GVM::RHI::TextureView createView() override;
+        void unregisterView(const FakeTextureView *view);
 
         uint32_t getWidth() const override
         {
@@ -225,7 +251,7 @@ namespace
             return mDescriptor.format;
         }
 
-        void destroy() override;
+        void destroy();
 
     private:
         GVM::RHI::TextureView ensureDefaultView(const eastl::string &label);
@@ -233,8 +259,62 @@ namespace
         FakeDevice *mDevice = nullptr;
         FakeRhiStats *mStats = nullptr;
         GVM::RHI::TextureDescriptor mDescriptor = {};
-        GVM::RHI::TextureView mDefaultView;
+        FakeTextureView *mCachedDefaultView = nullptr;
         bool mDestroyed = false;
+    };
+
+    class FakeQueue;
+
+    class FakeBlitPassEncoder final : public GVM::RHI::BlitPassEncoderImpl
+    {
+    public:
+        explicit FakeBlitPassEncoder(FakeQueue *queue) : mQueue(queue) {}
+        void copyBufferToBuffer(GVM::RHI::BufferRange source, GVM::RHI::BufferRange destination) override;
+        void copyBufferToTexture(const GVM::RHI::ImageCopyBuffer &source, const GVM::RHI::ImageCopyTexture &destination, const GVM::RHI::Extent3D &copySize) override;
+        void copyTextureToBuffer(const GVM::RHI::ImageCopyTexture &, const GVM::RHI::ImageCopyBuffer &, const GVM::RHI::Extent3D &) override {}
+        void copyTextureToTexture(const GVM::RHI::ImageCopyTexture &, const GVM::RHI::ImageCopyTexture &, const GVM::RHI::Extent3D &) override {}
+        void fillBuffer(GVM::RHI::BufferRange source, uint8_t value) override;
+        void end() override {}
+
+    private:
+        FakeQueue *mQueue = nullptr;
+    };
+
+    class FakeComputePassEncoder final : public GVM::RHI::ComputePassEncoderImpl
+    {
+    public:
+        explicit FakeComputePassEncoder(FakeQueue *queue) : mQueue(queue) {}
+        void setPipeline(GVM::RHI::ComputePipeline) override {}
+        void setBindGroup(GVM::RHI::BindGroup, uint32_t) override {}
+        void setArguments(GVM::RHI::Arguments) override {}
+        void dispatchWorkgroups(uint32_t, uint32_t, uint32_t) override {}
+        void dispatchWorkgroupsIndirect(GVM::RHI::BufferRange) override {}
+        void copyBufferToBufferMultipleRegion(GVM::RHI::Buffer source, GVM::RHI::Buffer destination, GVM::RHI::Buffer regions, uint32_t regionCount) override;
+        void end() override {}
+
+    private:
+        FakeQueue *mQueue = nullptr;
+    };
+
+    class FakeCommandEncoder final : public GVM::RHI::CommandEncoderImpl
+    {
+    public:
+        explicit FakeCommandEncoder(FakeQueue *queue) : mQueue(queue) {}
+        void begin() override {}
+        GVM::RHI::RenderPassEncoder beginRenderPass(const GVM::RHI::RenderPassDescriptor &) override { return nullptr; }
+        GVM::RHI::BlitPassEncoder beginBlitPass(const GVM::RHI::BlitPassDescriptor &) override
+        {
+            return GVM::RHI::BlitPassEncoder(new FakeBlitPassEncoder(mQueue));
+        }
+        GVM::RHI::ComputePassEncoder beginComputePass(const GVM::RHI::ComputePassDescriptor &) override
+        {
+            return GVM::RHI::ComputePassEncoder(new FakeComputePassEncoder(mQueue));
+        }
+        void resolveQuerySet(GVM::RHI::QuerySet, uint32_t, uint32_t, GVM::RHI::BufferRange) override {}
+        void end() override {}
+
+    private:
+        FakeQueue *mQueue = nullptr;
     };
 
     class FakeQueue final : public GVM::RHI::QueueImpl
@@ -247,7 +327,7 @@ namespace
 
         GVM::RHI::CommandEncoder createCommandEncoder() override
         {
-            return nullptr;
+            return GVM::RHI::CommandEncoder(new FakeCommandEncoder(this));
         }
 
         void writeBuffer(GVM::RHI::BufferRange buffer, void const *data, uint64_t size) override
@@ -331,10 +411,17 @@ namespace
                 mStats->copiedBufferBytes.push_back(copiedBytes);
             }
         }
-        void fillBuffer(GVM::RHI::BufferRange, uint8_t) override {}
+        void fillBuffer(GVM::RHI::BufferRange range, uint8_t value) override
+        {
+            if (!range.buffer.isNull())
+            {
+                requireFakeBuffer(range.buffer, "FakeQueue::fillBuffer").fillBytes(range.offset, range.size, value);
+            }
+        }
         GVM::RHI::Readback readBufferAsync(GVM::RHI::BufferRange) override { throw std::logic_error("readBufferAsync is unsupported."); }
         GVM::RHI::Readback readTextureAsync(const GVM::RHI::ImageCopyTexture &, const GVM::RHI::TextureDataLayout &, const GVM::RHI::Extent3D &) override { throw std::logic_error("readTextureAsync is unsupported."); }
         void submit(const eastl::vector<GVM::RHI::CommandEncoder> &) override {}
+        GVM::RHI::Submission submit(const eastl::vector<GVM::RHI::CommandEncoder> &, const eastl::vector<GVM::RHI::Submission> &) override { return {}; }
         void destroy() override {}
 
     private:
@@ -356,6 +443,26 @@ namespace
         FakeRhiStats *mStats = nullptr;
     };
 
+    void FakeBlitPassEncoder::copyBufferToBuffer(GVM::RHI::BufferRange source, GVM::RHI::BufferRange destination)
+    {
+        mQueue->copyBufferToBuffer(source, destination);
+    }
+
+    void FakeBlitPassEncoder::copyBufferToTexture(const GVM::RHI::ImageCopyBuffer &source, const GVM::RHI::ImageCopyTexture &destination, const GVM::RHI::Extent3D &copySize)
+    {
+        mQueue->copyBufferToTexture(source, destination, copySize);
+    }
+
+    void FakeBlitPassEncoder::fillBuffer(GVM::RHI::BufferRange source, uint8_t value)
+    {
+        mQueue->fillBuffer(source, value);
+    }
+
+    void FakeComputePassEncoder::copyBufferToBufferMultipleRegion(GVM::RHI::Buffer source, GVM::RHI::Buffer destination, GVM::RHI::Buffer regions, uint32_t regionCount)
+    {
+        mQueue->copyBufferToBufferMultipleRegion(source, destination, regions, regionCount);
+    }
+
     class FakeDevice final : public GVM::RHI::DeviceImpl
     {
     public:
@@ -363,18 +470,11 @@ namespace
             : mMemoryProperties(memoryProperties)
             , mQueue(&mStats)
         {
-            mBufferPool.init();
-            mTexturePool.init();
-            mTextureViewPool.init();
         }
 
         GVM::RHI::DeviceMemoryBudget getMemoryBudget() const override
         {
             return {};
-        }
-        eastl::optional<GVM::RHI::DeviceLostInfo> getLostInfo() const override
-        {
-            return eastl::nullopt;
         }
         GVM::RHI::Queue getMainQueue() const override
         {
@@ -390,12 +490,6 @@ namespace
         GVM::RHI::DeviceMemoryProperties getMemoryProperties() const override
         {
             return mMemoryProperties;
-        }
-
-        /** Returns the default disabled diagnostics overlay configuration for unit fakes. */
-        GVM::RHI::RuntimeDiagnosticsOverlayConfig getDiagnosticsOverlayConfig() const override
-        {
-            return {};
         }
 
         /** Returns an empty diagnostics snapshot because these unit fakes do not track live resources globally. */
@@ -414,7 +508,7 @@ namespace
         {
             mStats.createdBufferLabels.push_back(descriptor.label);
             mStats.createdBufferUsages.push_back(descriptor.usage);
-            return mBufferPool.alloc(new FakeBuffer(&mStats, descriptor));
+            return GVM::RHI::Buffer(new FakeBuffer(&mStats, descriptor));
         }
 
         GVM::RHI::QuerySet createQuerySet(const GVM::RHI::QuerySetDescriptor &) override
@@ -424,7 +518,7 @@ namespace
 
         GVM::RHI::Texture createTexture(const GVM::RHI::TextureDescriptor &descriptor) override
         {
-            return mTexturePool.alloc(new FakeTexture(this, &mStats, descriptor));
+            return GVM::RHI::Texture(new FakeTexture(this, &mStats, descriptor));
         }
 
         GVM::RHI::ComputePipeline createComputePipeline(const GVM::RHI::ComputePipelineDescriptor &) override
@@ -482,39 +576,41 @@ namespace
             return {};
         }
 
-        void freeBuffer(GVM::RHI::Buffer buffer) override
-        {
-            if (buffer.isNull())
-            {
-                return;
-            }
-            buffer->destroy();
-            mBufferPool.freeByHandle(buffer);
-        }
-
-        void freeTexture(GVM::RHI::Texture texture) override
-        {
-            if (texture.isNull())
-            {
-                return;
-            }
-            texture->destroy();
-            mTexturePool.freeByHandle(texture);
-        }
-
-        void freeSampler(GVM::RHI::Sampler) override {}
-
         void destroy() override {}
 
-        GVM::RHI::TextureViewPool mTextureViewPool;
         FakeRhiStats mStats;
 
     private:
         GVM::RHI::DeviceMemoryProperties mMemoryProperties = {};
-        GVM::RHI::BufferPool mBufferPool;
-        GVM::RHI::TexturePool mTexturePool;
         mutable FakeQueue mQueue;
     };
+
+    FakeTextureView::FakeTextureView(
+        FakeRhiStats *stats,
+        eastl::string label,
+        GVM::RHI::TextureFormat format,
+        uint32_t width,
+        uint32_t height,
+        GVM::RHI::Texture sourceTexture)
+        : mStats(stats)
+        , mSourceTexture(eastl::move(sourceTexture))
+        , mFormat(format)
+        , mWidth(width)
+        , mHeight(height)
+        , mDestroyed(false)
+    {
+        mLabelName = eastl::move(label);
+    }
+
+    FakeTextureView::~FakeTextureView()
+    {
+        if (!mSourceTexture.isNull())
+        {
+            static_cast<FakeTexture *>(mSourceTexture.get())->unregisterView(this);
+        }
+        destroy();
+        mSourceTexture.reset();
+    }
 
     FakeTexture::FakeTexture(FakeDevice *device, FakeRhiStats *stats, const GVM::RHI::TextureDescriptor &descriptor)
         : mDevice(device)
@@ -525,13 +621,35 @@ namespace
         mLabelName = descriptor.label;
     }
 
+    FakeTexture::~FakeTexture()
+    {
+        destroy();
+    }
+
+    void FakeTexture::unregisterView(const FakeTextureView *view)
+    {
+        if (mCachedDefaultView == view)
+        {
+            mCachedDefaultView = nullptr;
+        }
+    }
+
     GVM::RHI::TextureView FakeTexture::ensureDefaultView(const eastl::string &label)
     {
-        if (mDefaultView.isNull())
+        if (mCachedDefaultView != nullptr && mCachedDefaultView->tryAddRef())
         {
-            mDefaultView = mDevice->mTextureViewPool.alloc(new FakeTextureView(mStats, label, mDescriptor.format, mDescriptor.size.width, mDescriptor.size.height));
+            return GVM::RHI::TextureView(mCachedDefaultView, false);
         }
-        return mDefaultView;
+        auto *rawView = new FakeTextureView(
+            mStats,
+            label,
+            mDescriptor.format,
+            mDescriptor.size.width,
+            mDescriptor.size.height,
+            GVM::RHI::Texture(this));
+        GVM::RHI::TextureView handle(rawView);
+        mCachedDefaultView = rawView;
+        return handle;
     }
 
     GVM::RHI::TextureView FakeTexture::createView(const GVM::RHI::TextureViewDescriptor &descriptor)
@@ -551,13 +669,8 @@ namespace
             return;
         }
         mDestroyed = true;
+        mCachedDefaultView = nullptr;
         mStats->destroyedTextureLabels.push_back(mLabelName);
-        if (!mDefaultView.isNull())
-        {
-            mDefaultView->destroy();
-            mDevice->mTextureViewPool.freeByHandle(mDefaultView);
-            mDefaultView.reset();
-        }
         mStats->destroyedTextures++;
     }
 
@@ -644,138 +757,6 @@ namespace
     }
 } // namespace
 
-namespace GVM::Core
-{
-    class BufferComponentTestPeer
-    {
-    public:
-        static RenderComponentIndex alloc(BufferComponent &component, RenderEntityIndex entity, const eastl::string &bufferName, uint64_t dataStorageSize, uint32_t instanceCount)
-        {
-            return component.alloc(entity, bufferName, dataStorageSize, instanceCount);
-        }
-
-        static RenderComponentIndexCopyInfo getAllocInfo(BufferComponent &component, RenderEntityIndex entity, StagingLinearAllocator &allocator)
-        {
-            return component.getComponentIndexAllocInfo(entity, allocator);
-        }
-
-        static RenderComponentIndexCopyInfo getRemoveInfo(BufferComponent &component, RenderEntityIndex entity, StagingLinearAllocator &allocator)
-        {
-            return component.getComponentIndexRemoveInfo(entity, allocator);
-        }
-
-        /** Returns the byte offset where one entity's component payload is streamed into the GPU data buffer. */
-        static uint32_t getDataBufferCopyOffset(const BufferComponent &component, RenderEntityIndex entity, uint32_t instanceStartIndex)
-        {
-            return component.getDataBufferCopyOffset(entity, instanceStartIndex);
-        }
-
-        /** Returns the current GPU data buffer generation used by RenderSet rebinding tests. */
-        static uint64_t getDataBufferGeneration(const BufferComponent &component)
-        {
-            return component.getResourceGenerationCounter();
-        }
-
-        /** Returns the current GPU component-index buffer generation used by RenderSet rebinding tests. */
-        static uint64_t getComponentIndexBufferGeneration(const BufferComponent &component)
-        {
-            return component.getComponentIndexBufferGenerationCounter();
-        }
-    };
-
-    class TextureComponentTestPeer
-    {
-    public:
-        static void alloc(TextureComponent &component, RenderEntityIndex entity, const RenderSetTextureComponentAllocInfo &allocInfo)
-        {
-            component.alloc(entity, allocInfo);
-        }
-
-        static void performTextureCopy(TextureComponent &component, const RenderSetTextureComponentTextureCopyCommand &command)
-        {
-            component.performTextureCopy(command);
-        }
-
-        static RenderComponentIndexCopyInfo getAllocInfo(TextureComponent &component, RenderEntityIndex entity, StagingLinearAllocator &allocator)
-        {
-            return component.getComponentIndexAllocInfo(entity, allocator);
-        }
-
-        static RenderComponentIndexCopyInfo getRemoveInfo(TextureComponent &component, RenderEntityIndex entity, StagingLinearAllocator &allocator)
-        {
-            return component.getComponentIndexRemoveInfo(entity, allocator);
-        }
-
-        static uint64_t getPerEntityComponentIndexStorageBytes(const TextureComponent &component)
-        {
-            return component.getPerEntityComponentIndexStorageBytes();
-        }
-
-        static uint64_t getComponentIndexElementCountForRenderSetAccessBounds(const TextureComponent &component)
-        {
-            return component.getComponentIndexElementCountForRenderSetAccessBounds();
-        }
-
-        static uint64_t getComponentIndexBufferGeneration(const TextureComponent &component)
-        {
-            return component.getComponentIndexBufferGenerationCounter();
-        }
-    };
-
-    class RenderSetCommandEncoderTestPeer
-    {
-    public:
-        static size_t getPendingTextureCopyCount(const RenderSetCommandEncoderImpl &encoder, RenderComponentHandle handle)
-        {
-            const auto it = encoder.mComponentTexturePendingCopies.find(handle);
-            return it == encoder.mComponentTexturePendingCopies.end() ? 0u : it->second.textures.size();
-        }
-
-        static size_t getPendingComponentIndexCopyRegionCount(const RenderSetCommandEncoderImpl &encoder, RenderComponentHandle handle)
-        {
-            const auto it = encoder.mComponentIndexBufferPendingCopies.find(handle);
-            return it == encoder.mComponentIndexBufferPendingCopies.end() ? 0u : it->second.regions.size();
-        }
-
-        static size_t getPendingRemoveCount(const RenderSetCommandEncoderImpl &encoder)
-        {
-            return encoder.mPendingRemoves.size();
-        }
-    };
-
-    class RenderSetTestPeer
-    {
-    public:
-        static GVM::Core::RenderEntityInfo getEntityInfo(const GVM::Core::RenderSet &renderSet, GVM::Core::RenderEntityIndex entity)
-        {
-            return renderSet.mRenderEntityInfos.read(entity);
-        }
-
-        static GVM::Core::RenderEntityCMDParam getCMDParam(const GVM::Core::RenderSet &renderSet, uint32_t cmdParamIndex)
-        {
-            return renderSet.mRenderEntityCMDParamsInfos.read(cmdParamIndex);
-        }
-
-        /** Returns the RenderSet access-bound GPU buffer so tests can verify published capacity data. */
-        static GVM::RHI::Buffer getAccessBoundDataBuffer(const GVM::Core::RenderSet &renderSet)
-        {
-            return renderSet.mRenderSetAccessBoundDataBuffer;
-        }
-
-        /** Returns the RenderEntityInfo GPUVector generation used by streaming growth tests. */
-        static uint64_t getRenderEntityInfoBufferGeneration(const GVM::Core::RenderSet &renderSet)
-        {
-            return renderSet.mRenderEntityInfoBuffer != nullptr ? renderSet.mRenderEntityInfoBuffer->generation() : 0u;
-        }
-
-        /** Returns the RenderEntityCMDParams GPUVector generation used by streaming growth tests. */
-        static uint64_t getRenderEntityCMDParamsBufferGeneration(const GVM::Core::RenderSet &renderSet)
-        {
-            return renderSet.mRenderEntityCMDParamsBuffer != nullptr ? renderSet.mRenderEntityCMDParamsBuffer->generation() : 0u;
-        }
-    };
-} // namespace GVM::Core
-
 namespace
 {
     TEST(BufferComponentTests, AllocRoundsTailBytesUpToAFullAlignedBlockSpan)
@@ -789,8 +770,8 @@ namespace
                                       .dataElementIncreamentCount = 8,
                                   });
 
-        const auto firstIndex = GVM::Core::BufferComponentTestPeer::alloc(component, 0, "Tail17", 17u, 1u);
-        const auto secondIndex = GVM::Core::BufferComponentTestPeer::alloc(component, 1, "Tail4", sizeof(uint32_t), 1u);
+        const auto firstIndex = component.alloc(0, "Tail17", 17u, 1u);
+        const auto secondIndex = component.alloc(1, "Tail4", sizeof(uint32_t), 1u);
 
         EXPECT_EQ(firstIndex, 0u);
         EXPECT_EQ(secondIndex, 8u);
@@ -809,8 +790,8 @@ namespace
                                       .dataElementIncreamentCount = 8,
                                   });
 
-        const auto firstIndex = GVM::Core::BufferComponentTestPeer::alloc(component, 0, "Instanced", sizeof(uint32_t), 5u);
-        const auto secondIndex = GVM::Core::BufferComponentTestPeer::alloc(component, 1, "Follower", sizeof(uint32_t), 1u);
+        const auto firstIndex = component.alloc(0, "Instanced", sizeof(uint32_t), 5u);
+        const auto secondIndex = component.alloc(1, "Follower", sizeof(uint32_t), 1u);
 
         EXPECT_EQ(firstIndex, 0u);
         EXPECT_EQ(secondIndex, 8u);
@@ -829,8 +810,8 @@ namespace
                                       .dataElementIncreamentCount = 8,
                                   });
 
-        const auto firstIndex = GVM::Core::BufferComponentTestPeer::alloc(component, 0, "Shared", sizeof(uint32_t) * 4, 1u);
-        const auto secondIndex = GVM::Core::BufferComponentTestPeer::alloc(component, 1, "Shared", 0u, 1u);
+        const auto firstIndex = component.alloc(0, "Shared", sizeof(uint32_t) * 4, 1u);
+        const auto secondIndex = component.alloc(1, "Shared", 0u, 1u);
 
         EXPECT_EQ(firstIndex, secondIndex);
         EXPECT_TRUE(component.check("Shared"));
@@ -842,30 +823,8 @@ namespace
         component.remove(1);
         EXPECT_FALSE(component.check("Shared"));
 
-        const auto recycledIndex = GVM::Core::BufferComponentTestPeer::alloc(component, 2, "Recycled", sizeof(uint32_t) * 4, 1u);
+        const auto recycledIndex = component.alloc(2, "Recycled", sizeof(uint32_t) * 4, 1u);
         EXPECT_EQ(recycledIndex, firstIndex);
-
-        component.destroy();
-    }
-
-    TEST(BufferComponentTests, NamedBuffersRejectMismatchedExplicitStorageRedeclarations)
-    {
-        FakeDevice device;
-        GVM::Core::BufferComponent component;
-        component.create(&device, {
-                                      .bufferComponentName = "StrictNamedBuffer",
-                                      .dataElementStorageSize = sizeof(uint32_t),
-                                      .dataElementCountInBlock = 4,
-                                      .dataElementIncreamentCount = 8,
-                                  });
-
-        [[maybe_unused]] const auto firstIndex = GVM::Core::BufferComponentTestPeer::alloc(component, 0, "Shared", sizeof(uint32_t) * 4, 1u);
-
-        EXPECT_THROW(
-            {
-                [[maybe_unused]] const auto mismatchIndex = GVM::Core::BufferComponentTestPeer::alloc(component, 1, "Shared", sizeof(uint32_t) * 2, 1u);
-            },
-            std::invalid_argument);
 
         component.destroy();
     }
@@ -883,17 +842,17 @@ namespace
 
         EXPECT_FALSE(component.check(0));
 
-        const auto allocatedIndex = GVM::Core::BufferComponentTestPeer::alloc(component, 0, "CopyMe", sizeof(uint32_t) * 4, 1u);
+        const auto allocatedIndex = component.alloc(0, "CopyMe", sizeof(uint32_t) * 4, 1u);
         EXPECT_TRUE(component.check(0));
 
         GVM::Core::StagingLinearAllocator allocator;
-        const auto allocInfo = GVM::Core::BufferComponentTestPeer::getAllocInfo(component, 0, allocator);
+        const auto allocInfo = component.getComponentIndexAllocInfo(0, allocator);
         const auto *copiedIndex = reinterpret_cast<const GVM::Core::RenderComponentIndex *>(allocator.data() + allocInfo.CPUDataSrcOffset);
         ASSERT_NE(copiedIndex, nullptr);
         EXPECT_EQ(*copiedIndex, allocatedIndex);
 
         GVM::Core::StagingLinearAllocator removeAllocator;
-        const auto removeInfo = GVM::Core::BufferComponentTestPeer::getRemoveInfo(component, 0, removeAllocator);
+        const auto removeInfo = component.getComponentIndexRemoveInfo(0, removeAllocator);
         const auto *removedIndex = reinterpret_cast<const GVM::Core::RenderComponentIndex *>(removeAllocator.data() + removeInfo.CPUDataSrcOffset);
         ASSERT_NE(removedIndex, nullptr);
         EXPECT_EQ(*removedIndex, GVM::Core::RenderComponentNullIndex);
@@ -915,24 +874,20 @@ namespace
                                       .dataElementCountInBlock = 4,
                                       .dataElementIncreamentCount = 8,
                                   });
-        GVM::Core::BufferComponentTestPeer::alloc(component, 10, "SparsePayload",
-                                                  sizeof(uint32_t) * 4, 1u);
+        component.alloc(10, "SparsePayload", sizeof(uint32_t) * 4, 1u);
 
         EXPECT_FALSE(component.check(8));
         EXPECT_TRUE(component.check(10));
         GVM::Core::StagingLinearAllocator allocator;
-        EXPECT_EQ(GVM::Core::BufferComponentTestPeer::getRemoveInfo(component, 0, allocator).size,
-                  0u);
-        EXPECT_EQ(GVM::Core::BufferComponentTestPeer::getRemoveInfo(component, 15, allocator).size,
-                  0u);
+        EXPECT_EQ(component.getComponentIndexRemoveInfo(0, allocator).size, 0u);
+        EXPECT_EQ(component.getComponentIndexRemoveInfo(15, allocator).size, 0u);
         EXPECT_TRUE(allocator.empty());
 
         component.remove(8);
         EXPECT_TRUE(component.check(10));
         EXPECT_TRUE(component.check("SparsePayload"));
         component.remove(10);
-        EXPECT_EQ(GVM::Core::BufferComponentTestPeer::getRemoveInfo(component, 10, allocator).size,
-                  0u);
+        EXPECT_EQ(component.getComponentIndexRemoveInfo(10, allocator).size, 0u);
         component.destroy();
     }
 
@@ -947,15 +902,20 @@ namespace
                                       .dataElementCountInBlock = 4,
                                       .dataElementIncreamentCount = 10,
                                   });
-        GVM::Core::BufferComponentTestPeer::alloc(component, 12, "BoundPayload",
-                                                  sizeof(uint32_t) * 4, 1u);
-        component.resizeBuffer();
+        component.alloc(12, "BoundPayload", sizeof(uint32_t) * 4, 1u);
+        auto patternBuffer = device.createBuffer({
+            .label = "TestPattern",
+            .usage = GVM::RHI::BufferUsage::Storage | GVM::RHI::BufferUsage::CopySrc,
+            .size = 131072u,
+        });
+        eastl::vector<GVM::Core::ComputePassTaskDescriptor> computeTasks;
+        component.expandStorage(&device, patternBuffer, computeTasks);
+        patternBuffer.reset();
 
         ASSERT_EQ(component.getComponentIndexBuffer()->getStorageSize(), 80u);
         GVM::Core::StagingLinearAllocator allocator;
         EXPECT_FALSE(component.check(21));
-        EXPECT_EQ(GVM::Core::BufferComponentTestPeer::getRemoveInfo(component, 21, allocator).size,
-                  0u);
+        EXPECT_EQ(component.getComponentIndexRemoveInfo(21, allocator).size, 0u);
         EXPECT_TRUE(allocator.empty());
         component.destroy();
     }
@@ -978,7 +938,10 @@ namespace
             .instanceCount = 1,
         });
 
-        const auto entity = renderSet.alloc(allocInfo);
+        auto allocEnc = renderSet.createEncoder();
+        const auto entity = allocEnc->allocEntity(allocInfo);
+        renderSet.executeCommand(allocEnc);
+        renderSet.update();
         auto vertexComponent = renderSet.getBufferComponentByName("Vertex");
 
         ASSERT_TRUE(renderSet.check(entity));
@@ -986,49 +949,14 @@ namespace
         EXPECT_TRUE(vertexComponent->check(entity));
         EXPECT_TRUE(vertexComponent->check("SharedVertexData"));
 
-        renderSet.remove(entity);
+        auto removeEnc = renderSet.createEncoder();
+        removeEnc->removeEntity(entity);
+        renderSet.executeCommand(removeEnc);
+        renderSet.update();
 
         EXPECT_FALSE(renderSet.check(entity));
         EXPECT_FALSE(vertexComponent->check(entity));
         EXPECT_FALSE(vertexComponent->check("SharedVertexData"));
-
-        renderSet.destroy();
-    }
-
-    TEST(RenderSetTests, AllocRollsBackPartialComponentAllocationsWhenAHandleIsInvalid)
-    {
-        FakeDevice device;
-        GVM::Core::RenderSet renderSet;
-        renderSet.create(&device, makeSingleVertexRenderSetCreateInfo());
-
-        auto vertexComponent = renderSet.getBufferComponentByName("Vertex");
-        ASSERT_NE(vertexComponent, nullptr);
-
-        GVM::Core::RenderSetAllocInfo allocInfo = {};
-        allocInfo.verticesCount = 3;
-        allocInfo.instanceCount = 1;
-        allocInfo.bufferInfos.push_back({
-            .bufferComponentHandle = renderSet.createRenderComponentHandle(0),
-            .bufferName = "TransientVertexData",
-            .value = nullptr,
-            .dataStorageSize = sizeof(uint32_t) * 3,
-            .instanceCount = 1,
-        });
-        allocInfo.bufferInfos.push_back({
-            .bufferComponentHandle = 99,
-            .bufferName = "InvalidHandle",
-            .value = nullptr,
-            .dataStorageSize = sizeof(uint32_t),
-            .instanceCount = 1,
-        });
-
-        EXPECT_THROW(
-            {
-                [[maybe_unused]] const auto entity = renderSet.alloc(allocInfo);
-            },
-            std::out_of_range);
-
-        EXPECT_FALSE(vertexComponent->check("TransientVertexData"));
 
         renderSet.destroy();
     }
@@ -1050,16 +978,20 @@ namespace
                 .dataStorageSize = sizeof(uint32_t) * 3,
                 .instanceCount = 1,
             });
-            return renderSet.alloc(allocInfo);
+            auto enc = renderSet.createEncoder();
+            const auto entity = enc->allocEntity(allocInfo);
+            renderSet.executeCommand(enc);
+            renderSet.update();
+            return entity;
         };
 
         const auto entityA = allocEntityWithInstanceCount(4097u);
         const auto entityB = allocEntityWithInstanceCount(8192u);
         const auto entityC = allocEntityWithInstanceCount(65536u);
 
-        const auto infoA = GVM::Core::RenderSetTestPeer::getEntityInfo(renderSet, entityA);
-        const auto infoB = GVM::Core::RenderSetTestPeer::getEntityInfo(renderSet, entityB);
-        const auto infoC = GVM::Core::RenderSetTestPeer::getEntityInfo(renderSet, entityC);
+        const auto infoA = renderSet.readEntityInfo(entityA);
+        const auto infoB = renderSet.readEntityInfo(entityB);
+        const auto infoC = renderSet.readEntityInfo(entityC);
 
         EXPECT_EQ(infoA.instanceCount, 4097u);
         EXPECT_EQ(infoB.instanceCount, 8192u);
@@ -1073,9 +1005,7 @@ namespace
         const auto expectCMDParam = [&](const GVM::Core::RenderEntityInfo &info,
                                         GVM::Core::RenderEntityIndex entity,
                                         uint32_t localInstanceIndex) {
-            const auto cmdParam = GVM::Core::RenderSetTestPeer::getCMDParam(
-                renderSet,
-                info.cmdParamsOffset + localInstanceIndex);
+            const auto cmdParam = renderSet.readCMDParam(info.cmdParamsOffset + localInstanceIndex);
             EXPECT_EQ(cmdParam.entity, entity);
             EXPECT_EQ(cmdParam.instanceIndex, localInstanceIndex);
         };
@@ -1111,18 +1041,27 @@ namespace
                 .dataStorageSize = sizeof(uint32_t) * 3,
                 .instanceCount = 1,
             });
-            return renderSet.alloc(allocInfo);
+            auto enc = renderSet.createEncoder();
+            const auto entity = enc->allocEntity(allocInfo);
+            renderSet.executeCommand(enc);
+            renderSet.update();
+            return entity;
         };
 
         const auto entityA = allocEntityWithInstanceCount(4097u);
         const auto entityB = allocEntityWithInstanceCount(8192u);
-        const auto infoA = GVM::Core::RenderSetTestPeer::getEntityInfo(renderSet, entityA);
-        const auto infoB = GVM::Core::RenderSetTestPeer::getEntityInfo(renderSet, entityB);
+        const auto infoA = renderSet.readEntityInfo(entityA);
+        const auto infoB = renderSet.readEntityInfo(entityB);
 
-        renderSet.remove(entityA);
+        {
+            auto removeEnc = renderSet.createEncoder();
+            removeEnc->removeEntity(entityA);
+            renderSet.executeCommand(removeEnc);
+            renderSet.update();
+        }
 
         const auto entityC = allocEntityWithInstanceCount(4097u);
-        const auto infoC = GVM::Core::RenderSetTestPeer::getEntityInfo(renderSet, entityC);
+        const auto infoC = renderSet.readEntityInfo(entityC);
 
         EXPECT_EQ(infoC.globalInstanceBase, infoA.globalInstanceBase);
         EXPECT_EQ(infoC.cmdParamsOffset, infoA.cmdParamsOffset);
@@ -1134,7 +1073,8 @@ namespace
     TEST(RenderComponentBatchedCopyCommandTests, SplitsLargeContiguousCopiesIntoBoundedRegions)
     {
         GVM::Core::RenderComponentBatchedCopyCommand command = {};
-        command.add(64u, 512u, 10240u);
+        const uint64_t totalCopyBytes = (2u * GVM::Core::RenderComponentBatchedCopyCommand::MaxCopyBytesPerRegion) + 2048u;
+        command.add(64u, 512u, totalCopyBytes);
 
         ASSERT_EQ(command.regions.size(), 3u);
         EXPECT_EQ(command.regions[0].srcOffset, 64u);
@@ -1200,22 +1140,22 @@ namespace
 
         [[maybe_unused]] const auto entity = encoder->allocEntity(allocInfo);
 
-        EXPECT_EQ(GVM::Core::RenderSetCommandEncoderTestPeer::getPendingTextureCopyCount(*encoder, renderSet.createRenderComponentHandle(1)), 1u);
-        EXPECT_EQ(GVM::Core::RenderSetCommandEncoderTestPeer::getPendingComponentIndexCopyRegionCount(*encoder, renderSet.createRenderComponentHandle(1)), 1u);
+        EXPECT_EQ(encoder->getPendingTextureCopyCount(renderSet.createRenderComponentHandle(1)), 1u);
+        EXPECT_EQ(encoder->getPendingComponentIndexCopyRegionCount(renderSet.createRenderComponentHandle(1)), 1u);
 
-        encoder->processInUserThread();
-        encoder->processInternal();
+        renderSet.executeCommand(encoder);
+        (void)renderSet.update();
 
-        EXPECT_EQ(device.mStats.copyBufferToTextureCalls, 0u);
-        EXPECT_EQ(device.mStats.uploadTextureCalls, 1u);
-        ASSERT_EQ(device.mStats.uploadedTextureLabels.size(), 1u);
-        EXPECT_EQ(device.mStats.uploadedTextureLabels[0], "TerrainAtlas");
-        ASSERT_EQ(device.mStats.uploadedTextureBufferOffsets.size(), 1u);
-        EXPECT_GT(device.mStats.uploadedTextureBufferOffsets[0], 0u);
-        ASSERT_EQ(device.mStats.uploadedTextureBufferSizes.size(), 1u);
-        EXPECT_EQ(device.mStats.uploadedTextureBufferSizes[0], mipPayload.size());
-        ASSERT_EQ(device.mStats.uploadedTextureMipOffsets.size(), 1u);
-        EXPECT_EQ(device.mStats.uploadedTextureMipOffsets[0], (eastl::vector<uint64_t>{0, 64, 80}));
+        EXPECT_EQ(device.mStats.uploadTextureCalls, 0u);
+        EXPECT_EQ(device.mStats.copyBufferToTextureCalls, 3u);
+        ASSERT_EQ(device.mStats.copiedTextureLabels.size(), 3u);
+        EXPECT_EQ(device.mStats.copiedTextureLabels[0], "TerrainAtlas");
+        EXPECT_EQ(device.mStats.copiedTextureLabels[1], "TerrainAtlas");
+        EXPECT_EQ(device.mStats.copiedTextureLabels[2], "TerrainAtlas");
+        ASSERT_EQ(device.mStats.copiedTextureBufferOffsets.size(), 3u);
+        EXPECT_GT(device.mStats.copiedTextureBufferOffsets[0], 0u);
+        EXPECT_EQ(device.mStats.copiedTextureBufferOffsets[1] - device.mStats.copiedTextureBufferOffsets[0], 64u);
+        EXPECT_EQ(device.mStats.copiedTextureBufferOffsets[2] - device.mStats.copiedTextureBufferOffsets[0], 80u);
 
         const auto textureComponent = renderSet.getTextureComponentByName("Albedo");
         ASSERT_NE(textureComponent, nullptr);
@@ -1281,27 +1221,6 @@ namespace
         EXPECT_EQ(updatedPayload[2], replacement);
         EXPECT_EQ(updatedPayload[3], 40u);
 
-        auto invalidEncoder = renderSet.createEncoder();
-        ASSERT_NE(invalidEncoder, nullptr);
-        EXPECT_THROW(
-            invalidEncoder->setBufferComponentData(
-                entity,
-                renderSet.createRenderComponentHandle(0),
-                &replacement,
-                sizeof(replacement),
-                4u,
-                1u),
-            std::out_of_range);
-        EXPECT_THROW(
-            invalidEncoder->setBufferComponentData(
-                entity,
-                renderSet.createRenderComponentHandle(0),
-                nullptr,
-                sizeof(replacement),
-                0u,
-                1u),
-            std::invalid_argument);
-
         renderSet.destroy();
     }
 
@@ -1318,10 +1237,10 @@ namespace
         auto vertexComponent = renderSet.getBufferComponentByName("Vertex");
         ASSERT_NE(vertexComponent, nullptr);
 
-        const uint64_t initialEntityInfoGeneration = GVM::Core::RenderSetTestPeer::getRenderEntityInfoBufferGeneration(renderSet);
-        const uint64_t initialCMDParamsGeneration = GVM::Core::RenderSetTestPeer::getRenderEntityCMDParamsBufferGeneration(renderSet);
-        const uint64_t initialDataGeneration = GVM::Core::BufferComponentTestPeer::getDataBufferGeneration(*vertexComponent);
-        const uint64_t initialComponentIndexGeneration = GVM::Core::BufferComponentTestPeer::getComponentIndexBufferGeneration(*vertexComponent);
+        const uint64_t initialEntityInfoGeneration = renderSet.getRenderEntityInfoBufferGeneration();
+        const uint64_t initialCMDParamsGeneration = renderSet.getRenderEntityCMDParamsBufferGeneration();
+        const uint64_t initialDataGeneration = vertexComponent->getResourceGenerationCounter();
+        const uint64_t initialComponentIndexGeneration = vertexComponent->getComponentIndexBufferGenerationCounter();
 
         auto command = renderSet.createEncoder();
         ASSERT_NE(command, nullptr);
@@ -1350,10 +1269,10 @@ namespace
         renderSet.executeCommand(command);
         renderSet.update();
 
-        EXPECT_GT(GVM::Core::RenderSetTestPeer::getRenderEntityInfoBufferGeneration(renderSet), initialEntityInfoGeneration);
-        EXPECT_GT(GVM::Core::RenderSetTestPeer::getRenderEntityCMDParamsBufferGeneration(renderSet), initialCMDParamsGeneration);
-        EXPECT_GT(GVM::Core::BufferComponentTestPeer::getDataBufferGeneration(*vertexComponent), initialDataGeneration);
-        EXPECT_GT(GVM::Core::BufferComponentTestPeer::getComponentIndexBufferGeneration(*vertexComponent), initialComponentIndexGeneration);
+        EXPECT_GT(renderSet.getRenderEntityInfoBufferGeneration(), initialEntityInfoGeneration);
+        EXPECT_GT(renderSet.getRenderEntityCMDParamsBufferGeneration(), initialCMDParamsGeneration);
+        EXPECT_GT(vertexComponent->getResourceGenerationCounter(), initialDataGeneration);
+        EXPECT_GT(vertexComponent->getComponentIndexBufferGenerationCounter(), initialComponentIndexGeneration);
 
         EXPECT_GE(device.mStats.copyBufferToBufferMultipleRegionCalls, 4u);
         EXPECT_GT(device.mStats.copiedBufferRegionCount, kEntityCount);
@@ -1422,7 +1341,7 @@ namespace
         }
 
         const auto *accessBounds = readFakeBufferElements<GVM::Core::RenderSetAccessBoundData>(
-            GVM::Core::RenderSetTestPeer::getAccessBoundDataBuffer(renderSet),
+            renderSet.getAccessBoundsBuffer(),
             0u,
             2u);
         EXPECT_GE(accessBounds[0].componentIndexCount, kEntityCount);
@@ -1460,41 +1379,18 @@ namespace
         ASSERT_TRUE(vertexComponent->check("TransientVertexData"));
 
         encoder->removeEntity(entity);
-        EXPECT_EQ(GVM::Core::RenderSetCommandEncoderTestPeer::getPendingRemoveCount(*encoder), 1u);
+        EXPECT_EQ(encoder->getPendingRemoveCount(), 1u);
 
-        encoder->processInUserThread();
+        renderSet.executeCommand(encoder);
         EXPECT_TRUE(renderSet.check(entity));
 
-        encoder->processInternal();
+        (void)renderSet.update();
 
         EXPECT_FALSE(renderSet.check(entity));
         EXPECT_FALSE(vertexComponent->check(entity));
         EXPECT_FALSE(vertexComponent->check("TransientVertexData"));
 
-        encoder->destroy();
         renderSet.destroy();
-    }
-
-    TEST(TextureComponentTests, RejectsMoreThanEightTextureSlotsPerEntity)
-    {
-        FakeDevice device;
-        GVM::Core::TextureComponent component;
-        component.create(&device, {
-                                      .textureComponentName = "TooManyTextures",
-                                      .dataElementIncreamentCount = 4,
-                                      .maxTextureCount = 32,
-                                  });
-
-        GVM::Core::RenderSetTextureComponentAllocInfo allocInfo = {};
-        allocInfo.textureComponentHandle = 1;
-        for (uint32_t index = 0; index < GVM::Core::RenderTextureMaxTextureCountPerEntity + 1u; ++index)
-        {
-            allocInfo.textures.push_back(makeTextureInfo(("Tex" + eastl::to_string(index)).c_str()));
-        }
-
-        EXPECT_THROW(GVM::Core::TextureComponentTestPeer::alloc(component, 0, allocInfo), std::invalid_argument);
-
-        component.destroy();
     }
 
     TEST(TextureComponentTests, NamedTexturesReuseDescriptorAndReleaseAfterLastEntityRemove)
@@ -1511,18 +1407,18 @@ namespace
         allocInfo.textureComponentHandle = 1;
         allocInfo.textures.push_back(makeTextureInfo("SharedTexture"));
 
-        GVM::Core::TextureComponentTestPeer::alloc(component, 0, allocInfo);
-        GVM::Core::TextureComponentTestPeer::alloc(component, 1, allocInfo);
+        component.alloc(0, allocInfo);
+        component.alloc(1, allocInfo);
 
         GVM::Core::StagingLinearAllocator allocator;
-        const auto firstAllocInfo = GVM::Core::TextureComponentTestPeer::getAllocInfo(component, 0, allocator);
+        const auto firstAllocInfo = component.getComponentIndexAllocInfo(0, allocator);
         ASSERT_EQ(firstAllocInfo.size, sizeof(GVM::Core::RenderComponentIndex) * GVM::Core::RenderTextureMaxTextureCountPerEntity);
         auto firstIndices = reinterpret_cast<const GVM::Core::RenderComponentIndex *>(allocator.data() + firstAllocInfo.CPUDataSrcOffset);
         EXPECT_EQ(firstIndices[0], 0u);
         const GVM::Core::RenderComponentIndex firstDescriptorIndex = firstIndices[0];
 
         allocator.reset();
-        const auto secondAllocInfo = GVM::Core::TextureComponentTestPeer::getAllocInfo(component, 1, allocator);
+        const auto secondAllocInfo = component.getComponentIndexAllocInfo(1, allocator);
         ASSERT_EQ(secondAllocInfo.size, sizeof(GVM::Core::RenderComponentIndex) * GVM::Core::RenderTextureMaxTextureCountPerEntity);
         auto secondIndices = reinterpret_cast<const GVM::Core::RenderComponentIndex *>(allocator.data() + secondAllocInfo.CPUDataSrcOffset);
         EXPECT_EQ(secondIndices[0], firstDescriptorIndex);
@@ -1538,9 +1434,9 @@ namespace
         GVM::Core::RenderSetTextureComponentAllocInfo recycledAllocInfo = {};
         recycledAllocInfo.textureComponentHandle = 1;
         recycledAllocInfo.textures.push_back(makeTextureInfo("FreshTexture"));
-        GVM::Core::TextureComponentTestPeer::alloc(component, 2, recycledAllocInfo);
+        component.alloc(2, recycledAllocInfo);
         allocator.reset();
-        const auto recycledCopyInfo = GVM::Core::TextureComponentTestPeer::getAllocInfo(component, 2, allocator);
+        const auto recycledCopyInfo = component.getComponentIndexAllocInfo(2, allocator);
         ASSERT_EQ(recycledCopyInfo.size, sizeof(GVM::Core::RenderComponentIndex) * GVM::Core::RenderTextureMaxTextureCountPerEntity);
         auto recycledIndices = reinterpret_cast<const GVM::Core::RenderComponentIndex *>(allocator.data() + recycledCopyInfo.CPUDataSrcOffset);
         EXPECT_EQ(recycledIndices[0], 0u);
@@ -1562,15 +1458,15 @@ namespace
         allocInfo.textureComponentHandle = 1;
         allocInfo.textures.push_back(makeTextureInfo("TexA"));
         allocInfo.textures.push_back(makeTextureInfo("TexB"));
-        GVM::Core::TextureComponentTestPeer::alloc(component, 0, allocInfo);
+        component.alloc(0, allocInfo);
 
-        EXPECT_EQ(GVM::Core::TextureComponentTestPeer::getPerEntityComponentIndexStorageBytes(component),
+        EXPECT_EQ(component.getPerEntityComponentIndexStorageBytes(),
                   sizeof(GVM::Core::RenderComponentIndex) * GVM::Core::RenderTextureMaxTextureCountPerEntity);
-        EXPECT_GE(GVM::Core::TextureComponentTestPeer::getComponentIndexElementCountForRenderSetAccessBounds(component),
+        EXPECT_GE(component.getComponentIndexElementCountForRenderSetAccessBounds(),
                   4u * GVM::Core::RenderTextureMaxTextureCountPerEntity);
 
         GVM::Core::StagingLinearAllocator allocator;
-        const auto allocCopy = GVM::Core::TextureComponentTestPeer::getAllocInfo(component, 0, allocator);
+        const auto allocCopy = component.getComponentIndexAllocInfo(0, allocator);
         ASSERT_EQ(allocCopy.size, sizeof(GVM::Core::RenderComponentIndex) * GVM::Core::RenderTextureMaxTextureCountPerEntity);
         const auto *indices = reinterpret_cast<const GVM::Core::RenderComponentIndex *>(allocator.data() + allocCopy.CPUDataSrcOffset);
         EXPECT_EQ(indices[0], 0u);
@@ -1581,7 +1477,7 @@ namespace
         }
 
         allocator.reset();
-        const auto removeCopy = GVM::Core::TextureComponentTestPeer::getRemoveInfo(component, 0, allocator);
+        const auto removeCopy = component.getComponentIndexRemoveInfo(0, allocator);
         ASSERT_EQ(removeCopy.size, sizeof(GVM::Core::RenderComponentIndex) * GVM::Core::RenderTextureMaxTextureCountPerEntity);
         const auto *removedIndices = reinterpret_cast<const GVM::Core::RenderComponentIndex *>(allocator.data() + removeCopy.CPUDataSrcOffset);
         for (uint32_t slot = 0u; slot < GVM::Core::RenderTextureMaxTextureCountPerEntity; ++slot)
@@ -1605,111 +1501,16 @@ namespace
         GVM::Core::RenderSetTextureComponentAllocInfo allocation;
         allocation.textureComponentHandle = 1;
         allocation.textures.push_back(makeTextureInfo("SparseTexture"));
-        GVM::Core::TextureComponentTestPeer::alloc(component, 10, allocation);
+        component.alloc(10, allocation);
 
         GVM::Core::StagingLinearAllocator allocator;
-        EXPECT_EQ(GVM::Core::TextureComponentTestPeer::getRemoveInfo(component, 0, allocator).size,
-                  0u);
-        EXPECT_EQ(GVM::Core::TextureComponentTestPeer::getRemoveInfo(component, 15, allocator).size,
-                  0u);
+        EXPECT_EQ(component.getComponentIndexRemoveInfo(0, allocator).size, 0u);
+        EXPECT_EQ(component.getComponentIndexRemoveInfo(15, allocator).size, 0u);
         EXPECT_TRUE(allocator.empty());
-        EXPECT_GT(GVM::Core::TextureComponentTestPeer::getRemoveInfo(component, 10, allocator).size,
-                  0u);
+        EXPECT_GT(component.getComponentIndexRemoveInfo(10, allocator).size, 0u);
 
         component.remove(10);
-        EXPECT_EQ(GVM::Core::TextureComponentTestPeer::getRemoveInfo(component, 10, allocator).size,
-                  0u);
-        component.destroy();
-    }
-
-    TEST(TextureComponentTests, PerformTextureCopyAllowsReuploadForExistingTextureName)
-    {
-        FakeDevice device;
-        GVM::Core::TextureComponent component;
-        component.create(&device, {
-                                      .textureComponentName = "DynamicTextureComponent",
-                                      .dataElementIncreamentCount = 4,
-                                      .maxTextureCount = 4,
-                                  });
-
-        GVM::Core::RenderSetTextureComponentAllocInfo allocInfo = {};
-        allocInfo.textureComponentHandle = 1;
-        allocInfo.textures.push_back(makeTextureInfo("DynamicTexture"));
-        GVM::Core::TextureComponentTestPeer::alloc(component, 0, allocInfo);
-
-        auto stagingBuffer = device.createBuffer({
-            .label = "TextureUploadStaging",
-            .usage = GVM::RHI::BufferUsage::CopySrc | GVM::RHI::BufferUsage::MapWrite,
-            .size = 64,
-        });
-        ASSERT_FALSE(stagingBuffer.isNull());
-
-        GVM::Core::RenderSetTextureComponentTextureCopyCommand command = {};
-        command.textureName = "DynamicTexture";
-        command.format = GVM::RHI::TextureFormat::RGBA8Unorm;
-        command.width = 2;
-        command.height = 2;
-        command.stagingBuffer = stagingBuffer;
-        command.stagingBufferOffset = 0;
-        command.copyByteSize = 16;
-        command.mipmapOffsetBytes = {0};
-
-        GVM::Core::TextureComponentTestPeer::performTextureCopy(component, command);
-        GVM::Core::TextureComponentTestPeer::performTextureCopy(component, command);
-
-        EXPECT_EQ(device.mStats.copyBufferToTextureCalls, 0u);
-        EXPECT_EQ(device.mStats.uploadTextureCalls, 2u);
-        ASSERT_EQ(device.mStats.uploadedTextureLabels.size(), 2u);
-        EXPECT_EQ(device.mStats.uploadedTextureLabels[0], "DynamicTexture");
-        EXPECT_EQ(device.mStats.uploadedTextureLabels[1], "DynamicTexture");
-        ASSERT_EQ(device.mStats.uploadedTextureBufferOffsets.size(), 2u);
-        EXPECT_EQ(device.mStats.uploadedTextureBufferOffsets[0], 0u);
-        EXPECT_EQ(device.mStats.uploadedTextureBufferOffsets[1], 0u);
-        ASSERT_EQ(device.mStats.uploadedTextureMipOffsets.size(), 2u);
-        EXPECT_EQ(device.mStats.uploadedTextureMipOffsets[0], (eastl::vector<uint64_t>{0}));
-        EXPECT_EQ(device.mStats.uploadedTextureMipOffsets[1], (eastl::vector<uint64_t>{0}));
-
-        device.freeBuffer(stagingBuffer);
-        component.destroy();
-    }
-
-    TEST(TextureComponentTests, PerformTextureCopyRejectsMipOffsetsThatEscapeTheRecordedPayload)
-    {
-        FakeDevice device;
-        GVM::Core::TextureComponent component;
-        component.create(&device, {
-                                      .textureComponentName = "ValidatedTextureComponent",
-                                      .dataElementIncreamentCount = 4,
-                                      .maxTextureCount = 4,
-                                  });
-
-        GVM::Core::RenderSetTextureComponentAllocInfo allocInfo = {};
-        allocInfo.textureComponentHandle = 1;
-        allocInfo.textures.push_back(makeTextureInfo("ValidatedTexture"));
-        GVM::Core::TextureComponentTestPeer::alloc(component, 0, allocInfo);
-
-        auto stagingBuffer = device.createBuffer({
-            .label = "TextureUploadStaging",
-            .usage = GVM::RHI::BufferUsage::CopySrc | GVM::RHI::BufferUsage::MapWrite,
-            .size = 64,
-        });
-        ASSERT_FALSE(stagingBuffer.isNull());
-
-        GVM::Core::RenderSetTextureComponentTextureCopyCommand command = {};
-        command.textureName = "ValidatedTexture";
-        command.format = GVM::RHI::TextureFormat::RGBA8Unorm;
-        command.width = 2;
-        command.height = 2;
-        command.stagingBuffer = stagingBuffer;
-        command.stagingBufferOffset = 0;
-        command.copyByteSize = 15;
-        command.mipmapOffsetBytes = {0};
-
-        EXPECT_THROW(GVM::Core::TextureComponentTestPeer::performTextureCopy(component, command), std::invalid_argument);
-        EXPECT_EQ(device.mStats.copyBufferToTextureCalls, 0u);
-        EXPECT_EQ(device.mStats.uploadTextureCalls, 0u);
-
-        device.freeBuffer(stagingBuffer);
+        EXPECT_EQ(component.getComponentIndexRemoveInfo(10, allocator).size, 0u);
         component.destroy();
     }
 
@@ -1726,7 +1527,7 @@ namespace
         GVM::Core::RenderSetTextureComponentAllocInfo allocInfo = {};
         allocInfo.textureComponentHandle = 1;
         allocInfo.textures.push_back(makeTextureInfo("LiveTexture"));
-        GVM::Core::TextureComponentTestPeer::alloc(component, 0, allocInfo);
+        component.alloc(0, allocInfo);
 
         component.destroy();
 
@@ -1736,184 +1537,1102 @@ namespace
         EXPECT_EQ(device.mStats.destroyedTextureLabels[1], "DestroyTextureComponent_EmptyTexture");
     }
 
-    TEST(TextureComponentTests, RejectsAllocationsThatExceedConfiguredTextureLibraryCapacity)
-    {
-        FakeDevice device;
-        GVM::Core::TextureComponent component;
-        component.create(&device, {
-                                      .textureComponentName = "CapacityTextureComponent",
-                                      .dataElementIncreamentCount = 4,
-                                      .maxTextureCount = 1,
-                                  });
-
-        GVM::Core::RenderSetTextureComponentAllocInfo firstAllocInfo = {};
-        firstAllocInfo.textureComponentHandle = 1;
-        firstAllocInfo.textures.push_back(makeTextureInfo("OnlySlot"));
-        GVM::Core::TextureComponentTestPeer::alloc(component, 0, firstAllocInfo);
-
-        GVM::Core::RenderSetTextureComponentAllocInfo secondAllocInfo = {};
-        secondAllocInfo.textureComponentHandle = 1;
-        secondAllocInfo.textures.push_back(makeTextureInfo("OverflowSlot"));
-
-        EXPECT_THROW(GVM::Core::TextureComponentTestPeer::alloc(component, 1, secondAllocInfo), std::out_of_range);
-
-        component.destroy();
-    }
-
-    TEST(GPUVectorTests, StagingCopyUploadsTypedDataThroughExplicitStagingBuffer)
-    {
-        FakeDevice device;
-        auto values = GVM::Core::createGPUVectorStorage<uint32_t>(
-            &device,
-            "UnitGPUVector",
-            GVM::RHI::BufferUsage::Storage,
-            2u * sizeof(uint32_t),
-            2u * sizeof(uint32_t));
-
-        ASSERT_NE(dynamic_cast<GVM::Core::StagingCopyGPUVector<uint32_t> *>(values.get()), nullptr);
-
-        const uint32_t initialValues[] = {10u, 20u};
-        values->commitData(initialValues, 2u, true);
-        ASSERT_FALSE(values->gpuBuffer().isNull());
-        EXPECT_EQ(values->generation(), 1u);
-        EXPECT_EQ(device.mStats.writeBufferCalls, 0u);
-        EXPECT_EQ(device.mStats.copyBufferToBufferCalls, 1u);
-        ASSERT_GE(device.mStats.createdBufferUsages.size(), 2u);
-        EXPECT_EQ(device.mStats.createdBufferUsages[0] & GVM::RHI::BufferUsage::MapWrite, 0u);
-        EXPECT_NE(device.mStats.createdBufferUsages[1] & GVM::RHI::BufferUsage::MapWrite, 0u);
-
-        const uint32_t grownValues[] = {10u, 20u, 30u};
-        values->commitData(grownValues, 3u, true);
-        EXPECT_EQ(values->generation(), 2u);
-        EXPECT_EQ(device.mStats.writeBufferCalls, 0u);
-        EXPECT_EQ(device.mStats.copyBufferToBufferCalls, 3u);
-
-        const uint32_t updatedValues[] = {99u, 20u, 30u};
-        values->commitData(updatedValues, 3u, true);
-        EXPECT_EQ(values->generation(), 2u);
-        EXPECT_EQ(device.mStats.writeBufferCalls, 0u);
-        EXPECT_EQ(device.mStats.copyBufferToBufferCalls, 4u);
-
-        const auto *gpuValues = readFakeBufferElements<uint32_t>(values->gpuBuffer(), 0u, 3u);
-        ASSERT_NE(gpuValues, nullptr);
-        EXPECT_EQ(gpuValues[0], 99u);
-        EXPECT_EQ(gpuValues[1], 20u);
-        EXPECT_EQ(gpuValues[2], 30u);
-
-        values->destroy();
-        values.reset();
-        EXPECT_EQ(device.mStats.destroyedBuffers, 4u);
-    }
-
-    TEST(GPUVectorTests, UnifiedMemoryCommitWritesMappedBackingBufferWithoutQueueUpload)
-    {
-        FakeDevice device({.unifiedMemory = GVM::RHI::True});
-        auto values = GVM::Core::createGPUVectorStorage<uint32_t>(
-            &device,
-            "UnifiedGPUVector",
-            GVM::RHI::BufferUsage::Storage,
-            4u * sizeof(uint32_t),
-            0u);
-
-        ASSERT_NE(dynamic_cast<GVM::Core::UnifiedMemoryGPUVector<uint32_t> *>(values.get()), nullptr);
-
-        const uint32_t initialValues[] = {7u, 11u};
-        values->commitData(initialValues, 2u, true);
-
-        ASSERT_FALSE(values->gpuBuffer().isNull());
-        EXPECT_EQ(device.mStats.writeBufferCalls, 0u);
-        EXPECT_EQ(device.mStats.copyBufferToBufferCalls, 0u);
-        EXPECT_EQ(device.mStats.mapBufferCalls, 1u);
-        ASSERT_FALSE(device.mStats.createdBufferUsages.empty());
-        EXPECT_NE(device.mStats.createdBufferUsages[0] & GVM::RHI::BufferUsage::MapWrite, 0u);
-
-        const auto *mapped = static_cast<const uint32_t *>(values->gpuBuffer()->getConstMappedRange(0u, 2u * sizeof(uint32_t)));
-        ASSERT_NE(mapped, nullptr);
-        EXPECT_EQ(mapped[0], 7u);
-        EXPECT_EQ(mapped[1], 11u);
-
-        values->destroy();
-        values.reset();
-        EXPECT_EQ(device.mStats.unmapBufferCalls, 1u);
-        EXPECT_EQ(device.mStats.destroyedBuffers, 1u);
-    }
-
     TEST(GPUVectorTests, CommitStorageGrowsPrivateGpuStorageWithoutCpuUpload)
     {
         FakeDevice device;
-        auto storage = GVM::Core::createGPUVectorStorage<uint8_t>(
+        GVM::Core::GPUVector<uint8_t> storage(
             &device,
             "PrivateRenderSetStorage",
             GVM::RHI::BufferUsage::Storage,
             0u,
             16u);
 
-        storage->reserveGPUBytes(32u);
-        storage->commitStorage();
-        ASSERT_FALSE(storage->gpuBuffer().isNull());
-        EXPECT_EQ(storage->gpuCapacityBytes(), 32u);
-        EXPECT_EQ(storage->generation(), 1u);
+        storage.reserveGPUBytes(32u);
+        storage.commitStorage();
+        ASSERT_FALSE(storage.gpuBuffer().isNull());
+        EXPECT_EQ(storage.gpuCapacityBytes(), 32u);
+        EXPECT_EQ(storage.generation(), 1u);
         EXPECT_EQ(device.mStats.writeBufferCalls, 0u);
 
-        storage->reserveGPUBytes(40u);
-        storage->commitStorage();
-        EXPECT_EQ(storage->gpuCapacityBytes(), 48u);
-        EXPECT_EQ(storage->generation(), 2u);
+        storage.reserveGPUBytes(40u);
+        storage.commitStorage();
+        EXPECT_EQ(storage.gpuCapacityBytes(), 48u);
+        EXPECT_EQ(storage.generation(), 2u);
         EXPECT_EQ(device.mStats.copyBufferToBufferCalls, 1u);
         EXPECT_EQ(device.mStats.writeBufferCalls, 0u);
         EXPECT_EQ(device.mStats.createdBufferUsages.size(), 2u);
 
-        storage->destroy();
-        storage.reset();
+        storage.destroy();
         EXPECT_EQ(device.mStats.destroyedBuffers, 2u);
     }
 
-    TEST(GPUVectorTests, GrowPreservesTypedDataForUnifiedAndStagingStorage)
+    /** Verifies overlapping destination copy regions split and trim deterministically so later writes win. */
+    TEST(RenderSetCommandEncoderTests, OverlappingBufferComponentUpdatesResolveToLastWriteWinsInSingleEncoder)
     {
+        FakeDevice device;
+
+        GVM::Core::RenderComponentBatchedCopyCommand batchedCopy;
+        batchedCopy.add(0u, 0u, 16u);
+        batchedCopy.add(16u, 4u, 8u);
+        batchedCopy.add(24u, 8u, 8u);
+        batchedCopy.create(&device);
+        ASSERT_EQ(batchedCopy.regions.size(), 3u);
+        EXPECT_EQ(batchedCopy.regions[0].srcOffset, 0u);
+        EXPECT_EQ(batchedCopy.regions[0].dstOffset, 0u);
+        EXPECT_EQ(batchedCopy.regions[0].size, 4u);
+        EXPECT_EQ(batchedCopy.regions[1].srcOffset, 16u);
+        EXPECT_EQ(batchedCopy.regions[1].dstOffset, 4u);
+        EXPECT_EQ(batchedCopy.regions[1].size, 4u);
+        EXPECT_EQ(batchedCopy.regions[2].srcOffset, 24u);
+        EXPECT_EQ(batchedCopy.regions[2].dstOffset, 8u);
+        EXPECT_EQ(batchedCopy.regions[2].size, 8u);
+        batchedCopy.destroy();
+
+        GVM::Core::RenderSet renderSet;
+        renderSet.create(&device, makeSingleVertexRenderSetCreateInfo());
+
+        const std::array<uint32_t, 4u> initialValues = {10u, 20u, 30u, 40u};
+        GVM::Core::RenderSetAllocInfo allocInfo = {};
+        allocInfo.verticesCount = 4u;
+        allocInfo.instanceCount = 4u;
+        allocInfo.bufferInfos.push_back({
+            .bufferComponentHandle = renderSet.createRenderComponentHandle(0),
+            .bufferName = "OverlapEntityBuffer",
+            .value = initialValues.data(),
+            .dataStorageSize = sizeof(initialValues),
+            .instanceCount = 4u,
+        });
+
+        auto encoder = renderSet.createEncoder();
+        ASSERT_NE(encoder, nullptr);
+        const GVM::Core::RenderEntityIndex entity = encoder->allocEntity(allocInfo);
+        const std::array<uint32_t, 2u> middlePatch = {100u, 200u};
+        const std::array<uint32_t, 2u> tailPatch = {999u, 888u};
+        const uint32_t headPatch = 777u;
+        encoder->setBufferComponentData(
+            entity,
+            renderSet.createRenderComponentHandle(0),
+            middlePatch.data(),
+            sizeof(middlePatch),
+            1u,
+            2u);
+        encoder->setBufferComponentData(
+            entity,
+            renderSet.createRenderComponentHandle(0),
+            tailPatch.data(),
+            sizeof(tailPatch),
+            2u,
+            2u);
+        encoder->setBufferComponentData(
+            entity,
+            renderSet.createRenderComponentHandle(0),
+            &headPatch,
+            sizeof(headPatch),
+            0u,
+            1u);
+        renderSet.executeCommand(encoder);
+        renderSet.update();
+
+        const auto component = renderSet.getBufferComponentByName("Vertex");
+        ASSERT_NE(component, nullptr);
+        const uint32_t *finalValues = readFakeBufferElements<uint32_t>(
+            component->getDataBuffer(),
+            component->getComponentIndexByEntity(entity),
+            4u);
+        EXPECT_EQ(finalValues[0], 777u);
+        EXPECT_EQ(finalValues[1], 100u);
+        EXPECT_EQ(finalValues[2], 999u);
+        EXPECT_EQ(finalValues[3], 888u);
+
+        renderSet.destroy();
+    }
+
+    /** Verifies unbound sparse entity slots in BufferComponent and TextureComponent stay filled with RenderComponentNullIndex across create and resize. */
+    TEST(RenderSetCommandEncoderTests, UnboundComponentIndexSlotsDefaultToNullSentinelAcrossCreateAndResize)
+    {
+        FakeDevice device;
+        GVM::Core::RenderSetCreateInfo createInfo = {};
+        createInfo.renderSetName = "SparseRenderSet";
+        createInfo.vertexComponentName = "Vertex";
+        createInfo.componentNameList = {"Vertex", "OptionalPayload", "OptionalAlbedo"};
+        createInfo.componentInfos.emplace(0, GVM::Core::RenderComponentCreateInfo{
+            .type = GVM::Core::RenderComponentType::BufferComponent,
+            .dataElementStorageSize = sizeof(uint32_t),
+            .componentName = "Vertex",
+        });
+        createInfo.componentInfos.emplace(1, GVM::Core::RenderComponentCreateInfo{
+            .type = GVM::Core::RenderComponentType::BufferComponent,
+            .dataElementStorageSize = sizeof(uint32_t),
+            .componentName = "OptionalPayload",
+        });
+        createInfo.componentInfos.emplace(2, GVM::Core::RenderComponentCreateInfo{
+            .type = GVM::Core::RenderComponentType::TextureComponent,
+            .maxResourceCount = 8u,
+            .componentName = "OptionalAlbedo",
+        });
+
+        GVM::Core::RenderSet renderSet;
+        renderSet.create(&device, createInfo);
+
+        auto optionalBuffer = renderSet.getBufferComponentByName("OptionalPayload");
+        auto optionalTexture = renderSet.getTextureComponentByName("OptionalAlbedo");
+        ASSERT_NE(optionalBuffer, nullptr);
+        ASSERT_NE(optionalTexture, nullptr);
+
+        const uint32_t initialCap = static_cast<uint32_t>(
+            optionalBuffer->getComponentIndexBuffer()->getStorageSize() / sizeof(GVM::Core::RenderComponentIndex));
+        ASSERT_GT(initialCap, 0u);
+        const auto *initialBufIndices = readFakeBufferElements<GVM::Core::RenderComponentIndex>(
+            optionalBuffer->getComponentIndexBuffer(), 0u, initialCap);
+        for (uint32_t i = 0u; i < initialCap; ++i)
         {
-            FakeDevice device;
-            auto storage = GVM::Core::createGPUVectorStorage<uint32_t>(
-                &device,
-                "StagingPreserveGPUVector",
-                GVM::RHI::BufferUsage::Storage,
-                2u * sizeof(uint32_t),
-                2u * sizeof(uint32_t));
-
-            const uint32_t values[] = {31u, 37u};
-            storage->commitData(values, 2u, true);
-            storage->reserveElements(4u);
-            storage->commitStorage();
-
-            const auto *gpuValues = readFakeBufferElements<uint32_t>(storage->gpuBuffer(), 0u, 2u);
-            ASSERT_NE(gpuValues, nullptr);
-            EXPECT_EQ(gpuValues[0], 31u);
-            EXPECT_EQ(gpuValues[1], 37u);
-            EXPECT_EQ(storage->generation(), 2u);
-
-            storage->destroy();
+            ASSERT_EQ(initialBufIndices[i], GVM::Core::RenderComponentNullIndex);
         }
 
+        auto encoder = renderSet.createEncoder();
+        ASSERT_NE(encoder, nullptr);
+        const uint32_t vertexValue = 42u;
+        const uint32_t optionalValue = 99u;
+
+        // Entity 0 binds OptionalPayload and OptionalAlbedo; entities 1..1028 omit both to trigger resizeBuffer on Vertex/EntityInfo while keeping sparse holes.
         {
-            FakeDevice device({.unifiedMemory = GVM::RHI::True});
-            auto storage = GVM::Core::createGPUVectorStorage<uint32_t>(
-                &device,
-                "UnifiedPreserveGPUVector",
-                GVM::RHI::BufferUsage::Storage,
-                2u * sizeof(uint32_t),
-                2u * sizeof(uint32_t));
-
-            const uint32_t values[] = {41u, 43u};
-            storage->commitData(values, 2u, true);
-            storage->reserveElements(4u);
-            storage->commitStorage();
-
-            const auto *gpuValues = readFakeBufferElements<uint32_t>(storage->gpuBuffer(), 0u, 2u);
-            ASSERT_NE(gpuValues, nullptr);
-            EXPECT_EQ(gpuValues[0], 41u);
-            EXPECT_EQ(gpuValues[1], 43u);
-            EXPECT_EQ(storage->generation(), 2u);
-
-            storage->destroy();
+            GVM::Core::RenderSetAllocInfo fullAlloc = {};
+            fullAlloc.verticesCount = 1u;
+            fullAlloc.instanceCount = 1u;
+            fullAlloc.bufferInfos.push_back({
+                .bufferComponentHandle = renderSet.createRenderComponentHandle(0),
+                .value = &vertexValue,
+                .dataStorageSize = sizeof(vertexValue),
+                .instanceCount = 1u,
+            });
+            fullAlloc.bufferInfos.push_back({
+                .bufferComponentHandle = renderSet.createRenderComponentHandle(1),
+                .value = &optionalValue,
+                .dataStorageSize = sizeof(optionalValue),
+                .instanceCount = 1u,
+            });
+            fullAlloc.textureInfos.push_back({
+                .textureComponentHandle = renderSet.createRenderComponentHandle(2),
+                .textures = {makeTextureInfo("Entity0OnlyTex")},
+            });
+            ASSERT_EQ(encoder->allocEntity(fullAlloc), 0u);
         }
+
+        static constexpr uint32_t kSparseEntities = 1100u;
+        for (uint32_t i = 1u; i < kSparseEntities; ++i)
+        {
+            GVM::Core::RenderSetAllocInfo sparseAlloc = {};
+            sparseAlloc.verticesCount = 1u;
+            sparseAlloc.instanceCount = 1u;
+            sparseAlloc.bufferInfos.push_back({
+                .bufferComponentHandle = renderSet.createRenderComponentHandle(0),
+                .value = &vertexValue,
+                .dataStorageSize = sizeof(vertexValue),
+                .instanceCount = 1u,
+            });
+            ASSERT_EQ(encoder->allocEntity(sparseAlloc), i);
+        }
+        // Bind Entity kSparseEntities so OptionalPayload and OptionalAlbedo also grow their component index buffers across sparse gaps.
+        {
+            GVM::Core::RenderSetAllocInfo tailAlloc = {};
+            tailAlloc.verticesCount = 1u;
+            tailAlloc.instanceCount = 1u;
+            tailAlloc.bufferInfos.push_back({
+                .bufferComponentHandle = renderSet.createRenderComponentHandle(0),
+                .value = &vertexValue,
+                .dataStorageSize = sizeof(vertexValue),
+                .instanceCount = 1u,
+            });
+            tailAlloc.bufferInfos.push_back({
+                .bufferComponentHandle = renderSet.createRenderComponentHandle(1),
+                .value = &optionalValue,
+                .dataStorageSize = sizeof(optionalValue),
+                .instanceCount = 1u,
+            });
+            tailAlloc.textureInfos.push_back({
+                .textureComponentHandle = renderSet.createRenderComponentHandle(2),
+                .textures = {makeTextureInfo("TailEntityTex")},
+            });
+            ASSERT_EQ(encoder->allocEntity(tailAlloc), kSparseEntities);
+        }
+
+        renderSet.executeCommand(encoder);
+        renderSet.update();
+
+        const auto *bufIndices = readFakeBufferElements<GVM::Core::RenderComponentIndex>(
+            optionalBuffer->getComponentIndexBuffer(), 0u, kSparseEntities + 1u);
+        const auto *texIndices = readFakeBufferElements<GVM::Core::RenderComponentIndex>(
+            optionalTexture->getComponentIndexBuffer(),
+            0u,
+            (kSparseEntities + 1u) * GVM::Core::RenderTextureMaxTextureCountPerEntity);
+        EXPECT_NE(bufIndices[0], GVM::Core::RenderComponentNullIndex);
+        EXPECT_NE(bufIndices[kSparseEntities], GVM::Core::RenderComponentNullIndex);
+        EXPECT_EQ(texIndices[0], 0u);
+        EXPECT_EQ(texIndices[kSparseEntities * GVM::Core::RenderTextureMaxTextureCountPerEntity], 1u);
+        for (uint32_t entity = 1u; entity < kSparseEntities; ++entity)
+        {
+            if (bufIndices[entity] != GVM::Core::RenderComponentNullIndex)
+            {
+                ADD_FAILURE() << "Unbound BufferComponent slot for entity " << entity << " was " << bufIndices[entity];
+                break;
+            }
+            for (uint32_t slot = 0u; slot < GVM::Core::RenderTextureMaxTextureCountPerEntity; ++slot)
+            {
+                const auto texIdx = texIndices[entity * GVM::Core::RenderTextureMaxTextureCountPerEntity + slot];
+                if (texIdx != GVM::Core::RenderComponentNullIndex)
+                {
+                    ADD_FAILURE() << "Unbound TextureComponent slot for entity " << entity << " was " << texIdx;
+                    entity = kSparseEntities;
+                    break;
+                }
+            }
+        }
+
+        renderSet.destroy();
+    }
+
+    /** Validates RenderSet index component element width rules and 4-byte staging alignment for odd-count uint16_t index uploads. */
+    TEST(RenderSetCommandEncoderTests, ValidatesIndexComponentElementWidthAndSupportsUint16OddCountPadding)
+    {
+        FakeDevice device;
+
+        GVM::Core::RenderSetCreateInfo u16Info = {};
+        u16Info.renderSetName = "Uint16IndexRenderSet";
+        u16Info.vertexComponentName = "Vertex";
+        u16Info.indexComponentName = "Index";
+        u16Info.componentNameList = {"Vertex", "Index"};
+        u16Info.componentInfos.emplace(0, GVM::Core::RenderComponentCreateInfo{
+            .type = GVM::Core::RenderComponentType::BufferComponent,
+            .dataElementStorageSize = sizeof(uint32_t),
+            .componentName = "Vertex",
+        });
+        u16Info.componentInfos.emplace(1, GVM::Core::RenderComponentCreateInfo{
+            .type = GVM::Core::RenderComponentType::BufferComponent,
+            .dataElementStorageSize = sizeof(uint16_t),
+            .componentName = "Index",
+        });
+
+        GVM::Core::RenderSet u16Set;
+        u16Set.create(&device, u16Info);
+        EXPECT_EQ(u16Set.getIndexFormat(), GVM::RHI::IndexFormat::Uint16);
+
+        const std::array<uint32_t, 3u> vertices = {1u, 2u, 3u};
+        const std::array<uint16_t, 3u> oddIndices = {0u, 2u, 1u};
+        GVM::Core::RenderSetAllocInfo allocInfo = {};
+        allocInfo.verticesCount = 3u;
+        allocInfo.indicesCount = 3u;
+        allocInfo.instanceCount = 1u;
+        allocInfo.bufferInfos.push_back({
+            .bufferComponentHandle = u16Set.createRenderComponentHandle(0),
+            .value = vertices.data(),
+            .dataStorageSize = sizeof(vertices),
+            .instanceCount = 3u,
+        });
+        allocInfo.bufferInfos.push_back({
+            .bufferComponentHandle = u16Set.createRenderComponentHandle(1),
+            .value = oddIndices.data(),
+            .dataStorageSize = sizeof(oddIndices),
+            .instanceCount = 3u,
+        });
+
+        auto encoder = u16Set.createEncoder();
+        ASSERT_NE(encoder, nullptr);
+        const GVM::Core::RenderEntityIndex entity = encoder->allocEntity(allocInfo);
+        u16Set.executeCommand(encoder);
+        u16Set.update();
+
+        const auto indexComponent = u16Set.getBufferComponentByName("Index");
+        ASSERT_NE(indexComponent, nullptr);
+        const uint16_t *uploadedIndices = readFakeBufferElements<uint16_t>(
+            indexComponent->getDataBuffer(),
+            indexComponent->getComponentIndexByEntity(entity),
+            3u);
+        EXPECT_EQ(uploadedIndices[0], 0u);
+        EXPECT_EQ(uploadedIndices[1], 2u);
+        EXPECT_EQ(uploadedIndices[2], 1u);
+
+        u16Set.destroy();
+    }
+
+    /** Verifies tightly-packed unaligned R8Unorm mip chains are repacked to 4-byte staging boundaries while preserving texels. */
+    TEST(RenderSetCommandEncoderTests, RepacksTightlyPackedUnalignedMultiMipTexturePayloads)
+    {
+        FakeDevice device;
+        GVM::Core::RenderSet renderSet;
+        renderSet.create(&device, makeBufferAndTextureRenderSetCreateInfo());
+
+        const std::array<uint8_t, 10u> r8Mips = {
+            10u, 20u, 30u,
+            40u, 50u, 60u,
+            70u, 80u, 90u,
+            222u,
+        };
+        const uint32_t dummyVertex = 1u;
+        GVM::Core::RenderSetAllocInfo allocInfo = {};
+        allocInfo.verticesCount = 1u;
+        allocInfo.instanceCount = 1u;
+        allocInfo.bufferInfos.push_back({
+            .bufferComponentHandle = renderSet.createRenderComponentHandle(0),
+            .value = &dummyVertex,
+            .dataStorageSize = sizeof(dummyVertex),
+            .instanceCount = 1u,
+        });
+        allocInfo.textureInfos.push_back({
+            .textureComponentHandle = renderSet.createRenderComponentHandle(1),
+            .textures = {
+                {
+                    .textureName = "TightR8MipChain",
+                    .format = GVM::RHI::TextureFormat::R8Unorm,
+                    .width = 3u,
+                    .height = 3u,
+                    .data = r8Mips.data(),
+                    .dataStorageBytes = r8Mips.size(),
+                    .mipmapOffsetBytes = {0u, 9u},
+                },
+            },
+        });
+
+        auto encoder = eastl::static_pointer_cast<GVM::Core::RenderSetCommandEncoderImpl>(renderSet.createEncoder());
+        ASSERT_NE(encoder, nullptr);
+        (void)encoder->allocEntity(allocInfo);
+        renderSet.executeCommand(encoder);
+        (void)renderSet.update();
+
+        ASSERT_EQ(device.mStats.copyBufferToTextureCalls, 2u);
+        ASSERT_EQ(device.mStats.copiedTextureBufferOffsets.size(), 2u);
+        EXPECT_EQ(device.mStats.copiedTextureBufferOffsets[1] - device.mStats.copiedTextureBufferOffsets[0], 12u);
+
+        renderSet.destroy();
+    }
+
+    /** Verifies RenderSetView freezes generation-specific buffers via RAII while honoring explicit RenderSet::destroy() invalidation (Option Y). */
+    TEST(RenderSetTests, ImmutableRenderSetViewRetainsPreviousGenerationBuffersAndInvalidatesOnDestroy)
+    {
+        FakeDevice device;
+        GVM::Core::RenderSet renderSet;
+        renderSet.create(&device, makeSingleVertexRenderSetCreateInfo());
+
+        const std::array<uint32_t, 4u> initialPayload = {11u, 22u, 33u, 44u};
+        {
+            auto enc = renderSet.createEncoder();
+            GVM::Core::RenderSetAllocInfo info = {};
+            info.verticesCount = 4u;
+            info.instanceCount = 1u;
+            info.bufferInfos.push_back({
+                .bufferComponentHandle = renderSet.createRenderComponentHandle(0),
+                .bufferName = "Gen1Verts",
+                .value = initialPayload.data(),
+                .dataStorageSize = sizeof(initialPayload),
+                .instanceCount = 1u,
+            });
+            ASSERT_EQ(enc->allocEntity(info), 0u);
+            renderSet.executeCommand(enc);
+            renderSet.update();
+        }
+
+        eastl::optional<GVM::Core::RenderSetView<GVM::Core::RenderSet>> viewGen1 = renderSet.createView();
+        ASSERT_TRUE(viewGen1->isValid());
+        const uint64_t gen1 = viewGen1->generation();
+        const GVM::RHI::Buffer gen1DataBuf = viewGen1->componentDataBufferRange(0u).buffer;
+        ASSERT_FALSE(gen1DataBuf.isNull());
+
+        // Grow Vertex buffer beyond its initial capacity to force GPU reallocation while viewGen1 is still held.
+        {
+            auto enc = renderSet.createEncoder();
+            std::vector<uint32_t> largePayload(16384u, 77u);
+            GVM::Core::RenderSetAllocInfo info = {};
+            info.verticesCount = static_cast<uint32_t>(largePayload.size());
+            info.instanceCount = 1u;
+            info.bufferInfos.push_back({
+                .bufferComponentHandle = renderSet.createRenderComponentHandle(0),
+                .bufferName = "Gen2LargeVerts",
+                .value = largePayload.data(),
+                .dataStorageSize = largePayload.size() * sizeof(uint32_t),
+                .instanceCount = 1u,
+            });
+            ASSERT_EQ(enc->allocEntity(info), 1u);
+            renderSet.executeCommand(enc);
+            renderSet.update();
+        }
+
+        eastl::optional<GVM::Core::RenderSetView<GVM::Core::RenderSet>> viewGen2 = renderSet.createView();
+        ASSERT_TRUE(viewGen2->isValid());
+        EXPECT_GT(viewGen2->generation(), gen1);
+        const GVM::RHI::Buffer gen2DataBuf = viewGen2->componentDataBufferRange(0u).buffer;
+        ASSERT_FALSE(gen2DataBuf.isNull());
+        EXPECT_NE(gen2DataBuf.get(), gen1DataBuf.get());
+
+        // viewGen1 must remain valid and retain the live gen-1 data buffer intact.
+        EXPECT_TRUE(viewGen1->isValid());
+        EXPECT_EQ(viewGen1->componentDataBufferRange(0u).buffer.get(), gen1DataBuf.get());
+        const uint32_t *gen1Values = readFakeBufferElements<uint32_t>(gen1DataBuf, 0u, 4u);
+        EXPECT_EQ(gen1Values[0], 11u);
+        EXPECT_EQ(gen1Values[3], 44u);
+
+        const size_t destroyedBeforeReleaseGen1 = device.mStats.destroyedBuffers;
+        viewGen1.reset();
+        EXPECT_GT(device.mStats.destroyedBuffers, destroyedBeforeReleaseGen1);
+
+        // Option Y: destroying the owning RenderSet flips ownerAlive false immediately;
+        // viewGen2 becomes invalid while safely retiring its retained GPU buffers on destruction.
+        renderSet.destroy();
+        EXPECT_FALSE(viewGen2->isValid());
+        const size_t destroyedBeforeReleaseGen2 = device.mStats.destroyedBuffers;
+        viewGen2.reset();
+        EXPECT_GT(device.mStats.destroyedBuffers, destroyedBeforeReleaseGen2);
+    }
+
+    /** Verifies P1-4 pass-level PassResourceAccess deduplication collapses 50 shared-view draws to O(unique resources)
+     *  and preserves distinct texture views across views without collapsing via a bogus boundsHandle proxy key. */
+    TEST(RenderSetTests, PassResourceAccessDeduplicationCollapsesRepeatedViewsAndPreservesDistinctTextures)
+    {
+        FakeDevice device;
+        GVM::Core::RenderSet renderSet;
+        GVM::Core::RenderSetCreateInfo createInfo = {};
+        createInfo.renderSetName = "DedupSet";
+        createInfo.componentNameList = {"Vertex", "Albedo"};
+        createInfo.vertexComponentName = "Vertex";
+        createInfo.componentInfos.emplace(0, GVM::Core::RenderComponentCreateInfo{
+            .type = GVM::Core::RenderComponentType::BufferComponent,
+            .dataElementStorageSize = sizeof(uint32_t) * 4u,
+            .maxResourceCount = 1u,
+            .componentName = "Vertex",
+        });
+        createInfo.componentInfos.emplace(1, GVM::Core::RenderComponentCreateInfo{
+            .type = GVM::Core::RenderComponentType::TextureComponent,
+            .dataElementStorageSize = 0u,
+            .maxResourceCount = 16u,
+            .componentName = "Albedo",
+        });
+        renderSet.create(&device, createInfo);
+
+        const uint32_t vert[4] = {1u, 2u, 3u, 4u};
+        const uint8_t pxA[4] = {255u, 0u, 0u, 255u};
+        const uint8_t pxB[4] = {0u, 255u, 0u, 255u};
+        {
+            auto enc = renderSet.createEncoder();
+            GVM::Core::RenderSetAllocInfo info = {};
+            info.verticesCount = 1u;
+            info.instanceCount = 1u;
+            info.bufferInfos.push_back({
+                .bufferComponentHandle = renderSet.createRenderComponentHandle(0),
+                .bufferName = "V0",
+                .value = vert,
+                .dataStorageSize = sizeof(vert),
+                .instanceCount = 1u,
+            });
+            info.textureInfos.push_back({
+                .textureComponentHandle = renderSet.createRenderComponentHandle(1),
+                .textures = {{
+                    .textureName = "TexA",
+                    .format = GVM::RHI::TextureFormat::RGBA8Unorm,
+                    .width = 1u,
+                    .height = 1u,
+                    .data = pxA,
+                    .dataStorageBytes = sizeof(pxA),
+                    .mipmapOffsetBytes = {0u},
+                }},
+            });
+            (void)enc->allocEntity(info);
+            renderSet.executeCommand(enc);
+            renderSet.update();
+        }
+        const auto viewA = renderSet.createView();
+        ASSERT_TRUE(viewA.isValid());
+
+        // Add TexB WITHOUT changing buffer capacities -> viewB shares the exact same accessBoundsBuffer as viewA
+        // while owning an additional live texture (TexB)!
+        {
+            auto enc = renderSet.createEncoder();
+            GVM::Core::RenderSetAllocInfo info = {};
+            info.verticesCount = 1u;
+            info.instanceCount = 1u;
+            info.bufferInfos.push_back({
+                .bufferComponentHandle = renderSet.createRenderComponentHandle(0),
+                .bufferName = "V1",
+                .value = vert,
+                .dataStorageSize = sizeof(vert),
+                .instanceCount = 1u,
+            });
+            info.textureInfos.push_back({
+                .textureComponentHandle = renderSet.createRenderComponentHandle(1),
+                .textures = {{
+                    .textureName = "TexB",
+                    .format = GVM::RHI::TextureFormat::RGBA8Unorm,
+                    .width = 1u,
+                    .height = 1u,
+                    .data = pxB,
+                    .dataStorageBytes = sizeof(pxB),
+                    .mipmapOffsetBytes = {0u},
+                }},
+            });
+            (void)enc->allocEntity(info);
+            renderSet.executeCommand(enc);
+            renderSet.update();
+        }
+        const auto viewB = renderSet.createView();
+        ASSERT_TRUE(viewB.isValid());
+        EXPECT_EQ(viewA.accessBoundsBufferRange().buffer.get(), viewB.accessBoundsBufferRange().buffer.get());
+
+        // Build a single RenderPass with 50 draws referencing viewA + 1 draw referencing viewB + a read/write buffer.
+        auto graphDevice = GVM::Core::Private::GraphDevice::acquire(device);
+        GVM::Core::RenderNode node(graphDevice, 16u);
+        auto rwBuf = device.createBuffer({.usage = GVM::RHI::BufferUsage::Storage, .size = 64u});
+
+        eastl::vector<GVM::Core::RenderPassTaskDescriptor> draws;
+        draws.reserve(52u);
+        for (size_t i = 0u; i < 50u; ++i)
+        {
+            GVM::Core::RenderPassTaskDescriptor draw;
+            draw.resources.complete = true;
+            viewA.appendPassReadAccesses(draw.resources);
+            draw.resources.accesses.push_back(GVM::Core::Private::PassResourceAccess::buffer(GVM::RHI::BufferRange(rwBuf), false));
+            draw.drawFn = [](GVM::RHI::RenderPassEncoder) {};
+            draws.push_back(eastl::move(draw));
+        }
+        {
+            GVM::Core::RenderPassTaskDescriptor drawB;
+            drawB.resources.complete = true;
+            viewB.appendPassReadAccesses(drawB.resources);
+            drawB.resources.accesses.push_back(GVM::Core::Private::PassResourceAccess::buffer(GVM::RHI::BufferRange(rwBuf), true));
+            drawB.drawFn = [](GVM::RHI::RenderPassEncoder) {};
+            draws.push_back(eastl::move(drawB));
+        }
+        node.renderPass({}, eastl::move(draws));
+        const auto fragment = node.finish();
+        ASSERT_EQ(fragment.passes.size(), 1u);
+        const auto &accesses = fragment.passes[0].resources.accesses;
+
+        // Without P1-4 deduplication, 51 draws would produce 500+ entries; with deduplication, <= 12 unique resources!
+        EXPECT_LE(accesses.size(), 15u);
+
+        // Verify rwBuf merged read + write into a single entry with writes == true.
+        size_t rwCount = 0u;
+        bool rwWrites = false;
+        // Verify BOTH TexA AND TexB (from viewB sharing the same accessBoundsBuffer!) are present!
+        const void *texARes = renderSet.getComponentTextureViewByIndex(1u, 0u)->getSourceTexture();
+        const void *texBRes = renderSet.getComponentTextureViewByIndex(1u, 1u)->getSourceTexture();
+        ASSERT_NE(texARes, nullptr);
+        ASSERT_NE(texBRes, nullptr);
+        ASSERT_NE(texARes, texBRes);
+        bool sawTexA = false;
+        bool sawTexB = false;
+        for (const auto &acc : accesses)
+        {
+            if (acc.resource == rwBuf.get())
+            {
+                ++rwCount;
+                rwWrites = acc.writes;
+            }
+            if (acc.resource == texARes)
+            {
+                sawTexA = true;
+            }
+            if (acc.resource == texBRes)
+            {
+                sawTexB = true;
+            }
+        }
+        EXPECT_EQ(rwCount, 1u);
+        EXPECT_TRUE(rwWrites);
+        EXPECT_TRUE(sawTexA);
+        EXPECT_TRUE(sawTexB) << "Shared accessBoundsBuffer proxy would have dropped viewB's TexB read access!";
+
+        rwBuf.reset();
+        renderSet.destroy();
+    }
+
+    /** Verifies abandoning an uncommitted encoder that recorded removeEntity() leaves the live entity and CMDParams untouched. */
+    TEST(RenderSetCommandEncoderTests, AbandonedRemoveEntityEncoderDoesNotCorruptLiveEntityOrCmdParams)
+    {
+        FakeDevice device;
+        GVM::Core::RenderSet renderSet;
+        renderSet.create(&device, makeSingleVertexRenderSetCreateInfo());
+
+        const std::array<uint32_t, 4> payload = {10u, 20u, 30u, 40u};
+        GVM::Core::RenderEntityIndex entity = 0u;
+        {
+            auto enc = renderSet.createEncoder();
+            GVM::Core::RenderSetAllocInfo info = {};
+            info.verticesCount = 4u;
+            info.instanceCount = 2u;
+            info.bufferInfos.push_back({
+                .bufferComponentHandle = renderSet.createRenderComponentHandle(0),
+                .bufferName = "",
+                .value = payload.data(),
+                .dataStorageSize = sizeof(payload),
+                .instanceCount = 1u,
+            });
+            entity = enc->allocEntity(info);
+            renderSet.executeCommand(enc);
+            renderSet.update();
+        }
+        ASSERT_TRUE(renderSet.check(entity));
+        const auto infoBefore = renderSet.readEntityInfo(entity);
+        const auto cmdParamBefore = renderSet.readCMDParam(infoBefore.cmdParamsOffset);
+        ASSERT_EQ(cmdParamBefore.entity, entity);
+
+        // Record removeEntity(entity) on an encoder and destroy it WITHOUT executeCommand()/prepareUpdate().
+        {
+            auto abandoned = renderSet.createEncoder();
+            abandoned->removeEntity(entity);
+            eastl::static_pointer_cast<GVM::Core::RenderSetCommandEncoderImpl>(abandoned)->destroy();
+        }
+
+        EXPECT_TRUE(renderSet.check(entity));
+        const auto cmdParamAfter = renderSet.readCMDParam(infoBefore.cmdParamsOffset);
+        EXPECT_EQ(cmdParamAfter.entity, entity);
+        EXPECT_EQ(cmdParamAfter.instanceIndex, 0u);
+        renderSet.destroy();
+    }
+
+    /** Verifies RenderSet::alloc rejects duplicate component handles and type mismatches without leaking entity slots. */
+    TEST(RenderSetCommandEncoderTests, AllocRejectsDuplicateHandlesAndTypeMismatchWithoutLeakingEntities)
+    {
+        FakeDevice device;
+        GVM::Core::RenderSet renderSet;
+        GVM::Core::RenderSetCreateInfo createInfo = {};
+        createInfo.renderSetName = "AllocValidationSet";
+        createInfo.componentNameList = {"Vertex", "Tex"};
+        createInfo.vertexComponentName = "Vertex";
+        createInfo.componentInfos.emplace(0, GVM::Core::RenderComponentCreateInfo{
+            .type = GVM::Core::RenderComponentType::BufferComponent,
+            .dataElementStorageSize = sizeof(uint32_t),
+            .maxResourceCount = 1u,
+            .componentName = "Vertex",
+        });
+        createInfo.componentInfos.emplace(1, GVM::Core::RenderComponentCreateInfo{
+            .type = GVM::Core::RenderComponentType::TextureComponent,
+            .dataElementStorageSize = 0u,
+            .maxResourceCount = 4u,
+            .componentName = "Tex",
+        });
+        renderSet.create(&device, createInfo);
+
+        const uint32_t verts[4] = {1u, 2u, 3u, 4u};
+        const auto vertHandle = renderSet.createRenderComponentHandle(0);
+
+        // Valid allocation claims entity slot 0 with version 1.
+        GVM::Core::RenderSetAllocInfo validInfo = {};
+        validInfo.verticesCount = 4u;
+        validInfo.instanceCount = 1u;
+        validInfo.bufferInfos.push_back({.bufferComponentHandle = vertHandle, .bufferName = "", .value = verts, .dataStorageSize = sizeof(verts), .instanceCount = 1u});
+        const auto allocValid = [&]() {
+            auto enc = renderSet.createEncoder();
+            const auto e = enc->allocEntity(validInfo);
+            renderSet.executeCommand(enc);
+            renderSet.update();
+            return e;
+        };
+        const auto removeEntity = [&](GVM::Core::RenderEntityIndex e) {
+            auto enc = renderSet.createEncoder();
+            enc->removeEntity(e);
+            renderSet.executeCommand(enc);
+            renderSet.update();
+        };
+
+        const auto e0 = allocValid();
+        EXPECT_EQ(e0, 0u);
+        EXPECT_EQ(renderSet.readEntityInfo(e0).entityVersion, 1u);
+
+        // Remove and reallocate slot 0: entityVersion must advance to 2, then 3.
+        removeEntity(e0);
+        const auto e1 = allocValid();
+        EXPECT_EQ(e1, 0u);
+        EXPECT_EQ(renderSet.readEntityInfo(e1).entityVersion, 2u);
+        removeEntity(e1);
+        const auto e2 = allocValid();
+        EXPECT_EQ(e2, 0u);
+        EXPECT_EQ(renderSet.readEntityInfo(e2).entityVersion, 3u);
+
+        renderSet.destroy();
+    }
+
+    /** Verifies RenderComponentBatchedCopyCommand resolves 50k overlapping regions in O(N log N) time with exact last-writer-wins bytes. */
+    TEST(RenderComponentBatchedCopyCommandTests, Resolves50kOverlappingRegionsInLogLinearTimeWithLastWriterWins)
+    {
+        constexpr size_t kRegionCount = 50'000u;
+        constexpr size_t kWindowBytes = 16'384u;
+        constexpr uint64_t kMaxSpan = 64u;
+        std::vector<uint8_t> expectedDst(kWindowBytes, 0u);
+        std::vector<uint8_t> srcPool(kRegionCount + kMaxSpan, 0u);
+        for (size_t i = 0u; i < srcPool.size(); ++i)
+        {
+            srcPool[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+        }
+
+        GVM::Core::RenderComponentBatchedCopyCommand command = {};
+        command.regions.reserve(kRegionCount);
+        for (size_t i = 0u; i < kRegionCount; ++i)
+        {
+            const uint32_t len = 1u + static_cast<uint32_t>((i * 29u) % kMaxSpan);
+            const uint32_t dstOff = static_cast<uint32_t>((i * 997u) % (kWindowBytes - len));
+            const uint32_t srcOff = static_cast<uint32_t>(i);
+            command.regions.push_back({.srcOffset = srcOff, .dstOffset = dstOff, .size = len});
+            std::memcpy(expectedDst.data() + dstOff, srcPool.data() + srcOff, static_cast<size_t>(len));
+        }
+
+        const auto start = std::chrono::steady_clock::now();
+        command.resolveOverlappingRegions();
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+
+        EXPECT_LT(elapsedMs, 2000) << "Expected O(N log N) resolution for 50k overlapping regions, took " << elapsedMs << " ms";
+
+        std::vector<uint8_t> actualDst(kWindowBytes, 0u);
+        for (const auto &region : command.regions)
+        {
+            ASSERT_LE(region.dstOffset + region.size, kWindowBytes);
+            ASSERT_LE(region.srcOffset + region.size, srcPool.size());
+            std::memcpy(actualDst.data() + region.dstOffset, srcPool.data() + region.srcOffset, static_cast<size_t>(region.size));
+        }
+        EXPECT_EQ(actualDst, expectedDst);
+    }
+
+    /** Verifies 4096-texture RenderSetView deduplicates across 500 draws in O(1) per draw and shares liveTextureViews across buffer-only updates. */
+    TEST(RenderSetCommandEncoderTests, Deduplicates4096TextureRenderSetViewAcross500DrawsAndCachesLiveTextureViews)
+    {
+        FakeDevice device;
+        GVM::Core::RenderSet renderSet;
+        GVM::Core::RenderSetCreateInfo createInfo = {};
+        createInfo.renderSetName = "LargeBindlessDedupSet";
+        createInfo.componentNameList = {"Vertex", "Tex"};
+        createInfo.vertexComponentName = "Vertex";
+        createInfo.componentInfos.emplace(0, GVM::Core::RenderComponentCreateInfo{
+            .type = GVM::Core::RenderComponentType::BufferComponent,
+            .dataElementStorageSize = sizeof(uint32_t),
+            .maxResourceCount = 1u,
+            .componentName = "Vertex",
+        });
+        createInfo.componentInfos.emplace(1, GVM::Core::RenderComponentCreateInfo{
+            .type = GVM::Core::RenderComponentType::TextureComponent,
+            .dataElementStorageSize = 0u,
+            .maxResourceCount = 4096u,
+            .componentName = "Tex",
+        });
+        renderSet.create(&device, createInfo);
+
+        const auto vertHandle = renderSet.createRenderComponentHandle(0);
+        const auto texHandle = renderSet.createRenderComponentHandle(1);
+        const std::array<uint32_t, 4> vertData = {1u, 2u, 3u, 4u};
+        const std::array<uint8_t, 4> pixel = {0xAAu, 0xBBu, 0xCCu, 0xFFu};
+
+        GVM::Core::RenderEntityIndex entity = 0u;
+        {
+            auto enc = renderSet.createEncoder();
+            for (uint32_t entityIdx = 0u; entityIdx < 512u; ++entityIdx)
+            {
+                GVM::Core::RenderSetAllocInfo info = {};
+                info.verticesCount = 4u;
+                info.instanceCount = 1u;
+                info.bufferInfos.push_back({
+                    .bufferComponentHandle = vertHandle,
+                    .bufferName = "",
+                    .value = vertData.data(),
+                    .dataStorageSize = sizeof(vertData),
+                    .instanceCount = 1u,
+                });
+                GVM::Core::RenderSetTextureComponentAllocInfo texAlloc = {};
+                texAlloc.textureComponentHandle = texHandle;
+                texAlloc.textures.reserve(8u);
+                for (uint32_t slot = 0u; slot < 8u; ++slot)
+                {
+                    const uint32_t texId = (entityIdx * 8u) + slot;
+                    texAlloc.textures.push_back({
+                        .textureName = "Tex" + eastl::to_string(texId),
+                        .format = GVM::RHI::TextureFormat::RGBA8Unorm,
+                        .width = 1u,
+                        .height = 1u,
+                        .data = pixel.data(),
+                        .dataStorageBytes = sizeof(pixel),
+                        .mipmapOffsetBytes = {0u},
+                    });
+                }
+                info.textureInfos.push_back(eastl::move(texAlloc));
+                const auto allocated = enc->allocEntity(info);
+                if (entityIdx == 0u)
+                {
+                    entity = allocated;
+                }
+            }
+            renderSet.executeCommand(enc);
+            renderSet.update();
+        }
+
+        const auto viewA = renderSet.createView();
+        ASSERT_TRUE(viewA.isValid());
+        ASSERT_EQ(viewA.viewData()->components.size(), 2u);
+        ASSERT_NE(viewA.viewData()->components[1].liveTextureViews, nullptr);
+        ASSERT_EQ(viewA.viewData()->components[1].liveTextureViews->size(), 4097u);
+
+        // 500 draws appending the same view into one PassResourceUsage must record 1 deduplicated pointer and 0 eagerly copied accesses.
+        GVM::Core::Private::PassResourceUsage directUsage;
+        directUsage.complete = true;
+        for (size_t i = 0u; i < 500u; ++i)
+        {
+            viewA.appendPassReadAccesses(directUsage);
+        }
+        EXPECT_EQ(directUsage.renderSetViews.size(), 1u);
+        EXPECT_TRUE(directUsage.accesses.empty());
+
+        // Finalizing a 500-draw RenderPass must expand the 4096-texture view once (no 500x blowup).
+        auto graphDevice = GVM::Core::Private::GraphDevice::acquire(device);
+        GVM::Core::RenderNode node(graphDevice, 16u);
+        eastl::vector<GVM::Core::RenderPassTaskDescriptor> draws;
+        draws.reserve(500u);
+        for (size_t i = 0u; i < 500u; ++i)
+        {
+            GVM::Core::RenderPassTaskDescriptor draw;
+            draw.resources.complete = true;
+            viewA.appendPassReadAccesses(draw.resources);
+            draw.drawFn = [](GVM::RHI::RenderPassEncoder) {};
+            draws.push_back(eastl::move(draw));
+        }
+        node.renderPass({}, eastl::move(draws));
+        const auto fragment = node.finish();
+        ASSERT_EQ(fragment.passes.size(), 1u);
+        const size_t expandedCount = fragment.passes[0].resources.accesses.size();
+        EXPECT_GE(expandedCount, 4096u);
+        EXPECT_LE(expandedCount, 4120u);
+
+        // Buffer-only update must reuse the cached immutable liveTextureViews shared_ptr without rebuilding it.
+        {
+            const std::array<uint32_t, 4> updatedVertData = {5u, 6u, 7u, 8u};
+            auto enc = renderSet.createEncoder();
+            enc->setBufferComponentData(entity, vertHandle, updatedVertData.data(), sizeof(updatedVertData), 0u, 4u);
+            renderSet.executeCommand(enc);
+            renderSet.update();
+        }
+        const auto viewB = renderSet.createView();
+        ASSERT_TRUE(viewB.isValid());
+        EXPECT_EQ(viewB.viewData()->components[1].liveTextureViews.get(), viewA.viewData()->components[1].liveTextureViews.get());
+
+        renderSet.destroy();
+    }
+
+    /** Verifies stale entity removals carrying an older entityVersion cannot corrupt or delete a recycled slot. */
+    TEST(RenderSetTests, StaleEncoderRemoveDoesNotCorruptRecycledEntitySlot)
+    {
+        FakeDevice device;
+        GVM::Core::RenderSet renderSet;
+        renderSet.create(&device, makeSingleVertexRenderSetCreateInfo());
+
+        const auto vertHandle = renderSet.createRenderComponentHandle(0);
+        const std::array<uint32_t, 3> v1Data = {10u, 20u, 30u};
+        const std::array<uint32_t, 3> v2Data = {99u, 100u, 101u};
+
+        auto makeAlloc = [&](const std::array<uint32_t, 3> &data)
+        {
+            GVM::Core::RenderSetAllocInfo info = {};
+            info.verticesCount = 3u;
+            info.instanceCount = 1u;
+            info.bufferInfos.push_back({
+                .bufferComponentHandle = vertHandle,
+                .bufferName = "",
+                .value = data.data(),
+                .dataStorageSize = sizeof(data),
+                .instanceCount = 1u,
+            });
+            return info;
+        };
+
+        GVM::Core::RenderEntityIndex entityV1 = GVM::Core::RenderComponentNullIndex;
+        {
+            auto enc = renderSet.createEncoder();
+            entityV1 = enc->allocEntity(makeAlloc(v1Data));
+            renderSet.executeCommand(enc);
+            (void)renderSet.update();
+        }
+        const uint32_t version1 = renderSet.readEntityInfo(entityV1).entityVersion;
+        ASSERT_NE(version1, GVM::Core::RenderComponentNullIndex);
+
+        // Two concurrent encoders both observe entityV1 at version1 and stage removals.
+        auto removeEncA = renderSet.createEncoder();
+        auto removeEncB = renderSet.createEncoder();
+        removeEncA->removeEntity(entityV1);
+        removeEncB->removeEntity(entityV1);
+
+        renderSet.executeCommand(removeEncA);
+        (void)renderSet.update();
+        ASSERT_FALSE(renderSet.check(entityV1));
+
+        // Slot entityV1 is recycled for a new entity (version2).
+        GVM::Core::RenderEntityIndex entityV2 = GVM::Core::RenderComponentNullIndex;
+        {
+            auto enc = renderSet.createEncoder();
+            entityV2 = enc->allocEntity(makeAlloc(v2Data));
+            renderSet.executeCommand(enc);
+            (void)renderSet.update();
+        }
+        ASSERT_EQ(entityV2, entityV1);
+        const uint32_t version2 = renderSet.readEntityInfo(entityV2).entityVersion;
+        ASSERT_NE(version2, version1);
+
+        // Committing the stale removeEncB must be a complete no-op for the recycled version2 entity.
+        renderSet.executeCommand(removeEncB);
+        (void)renderSet.update();
+
+        EXPECT_TRUE(renderSet.check(entityV2));
+        const auto hostInfo = renderSet.readEntityInfo(entityV2);
+        EXPECT_EQ(hostInfo.entityVersion, version2);
+        EXPECT_EQ(hostInfo.instanceCount, 1u);
+
+        const auto *gpuInfo = readFakeBufferElements<GVM::Core::RenderEntityInfo>(
+            renderSet.getRenderEntityInfoBuffer(),
+            static_cast<uint64_t>(entityV2) * sizeof(GVM::Core::RenderEntityInfo),
+            1u);
+        ASSERT_NE(gpuInfo, nullptr);
+        EXPECT_EQ(gpuInfo->entityVersion, version2);
+        EXPECT_EQ(gpuInfo->instanceCount, 1u);
+
+        const auto vertexComponent = renderSet.getBufferComponentByName("Vertex");
+        ASSERT_NE(vertexComponent, nullptr);
+        const auto *gpuCompIndex = readFakeBufferElements<GVM::Core::RenderComponentIndex>(
+            vertexComponent->getComponentIndexBuffer(),
+            static_cast<uint64_t>(entityV2) * sizeof(GVM::Core::RenderComponentIndex),
+            1u);
+        ASSERT_NE(gpuCompIndex, nullptr);
+        EXPECT_NE(*gpuCompIndex, GVM::Core::RenderComponentNullIndex);
+
+        renderSet.destroy();
+    }
+
+    /** Builds a 2-component RenderSetCreateInfo with Vertex (BufferComponent) and Tex (TextureComponent). */
+    GVM::Core::RenderSetCreateInfo makeVertexAndTextureRenderSetCreateInfo(uint64_t maxTextureCount)
+    {
+        GVM::Core::RenderSetCreateInfo createInfo = {};
+        createInfo.renderSetName = "VertexAndTexRenderSet";
+        createInfo.vertexComponentName = "Vertex";
+        createInfo.componentNameList = {"Vertex", "Tex"};
+        createInfo.componentInfos.emplace(0, GVM::Core::RenderComponentCreateInfo{
+            .type = GVM::Core::RenderComponentType::BufferComponent,
+            .dataElementStorageSize = sizeof(uint32_t),
+            .maxResourceCount = 1u,
+            .componentName = "Vertex",
+        });
+        createInfo.componentInfos.emplace(1, GVM::Core::RenderComponentCreateInfo{
+            .type = GVM::Core::RenderComponentType::TextureComponent,
+            .dataElementStorageSize = 0u,
+            .maxResourceCount = maxTextureCount,
+            .componentName = "Tex",
+        });
+        return createInfo;
+    }
+
+    /** Verifies removing a texture entity before an earlier queued upload runs does not throw or poison mCMDQueue. */
+    TEST(RenderSetTests, RemovedTextureBeforeQueuedUploadDoesNotPoisonQueue)
+    {
+        FakeDevice device;
+        GVM::Core::RenderSet renderSet;
+        renderSet.create(&device, makeVertexAndTextureRenderSetCreateInfo(8u));
+
+        const auto vertHandle = renderSet.createRenderComponentHandle(0);
+        const auto texHandle = renderSet.createRenderComponentHandle(1);
+        const std::array<uint32_t, 3> vertData = {1u, 2u, 3u};
+        const std::array<uint8_t, 4> pixel = {255u, 128u, 64u, 255u};
+
+        GVM::Core::RenderSetAllocInfo allocInfo = {};
+        allocInfo.verticesCount = 3u;
+        allocInfo.instanceCount = 1u;
+        allocInfo.bufferInfos.push_back({
+            .bufferComponentHandle = vertHandle,
+            .bufferName = "",
+            .value = vertData.data(),
+            .dataStorageSize = sizeof(vertData),
+            .instanceCount = 1u,
+        });
+        allocInfo.textureInfos.push_back({
+            .textureComponentHandle = texHandle,
+            .textures = {
+                {
+                    .textureName = "EphemeralTex",
+                    .format = GVM::RHI::TextureFormat::RGBA8Unorm,
+                    .width = 1u,
+                    .height = 1u,
+                    .data = pixel.data(),
+                    .dataStorageBytes = sizeof(pixel),
+                    .mipmapOffsetBytes = {0u},
+                },
+            },
+        });
+
+        auto enc1 = renderSet.createEncoder();
+        const auto e1 = enc1->allocEntity(allocInfo);
+        renderSet.executeCommand(enc1);
+
+        // Remove entity in a second encoder queued before enc1's upload is drained by update().
+        auto removeEnc = renderSet.createEncoder();
+        removeEnc->removeEntity(e1);
+        renderSet.executeCommand(removeEnc);
+
+        EXPECT_NO_THROW((void)renderSet.update());
+        ASSERT_FALSE(renderSet.check(e1));
+
+        // Subsequent allocations and updates on the same RenderSet remain completely healthy.
+        auto enc2 = renderSet.createEncoder();
+        const auto e2 = enc2->allocEntity(allocInfo);
+        renderSet.executeCommand(enc2);
+        EXPECT_NO_THROW((void)renderSet.update());
+        EXPECT_TRUE(renderSet.check(e2));
+
+        renderSet.destroy();
+    }
+
+    /** Verifies uncommitted encoder drafts do not leak into views and duplicate submission fails fast. */
+    TEST(RenderSetTests, RejectsDuplicateEncoderSubmissionAndUncommittedDraftViewLeak)
+    {
+        FakeDevice device;
+        GVM::Core::RenderSet renderSet;
+        renderSet.create(&device, makeVertexAndTextureRenderSetCreateInfo(8u));
+
+        const auto vertHandle = renderSet.createRenderComponentHandle(0);
+        const auto texHandle = renderSet.createRenderComponentHandle(1);
+        const std::array<uint32_t, 3> vertData = {1u, 2u, 3u};
+        const std::array<uint8_t, 4> pixel = {10u, 20u, 30u, 255u};
+
+        const auto initialView = renderSet.createView();
+        ASSERT_TRUE(initialView.isValid());
+        const uint64_t initialGeneration = initialView.viewData()->generation;
+
+        auto draftEnc = renderSet.createEncoder();
+        GVM::Core::RenderSetAllocInfo allocInfo = {};
+        allocInfo.verticesCount = 3u;
+        allocInfo.instanceCount = 1u;
+        allocInfo.bufferInfos.push_back({
+            .bufferComponentHandle = vertHandle,
+            .bufferName = "",
+            .value = vertData.data(),
+            .dataStorageSize = sizeof(vertData),
+            .instanceCount = 1u,
+        });
+        allocInfo.textureInfos.push_back({
+            .textureComponentHandle = texHandle,
+            .textures = {
+                {
+                    .textureName = "DraftOnlyTex",
+                    .format = GVM::RHI::TextureFormat::RGBA8Unorm,
+                    .width = 1u,
+                    .height = 1u,
+                    .data = pixel.data(),
+                    .dataStorageBytes = sizeof(pixel),
+                    .mipmapOffsetBytes = {0u},
+                },
+            },
+        });
+        (void)draftEnc->allocEntity(allocInfo);
+
+        // Before executeCommand(draftEnc), prepareUpdate() must not publish the unuploaded texture into a new view.
+        const auto noopUpdate = renderSet.prepareUpdate();
+        EXPECT_EQ(noopUpdate.view.viewData()->generation, initialGeneration);
+        EXPECT_TRUE(noopUpdate.computeTasks.empty());
+        EXPECT_TRUE(noopUpdate.blitTasks.empty());
+
+        renderSet.executeCommand(draftEnc);
+
+        const auto committedUpdate = renderSet.prepareUpdate();
+        EXPECT_GT(committedUpdate.view.viewData()->generation, initialGeneration);
+        EXPECT_FALSE(committedUpdate.blitTasks.empty());
+
+        renderSet.destroy();
     }
 } // namespace

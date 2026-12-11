@@ -3,7 +3,6 @@
 #include <GVMRHI/GVMRHI.hpp>
 
 #include <cstdint>
-#include <stdexcept>
 
 namespace GVM::RHI::Detail
 {
@@ -35,23 +34,15 @@ namespace GVM::RHI::Detail
         return {.valid = true, .resolvedSize = resolvedSize};
     }
 
-    /** Validates usage, alignment and bounds for one encoder buffer input and resolves WholeSize in place; liveness and device ownership stay with the backend. */
+    /** Validates usage, alignment and bounds for one encoder buffer input and resolves WholeSize in place. */
     inline void validateEncoderBufferRange(BufferUsageFlags bufferUsage, uint64_t storageSize, BufferRange &range,
         BufferUsageFlags requiredUsage, uint32_t alignment)
     {
-        if ((bufferUsage & requiredUsage) != requiredUsage)
-        {
-            throw std::invalid_argument("Buffer usage does not match the operation.");
-        }
-        if (alignment == 0 || range.offset % alignment != 0 || range.offset >= storageSize)
-        {
-            throw std::out_of_range("Buffer offset is outside its allocation or misaligned.");
-        }
+        GVM_REQUIRE((bufferUsage & requiredUsage) == requiredUsage, "Buffer usage does not match the operation.");
+        GVM_REQUIRE(alignment != 0u && range.offset % alignment == 0u && range.offset < storageSize,
+            "Buffer offset is outside its allocation or misaligned.");
         const uint64_t length = range.size == WholeSize ? storageSize - range.offset : range.size;
-        if (length == 0 || length > storageSize - range.offset)
-        {
-            throw std::out_of_range("Buffer range is empty or exceeds its allocation.");
-        }
+        GVM_REQUIRE(length != 0u && length <= storageSize - range.offset, "Buffer range is empty or exceeds its allocation.");
         range.size = length;
     }
 } // namespace GVM::RHI::Detail

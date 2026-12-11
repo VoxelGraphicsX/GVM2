@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,8 +16,11 @@ namespace UGLC::CodeGen
     };
 
     /** Rejects unavailable tools or missing target information when binary emission is requested. */
-    void validateMetalCompilerOptions(const MetalCompilerOptions &options);
+    bool validateMetalCompilerOptions(const MetalCompilerOptions &options, std::string &errorOut);
 
     /** Compiles complete MSL into a metallib, removing intermediate files on success or failure. */
-    std::vector<uint8_t> compileMetalLibrary(const std::string &source, const MetalCompilerOptions &options);
+    std::optional<std::vector<uint8_t>> compileMetalLibrary(
+        const std::string &source,
+        const MetalCompilerOptions &options,
+        std::string &errorOut);
 }

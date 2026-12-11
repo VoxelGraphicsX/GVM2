@@ -22,7 +22,7 @@ namespace GVM::RHI::Private
     };
 
     /** Computes and validates one transfer footprint; stagingRowAlignment is the backend's staging row alignment, 1 when none. */
-    TextureCopyFootprint computeTextureCopyFootprint(
+    GVM_RHI_API TextureCopyFootprint computeTextureCopyFootprint(
         const char *apiName,
         TextureFormat format,
         const TextureDataLayout &layout,

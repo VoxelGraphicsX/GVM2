@@ -1,17 +1,20 @@
 #pragma once
+#include "GVMAssert.hpp"
+#include "GVMExport.hpp"
+#include "GVMVersion.hpp"
 #include "Submission.hpp"
 #include <EASTL/string.h>
 #include <EASTL/string_view.h>
 #include <EASTL/vector.h>
-#include <Utils/ResourcePool.hpp>
 #include <EASTL/intrusive_ptr.h>
+#include <EASTL/shared_ptr.h>
 #include <EASTL/functional.h>
 #include <EASTL/optional.h>
 #include <EASTL/span.h>
 #include <EASTL/variant.h>
 #include <cstddef>
+#include <functional>
 #include <iterator>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
@@ -52,50 +55,24 @@ namespace GVM::RHI
         eastl::vector<T> storage; // 真正的数据
 
     public:
-        MultipleElements(const T &value) // lvalue
-            : storage{value}
-        {
-        }
+        MultipleElements() = default;
+        MultipleElements(const T &value) : storage{value} {}
+        MultipleElements(T &&value) : storage{eastl::move(value)} {}
+        MultipleElements(std::initializer_list<T> il) : storage(il.begin(), il.end()) {}
 
-        MultipleElements(T &&value) // rvalue
-            : storage{eastl::move(value)}
-        {
-        }
-
-        MultipleElements(std::initializer_list<T> il)
-            : storage(il.begin(), il.end())
-        {
-        }
-
-        /* 其余成员保持不变 … */
-        /* ----------- 构造函数 ----------- */
-        MultipleElements() = default; // 空容器
-                                      /*  explicit MultipleElements(uint64_t n) : storage(n) {} // 指定长度
-                                      MultipleElements(uint64_t n, const T &value) : storage(n, value) {}
-                               */
         template <ArrayCompatible<T> R>
-        MultipleElements(const R &r)
-            : storage(std::data(r), std::data(r) + std::size(r))
-        {
-        }
+        MultipleElements(const R &r) : storage(std::data(r), std::data(r) + std::size(r)) {}
 
-        /* ------ 新增：接收任意数量的单个 T ------ */
         template <typename... U>
-        // requires(sizeof...(U) > 1) // && (std::same_as<T, std::decay_t<U>> && ...))
-        MultipleElements(U &&...elems) // a,b,c…
-            : storage{eastl::forward<U>(elems)...}
-        {
-        } // 直接列表初始化 vector
+            requires (sizeof...(U) >= 1u && !(sizeof...(U) == 1u && (std::is_same_v<std::remove_cvref_t<U>, MultipleElements> || ...)))
+        MultipleElements(U &&...elems) : storage{eastl::forward<U>(elems)...} {}
 
-        /* ----------- 赋值：标量 ----------- */
         MultipleElements &operator=(const T &value)
         {
-            // std::fill(storage.begin(), storage.end(), value);
             storage = {value};
             return *this;
         }
 
-        /* ----------- 赋值：范围 ----------- */
         template <ArrayCompatible<T> R>
         MultipleElements &operator=(const R &r)
         {
@@ -103,61 +80,18 @@ namespace GVM::RHI
             return *this;
         }
 
-        /* -------- 可选：几条便捷转发，保持和 eastl::vector 的用法一致 -------- */
-        operator eastl::vector<T> &() noexcept
-        {
-            return storage;
-        }
-        operator const eastl::vector<T> &() const noexcept
-        {
-            return storage;
-        }
-
-        /* ----------- 类 array 的访问 ----------- */
-        T &operator[](uint64_t i)
-        {
-            return storage[i];
-        }
-        const T &operator[](uint64_t i) const
-        {
-            return storage[i];
-        }
-
-        /* ----------- 迭代器（range‑based for） ----------- */
-        auto begin() noexcept
-        {
-            return storage.begin();
-        }
-        auto end() noexcept
-        {
-            return storage.end();
-        }
-        auto begin() const noexcept
-        {
-            return storage.begin();
-        }
-        auto end() const noexcept
-        {
-            return storage.end();
-        }
-
-        /* ----------- 常用辅助 ----------- */
-        uint64_t size() const noexcept
-        {
-            return storage.size();
-        }
-        T *data() noexcept
-        {
-            return storage.data();
-        }
-        const T *data() const noexcept
-        {
-            return storage.data();
-        }
-        bool empty() const noexcept
-        {
-            return storage.empty();
-        }
+        operator eastl::vector<T> &() noexcept { return storage; }
+        operator const eastl::vector<T> &() const noexcept { return storage; }
+        T &operator[](uint64_t i) { return storage[i]; }
+        const T &operator[](uint64_t i) const { return storage[i]; }
+        auto begin() noexcept { return storage.begin(); }
+        auto end() noexcept { return storage.end(); }
+        auto begin() const noexcept { return storage.begin(); }
+        auto end() const noexcept { return storage.end(); }
+        uint64_t size() const noexcept { return storage.size(); }
+        T *data() noexcept { return storage.data(); }
+        const T *data() const noexcept { return storage.data(); }
+        bool empty() const noexcept { return storage.empty(); }
     };
 
     enum class SwapchainNextTextureQueryStatus
@@ -167,7 +101,6 @@ namespace GVM::RHI
         Outdated = 0x00000002,
         Lost = 0x00000003,
         OutOfMemory = 0x00000004,
-        DeviceLost = 0x00000005,
         Force32 = 0x7FFFFFFF
     };
     enum class VertexFormat
@@ -462,10 +395,10 @@ namespace GVM::RHI
 
     struct Color
     {
-        double r;
-        double g;
-        double b;
-        double a;
+        double r = 0.0;
+        double g = 0.0;
+        double b = 0.0;
+        double a = 0.0;
     };
 
     typedef Flags ShaderStageFlags;
@@ -584,7 +517,7 @@ namespace GVM::RHI
     };
     enum class TessellationPartitionMode
     {
-        TessellationPartitionMode_Integer = 0, /* Vulkan: vk::TessellationDomainOrigin::UpperLeft  EqualSpacing */
+        TessellationPartitionMode_Integer = 0, 
         TessellationPartitionMode_FractionalEven,
         TessellationPartitionMode_FractionalOdd,
         TessellationPartitionMode_Pow2,
@@ -602,52 +535,137 @@ namespace GVM::RHI
 
     struct Extent3D
     {
-        uint32_t width;
-        uint32_t height;
-        uint32_t depth;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint32_t depth = 0u;
     };
     struct Origin3D
     {
-        uint32_t x;
-        uint32_t y;
-        uint32_t z;
+        uint32_t x = 0u;
+        uint32_t y = 0u;
+        uint32_t z = 0u;
     };
-    class InstanceImpl;
-    class DeviceImpl;
-    class QueueImpl;
-    class SwapchainImpl;
-    class BufferImpl;
+    class GVM_RHI_API InstanceImpl;
+    class GVM_RHI_API DeviceImpl;
+    class GVM_RHI_API QueueImpl;
+    class GVM_RHI_API SwapchainImpl;
+    class GVM_RHI_API BufferImpl;
     struct BufferRange;
-    class QuerySetImpl;
-    class SamplerImpl;
-    class TextureImpl;
-    class TextureViewImpl;
-    class CommandEncoderImpl;
-    class BlitPassEncoderImpl;
-    class ComputePassEncoderImpl;
-    class RenderPassEncoderImpl;
+    class GVM_RHI_API QuerySetImpl;
+    class GVM_RHI_API SamplerImpl;
+    class GVM_RHI_API TextureImpl;
+    class GVM_RHI_API TextureViewImpl;
+    class GVM_RHI_API CommandEncoderImpl;
+    class GVM_RHI_API BlitPassEncoderImpl;
+    class GVM_RHI_API ComputePassEncoderImpl;
+    class GVM_RHI_API RenderPassEncoderImpl;
 
-    class ShaderModuleImpl;
-    class BindGroupLayoutImpl;
-    class PipelineLayoutImpl;
-    class ArgumentsImpl;
-    class ComputePipelineImpl;
-    class RenderPipelineImpl;
-    class BindGroupImpl;
-    class LoggerImpl;
+    class GVM_RHI_API ShaderModuleImpl;
+    class GVM_RHI_API BindGroupLayoutImpl;
+    class GVM_RHI_API PipelineLayoutImpl;
+    class GVM_RHI_API ArgumentsImpl;
+    class GVM_RHI_API ComputePipelineImpl;
+    class GVM_RHI_API RenderPipelineImpl;
+    class GVM_RHI_API BindGroupImpl;
+    class GVM_RHI_API LoggerImpl;
+
+    /** Transitional intrusive smart-pointer handle adding .isNull() compatibility over eastl::intrusive_ptr. */
+    template <class T>
+    class ResourceRef : public eastl::intrusive_ptr<T>
+    {
+    public:
+        using Base = eastl::intrusive_ptr<T>;
+        using Base::Base;
+
+        ResourceRef() noexcept = default;
+        ResourceRef(std::nullptr_t) noexcept : Base(nullptr) {}
+        ResourceRef(const Base &other) : Base(other) {}
+        ResourceRef(Base &&other) noexcept : Base(eastl::move(other)) {}
+        ResourceRef(const ResourceRef &) = default;
+        ResourceRef(ResourceRef &&) noexcept = default;
+
+        template <class U>
+            requires std::is_convertible_v<U *, T *>
+        ResourceRef(const eastl::intrusive_ptr<U> &other) : Base(other) {}
+        template <class U>
+            requires std::is_convertible_v<U *, T *>
+        ResourceRef(eastl::intrusive_ptr<U> &&other) noexcept : Base(other.detach(), false) {}
+        template <class U>
+            requires std::is_convertible_v<U *, T *>
+        ResourceRef(const ResourceRef<U> &other) : Base(other) {}
+        template <class U>
+            requires std::is_convertible_v<U *, T *>
+        ResourceRef(ResourceRef<U> &&other) noexcept : Base(other.detach(), false) {}
+
+        ResourceRef &operator=(const ResourceRef &) = default;
+        ResourceRef &operator=(ResourceRef &&) noexcept = default;
+        ResourceRef &operator=(T *ptr)
+        {
+            Base::operator=(ptr);
+            return *this;
+        }
+        ResourceRef &operator=(const Base &other)
+        {
+            Base::operator=(other);
+            return *this;
+        }
+        ResourceRef &operator=(Base &&other) noexcept
+        {
+            Base::operator=(eastl::move(other));
+            return *this;
+        }
+        template <class U>
+            requires std::is_convertible_v<U *, T *>
+        ResourceRef &operator=(const eastl::intrusive_ptr<U> &other)
+        {
+            Base::operator=(other);
+            return *this;
+        }
+        template <class U>
+            requires std::is_convertible_v<U *, T *>
+        ResourceRef &operator=(eastl::intrusive_ptr<U> &&other) noexcept
+        {
+            ResourceRef(eastl::move(other)).swap(*this);
+            return *this;
+        }
+        template <class U>
+            requires std::is_convertible_v<U *, T *>
+        ResourceRef &operator=(const ResourceRef<U> &other)
+        {
+            Base::operator=(other);
+            return *this;
+        }
+        template <class U>
+            requires std::is_convertible_v<U *, T *>
+        ResourceRef &operator=(ResourceRef<U> &&other) noexcept
+        {
+            ResourceRef(eastl::move(other)).swap(*this);
+            return *this;
+        }
+
+        [[nodiscard]] bool isNull() const noexcept { return this->get() == nullptr; }
+    };
+
+    template <class T, class U> inline bool operator==(const ResourceRef<T> &lhs, const ResourceRef<U> &rhs) noexcept { return lhs.get() == rhs.get(); }
+    template <class T, class U> inline bool operator!=(const ResourceRef<T> &lhs, const ResourceRef<U> &rhs) noexcept { return lhs.get() != rhs.get(); }
+    template <class T, class U> inline bool operator<(const ResourceRef<T> &lhs, const ResourceRef<U> &rhs) noexcept { return std::less<const void *>{}(lhs.get(), rhs.get()); }
+    template <class T> inline bool operator==(const ResourceRef<T> &lhs, std::nullptr_t) noexcept { return lhs.get() == nullptr; }
+    template <class T> inline bool operator==(std::nullptr_t, const ResourceRef<T> &rhs) noexcept { return rhs.get() == nullptr; }
+    template <class T> inline bool operator!=(const ResourceRef<T> &lhs, std::nullptr_t) noexcept { return lhs.get() != nullptr; }
+    template <class T> inline bool operator!=(std::nullptr_t, const ResourceRef<T> &rhs) noexcept { return rhs.get() != nullptr; }
+    template <class T, class U> requires std::is_convertible_v<U *, const T *> inline bool operator==(const ResourceRef<T> &lhs, U *rhs) noexcept { return lhs.get() == rhs; }
+    template <class T, class U> requires std::is_convertible_v<U *, const T *> inline bool operator==(U *lhs, const ResourceRef<T> &rhs) noexcept { return lhs == rhs.get(); }
+    template <class T, class U> requires std::is_convertible_v<U *, const T *> inline bool operator!=(const ResourceRef<T> &lhs, U *rhs) noexcept { return lhs.get() != rhs; }
+    template <class T, class U> requires std::is_convertible_v<U *, const T *> inline bool operator!=(U *lhs, const ResourceRef<T> &rhs) noexcept { return lhs != rhs.get(); }
 
     using Instance = InstanceImpl *;
     using Device = DeviceImpl *;
     using Queue = QueueImpl *;
     using Swapchain = SwapchainImpl *;
-    using Buffer = xGE::Utils::ResourceHandle<BufferImpl>;
-    using BufferPool = xGE::Utils::ResourcePool<BufferImpl>;
-    using Texture = xGE::Utils::ResourceHandle<TextureImpl>;
-    using TexturePool = xGE::Utils::ResourcePool<TextureImpl>;
-    using TextureView = xGE::Utils::ResourceHandle<TextureViewImpl>;
-    using TextureViewPool = xGE::Utils::ResourcePool<TextureViewImpl>;
-    using Sampler = xGE::Utils::ResourceHandle<SamplerImpl>;
-    using SamplerPool = xGE::Utils::ResourcePool<SamplerImpl>;
+    using Buffer = ResourceRef<BufferImpl>;
+    using Texture = ResourceRef<TextureImpl>;
+    using TextureView = ResourceRef<TextureViewImpl>;
+    using Sampler = ResourceRef<SamplerImpl>;
     using QuerySet = eastl::intrusive_ptr<QuerySetImpl>;
 
     using CommandEncoder = eastl::intrusive_ptr<CommandEncoderImpl>;
@@ -765,19 +783,6 @@ namespace GVM::RHI
         CpuProbeConfig cpuProbe = {};
     };
 
-    /// Configures the built-in runtime diagnostics overlay that RHI queues can append to submitted frames.
-    struct RuntimeDiagnosticsOverlayConfig
-    {
-        Bool enabled = False;
-        Bool showFps = True;
-        Bool showPassTimes = True;
-        Bool showResources = True;
-        uint32_t maxPassScopes = 128u;
-        uint32_t maxResourceRows = 256u;
-        uint32_t maxTextGlyphs = 4096u;
-        uint32_t timestampReadbackLatencyFrames = 2u;
-    };
-
     /// Identifies the coarse resource type reported by a diagnostics resource snapshot.
     enum class DiagnosticsResourceKind
     {
@@ -813,18 +818,12 @@ namespace GVM::RHI
         eastl::vector<uint8_t> initialData;
     };
 
-    struct DeviceLostInfo;
     struct InstanceDescriptor
     {
         GraphicsBackend preferredBackend = GraphicsBackend::Undefined;
         Bool hasLoggingConfig = False;
         LoggingConfig logging = {};
-        RuntimeDiagnosticsOverlayConfig diagnosticsOverlay = {};
         PipelineCacheConfig pipelineCache = {};
-        /// Invoked at most once per device, synchronously on the thread whose call detected the
-        /// loss, possibly while backend locks are held; it must not call back into the device,
-        /// its queues or swapchains (it may record the info for the application's own loop).
-        eastl::function<void(const DeviceLostInfo &)> deviceLostCallback;
     };
 
     /// Identifies which native window-system object is carried by a NativeSurfaceDescriptor.
@@ -854,14 +853,12 @@ namespace GVM::RHI
     struct SwapchainDescriptor
     {
         NativeSurfaceDescriptor nativeSurface = {};
-        void *A = nullptr;
-        void *B = nullptr;
     };
 
     struct SwapchainQueryResult
     {
         Texture texture;
-        SwapchainNextTextureQueryStatus status;
+        SwapchainNextTextureQueryStatus status = SwapchainNextTextureQueryStatus::Success;
     };
 
     struct RenderToSwapchainDescriptor
@@ -1056,9 +1053,9 @@ namespace GVM::RHI
     struct RenderPassDepthStencilAttachment
     {
         TextureView view;
-        LoadOp depthLoadOp;
-        StoreOp depthStoreOp;
-        float depthClearValue;
+        LoadOp depthLoadOp = LoadOp::Clear;
+        StoreOp depthStoreOp = StoreOp::Store;
+        float depthClearValue = 1.0f;
         Bool pixelLocal = false;
     };
 
@@ -1068,6 +1065,7 @@ namespace GVM::RHI
         uint64_t colorReadMask = 0u;
         uint64_t colorWriteMask = 0u;
         Bool depthWrite = false;
+        Bool depthRead = false;
 
         bool operator==(const PixelLocalPassAttachmentAccess &) const = default;
     };
@@ -1107,8 +1105,8 @@ namespace GVM::RHI
     struct BufferDescriptor
     {
         eastl::string label;
-        BufferUsageFlags usage;
-        uint64_t size;
+        BufferUsageFlags usage = BufferUsage::None;
+        uint64_t size = 0u;
     };
 
     struct IndirectRenderCommand
@@ -1131,27 +1129,27 @@ namespace GVM::RHI
     struct SamplerDescriptor
     {
         eastl::string label;
-        AddressMode addressModeU;
-        AddressMode addressModeV;
-        AddressMode addressModeW;
-        FilterMode magFilter;
-        FilterMode minFilter;
-        MipmapFilterMode mipmapFilter;
-        float lodMinClamp;
-        float lodMaxClamp;
-        CompareFunction compare;
-        uint16_t maxAnisotropy = 0;
+        AddressMode addressModeU = AddressMode::ClampToEdge;
+        AddressMode addressModeV = AddressMode::ClampToEdge;
+        AddressMode addressModeW = AddressMode::ClampToEdge;
+        FilterMode magFilter = FilterMode::Nearest;
+        FilterMode minFilter = FilterMode::Nearest;
+        MipmapFilterMode mipmapFilter = MipmapFilterMode::Nearest;
+        float lodMinClamp = 0.0f;
+        float lodMaxClamp = 32.0f;
+        CompareFunction compare = CompareFunction::Undefined;
+        uint16_t maxAnisotropy = 1u;
     };
 
     struct TextureDescriptor
     {
         eastl::string label;
-        TextureUsageFlags usage;
+        TextureUsageFlags usage = TextureUsage::None;
         TextureDimension dimension = TextureDimension::e2D;
-        Extent3D size = {0, 0, 1};
-        TextureFormat format;
-        uint32_t mipLevelCount = 1;
-        uint32_t arrayLayerCount = 1;
+        Extent3D size = {0u, 0u, 1u};
+        TextureFormat format = TextureFormat::Undefined;
+        uint32_t mipLevelCount = 1u;
+        uint32_t arrayLayerCount = 1u;
         TextureStorageMode storageMode = TextureStorageMode::Persistent;
     };
     struct TextureViewDescriptor
@@ -1167,9 +1165,9 @@ namespace GVM::RHI
     };
     struct VertexAttribute
     {
-        VertexFormat format;
-        uint64_t offset;
-        uint32_t shaderLocation;
+        VertexFormat format = VertexFormat::Undefined;
+        uint64_t offset = 0u;
+        uint32_t shaderLocation = 0u;
     };
 
     struct ShaderModuleDescriptor
@@ -1183,7 +1181,7 @@ namespace GVM::RHI
 
     struct VertexBufferLayout
     {
-        uint64_t arrayStride;
+        uint64_t arrayStride = 0u;
         VertexStepMode stepMode = VertexStepMode::Vertex;
         eastl::vector<VertexAttribute> attributes;
     };
@@ -1203,9 +1201,9 @@ namespace GVM::RHI
 
     struct ColorTargetState
     {
-        TextureFormat format;
-        BlendState blend;
-        Bool blendEnabled;
+        TextureFormat format = TextureFormat::Undefined;
+        BlendState blend = {};
+        Bool blendEnabled = False;
         ColorWriteMaskFlags writeMask = ColorWriteMask::All;
         Bool pixelLocal = false;
     };
@@ -1239,12 +1237,12 @@ namespace GVM::RHI
         TessellationStageDescriptor control;    /* TCS / HS */
         TessellationStageDescriptor evaluation; /* TES / DS */
 
-        uint32_t patchControlPoints; /* 1-32 (Vulkan), 1-32 (DX12), 1-32 (Metal) */
-        TessellationPartitionMode partitionMode;
-        TessellationOutputTopology outputTopology;
+        uint32_t patchControlPoints = 0u; /* 1-32 (Vulkan), 1-32 (DX12), 1-32 (Metal) */
+        TessellationPartitionMode partitionMode = TessellationPartitionMode::TessellationPartitionMode_Integer;
+        TessellationOutputTopology outputTopology = TessellationOutputTopology::TessellationOutputTopology_TriangleCW;
 
 
-        uint32_t maxTessellationFactor = 0; /* 1-64，默认 64 */
+        uint32_t maxTessellationFactor = 0u; /* 1-64，默认 64 */
     };
 
     struct FragmentState
@@ -1256,17 +1254,15 @@ namespace GVM::RHI
 
     struct PrimitiveState
     {
-        PrimitiveTopology topology;
-        IndexFormat stripIndexFormat;
-        FrontFace frontFace;
-        CullMode cullMode;
+        PrimitiveTopology topology = PrimitiveTopology::TriangleList;
+        IndexFormat stripIndexFormat = IndexFormat::Undefined;
+        FrontFace frontFace = FrontFace::CCW;
+        CullMode cullMode = CullMode::None;
     };
     struct BufferBindingLayout
     {
         BufferBindingType type = BufferBindingType::Undefined;
         StorageBufferAccess access = StorageBufferAccess::Undefined;
-        // Bool hasDynamicOffset;
-        // uint64_t minBindingSize;
     };
 
     struct SamplerBindingLayout
@@ -1289,13 +1285,13 @@ namespace GVM::RHI
 
     struct BindGroupLayoutEntry
     {
-        uint32_t binding;
-        uint32_t maxCount = 1;
-        ShaderStageFlags visibility;
-        BufferBindingLayout buffer;
-        SamplerBindingLayout sampler;
-        TextureBindingLayout texture;
-        StorageTextureBindingLayout storageTexture;
+        uint32_t binding = 0u;
+        uint32_t maxCount = 1u;
+        ShaderStageFlags visibility = ShaderStage::None;
+        BufferBindingLayout buffer = {};
+        SamplerBindingLayout sampler = {};
+        TextureBindingLayout texture = {};
+        StorageTextureBindingLayout storageTexture = {};
     };
 
     struct BindGroupLayoutDescriptor
@@ -1326,6 +1322,8 @@ namespace GVM::RHI
         uint32_t byteSize = 0;
         eastl::vector<ArgumentBufferLayout> buffers;
         eastl::vector<ArgumentResourceLayout> resources;
+        /// True when the shader samples device-wide bindless handles stored in storage buffers without scalar resource slots.
+        bool usesBindlessResourceTable = false;
     };
 
     struct PipelineLayoutDescriptor
@@ -1335,14 +1333,14 @@ namespace GVM::RHI
         ArgumentLayoutDescriptor arguments;
     };
 
-    /** Describes a borrowed buffer interval without retaining the buffer or its native storage. */
+    /** Retains a live buffer handle and byte interval. WholeSize resolves to the remaining storage. */
     struct BufferRange
     {
         Buffer buffer;
         uint64_t offset = 0;
         uint64_t size = WholeSize;
         BufferRange() = default;
-        /** Captures a live buffer interval; throws std::invalid_argument for a null buffer and std::out_of_range when the range exceeds its storage. WholeSize resolves to the remaining storage. */
+        /** Captures a live buffer interval; aborts via GVM_REQUIRE on null buffer or out-of-range bounds. WholeSize resolves to the remaining storage. */
         BufferRange(Buffer buffer, uint64_t offset = 0, uint64_t size = WholeSize);
 
         void reset()
@@ -1394,7 +1392,6 @@ namespace GVM::RHI
         uint32_t workgroupX = 0;
         uint32_t workgroupY = 0;
         uint32_t workgroupZ = 0;
-        // eastl::vector<ConstantEntry> constants;
     };
 
     struct ComputePipelineDescriptor
@@ -1417,7 +1414,7 @@ namespace GVM::RHI
         PixelLocalPassAttachmentAccess pixelLocalAttachmentAccess = {};
     };
 
-    struct ResourceObject
+    struct GVM_RHI_API ResourceObject
     {
     protected:
         eastl::string mLabelName;
@@ -1430,7 +1427,7 @@ namespace GVM::RHI
         virtual ~ResourceObject() = default;
     };
 
-    class RefCountedObject
+    class GVM_RHI_API RefCountedObject
     {
         eastl::atomic<int> mRefCount = 0;
 
@@ -1443,6 +1440,22 @@ namespace GVM::RHI
         int getReferenceCount() const
         {
             return mRefCount.load(eastl::memory_order_acquire);
+        }
+        /**
+         * Atomically increments the strong reference count only when at least one reference is still alive.
+         * Used by weak non-owning caches (such as per-texture view caches) to promote safely without racing destruction.
+         */
+        bool tryAddRef() noexcept
+        {
+            int count = mRefCount.load(eastl::memory_order_relaxed);
+            while (count > 0)
+            {
+                if (mRefCount.compare_exchange_weak(count, count + 1, eastl::memory_order_acq_rel, eastl::memory_order_relaxed))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
         virtual void AddRef()
         {
@@ -1458,7 +1471,7 @@ namespace GVM::RHI
         virtual ~RefCountedObject() = default;
     };
 
-    class LoggerImpl : public RefCountedObject
+    class GVM_RHI_API LoggerImpl : public RefCountedObject
     {
     public:
         virtual GraphicsBackend getBackend() const = 0;
@@ -1479,7 +1492,7 @@ namespace GVM::RHI
 
     using Logger = eastl::intrusive_ptr<LoggerImpl>;
 
-    class InstanceImpl
+    class GVM_RHI_API InstanceImpl
     {
     public:
         virtual GraphicsBackend getBackend() const = 0;
@@ -1503,34 +1516,6 @@ namespace GVM::RHI
         uint64_t pageAllocationCount = 0;  // cumulative native page creations, for observing reuse
     };
 
-    /** Thrown when an Args parameter page cannot fit the page budget even after waiting for all submitted work. */
-    class ArgumentMemoryExhausted : public std::runtime_error
-    {
-    public:
-        using std::runtime_error::runtime_error;
-    };
-
-    /// Identifies why a device became unusable.
-    enum class DeviceLostReason
-    {
-        GpuFault,         // the driver or GPU reported the loss
-        SubmissionFailed, // a submission failed after queue resource-state tracking had advanced (Vulkan)
-    };
-
-    /// Describes a device loss; delivered once through InstanceDescriptor::deviceLostCallback and kept for DeviceImpl::getLostInfo.
-    struct DeviceLostInfo
-    {
-        DeviceLostReason reason = DeviceLostReason::GpuFault;
-        eastl::string message;
-    };
-
-    /// Thrown by GPU-work and object-creation calls once the device is lost.
-    class DeviceLostError : public std::runtime_error
-    {
-    public:
-        using std::runtime_error::runtime_error;
-    };
-
     /// Selects a queue compatible with the workload, without requiring a distinct GPU engine.
     enum class QueuePreference
     {
@@ -1546,7 +1531,7 @@ namespace GVM::RHI
         uint32_t index = 0;
     };
 
-    class DeviceImpl
+    class GVM_RHI_API DeviceImpl
     {
     public:
         // virtual createQueue() = 0;
@@ -1554,11 +1539,6 @@ namespace GVM::RHI
         /// Returns a stable compatible queue; single-queue devices alias every valid request to getMainQueue().
         /// Graphics always selects the canonical main queue. Backends may override compute and transfer placement.
         virtual Queue getQueue(const QueueDescriptor &descriptor);
-        /** Returns the recorded device loss; empty while the device is healthy. GPU-work and
-            object-creation calls throw DeviceLostError once a loss is recorded; free*, destroy,
-            and read-only getters never throw because of loss. To recover, destroy the device,
-            call Instance::createDevice() again, and recreate all resources. */
-        virtual eastl::optional<DeviceLostInfo> getLostInfo() const = 0;
         virtual TimestampQuerySupport getTimestampQuerySupport() const = 0;
         /// Reports unsupported pass counters unless a backend overrides this default implementation.
         virtual PassCounterQuerySupport getPassCounterQuerySupport() const;
@@ -1566,11 +1546,9 @@ namespace GVM::RHI
         virtual DeviceMemoryProperties getMemoryProperties() const = 0;
         /** Returns the current per-heap budget and usage; cheap enough to call once per frame. Reporting
             only: the RHI never evicts or changes allocation policy based on it. Independent of
-            setArgumentMemoryBudget (the Args parameter-page cap). Read-only: never throws because of device loss. */
+            setArgumentMemoryBudget (the Args parameter-page cap). */
         virtual DeviceMemoryBudget getMemoryBudget() const = 0;
-        /// Returns the runtime diagnostics overlay configuration captured when the instance was created.
-        virtual RuntimeDiagnosticsOverlayConfig getDiagnosticsOverlayConfig() const = 0;
-        /// Returns a live-resource snapshot for the runtime diagnostics overlay without forcing GPU synchronization.
+        /// Returns a live-resource snapshot for diagnostics tooling without forcing GPU synchronization.
         virtual DiagnosticsResourceSnapshot getDiagnosticsResourceSnapshot() const = 0;
         /// Returns the device's pipeline cache contents for the caller to persist and pass back through InstanceDescriptor::pipelineCache on the next run; empty when the backend does not persist pipeline caches (Metal relies on the system shader cache).
         virtual eastl::vector<uint8_t> getPipelineCacheData() const = 0;
@@ -1578,34 +1556,14 @@ namespace GVM::RHI
         virtual QuerySet createQuerySet(const QuerySetDescriptor &descriptor) = 0;
         virtual Texture createTexture(const TextureDescriptor &descriptor) = 0;
         /**
-         * Creates a compute pipeline. Equivalent descriptors, ignoring label, return the same object,
-         * which keeps the first creator's label; objects no caller references are released after a
-         * later Queue::submit.
+         * Immutable device objects (pipelines, shader modules, bind group layouts, pipeline layouts) are
+         * deduplicated by descriptor content (ignoring label, keeping the first creator's label); unreferenced
+         * objects are released after a later Queue::submit.
          */
         virtual ComputePipeline createComputePipeline(const ComputePipelineDescriptor &descriptor) = 0;
-        /**
-         * Creates a render pipeline. Equivalent descriptors, ignoring label, return the same object,
-         * which keeps the first creator's label; objects no caller references are released after a
-         * later Queue::submit.
-         */
         virtual RenderPipeline createRenderPipeline(const RenderPipelineDescriptor &descriptor) = 0;
-        /**
-         * Creates a shader module. Equivalent descriptors, ignoring label, return the same object,
-         * which keeps the first creator's label; objects no caller references are released after a
-         * later Queue::submit.
-         */
         virtual ShaderModule createShaderModule(const ShaderModuleDescriptor &descriptor) = 0;
-        /**
-         * Creates a bind group layout. Equivalent descriptors, ignoring label, return the same object,
-         * which keeps the first creator's label; objects no caller references are released after a
-         * later Queue::submit.
-         */
         virtual BindGroupLayout createBindGroupLayout(const BindGroupLayoutDescriptor &descriptor) = 0;
-        /**
-         * Creates a pipeline layout. Equivalent descriptors, ignoring label, return the same object,
-         * which keeps the first creator's label; objects no caller references are released after a
-         * later Queue::submit.
-         */
         virtual PipelineLayout createPipelineLayout(const PipelineLayoutDescriptor &descriptor) = 0;
         virtual BindGroup createBindGroup(const BindGroupDescriptor &descriptor) = 0;
         /** Creates an immutable argument snapshot, retaining native allocations immediately. */
@@ -1618,18 +1576,9 @@ namespace GVM::RHI
         virtual Logger getLogger() const = 0;
 
         // Lifetime contract:
-        // GVMRHI allows user-side code to end a resource's logical lifetime immediately via
-        // freeBuffer/freeTexture/freeSampler as soon as that resource is no longer needed by
-        // future API calls. Backend implementations must treat these calls as retirement
-        // requests, not as permission to physically destroy the native object synchronously
-        // while in-flight GPU work may still reference it.
-        //
-        // Backends that do not get automatic driver/runtime retention must implement explicit
-        // deferred destruction (for example submit serials, fences, frame retirement queues,
-        // or equivalent hazard tracking) behind these entry points.
-        virtual void freeBuffer(Buffer buffer) = 0;
-        virtual void freeTexture(Texture texture) = 0;
-        virtual void freeSampler(Sampler sampler) = 0;
+        // Buffer, Texture, TextureView, and Sampler are natively reference-counted RAII handles.
+        // Callers must release all resource handles before destroying the owning Device/Instance;
+        // destroying a Device while resources remain alive aborts via GVM_REQUIRE.
 
         /// Creates a host-driven 64-bit monotonic timeline usable with RHI::waitAny on submissions from this device.
         virtual HostTimeline createHostTimeline();
@@ -1643,20 +1592,20 @@ namespace GVM::RHI
     };
 
     /// Owns the bytes of one queued readback; becomes ready once the submission that executes the copy completes.
-    class ReadbackImpl : public RefCountedObject
+    class GVM_RHI_API ReadbackImpl : public RefCountedObject
     {
     public:
         /// Reports whether the data is available; callable from any thread.
         virtual bool isReady() const = 0;
-        /// Blocks until the executing submission completes and the data is available; throws std::logic_error if the queue has not submitted the read yet.
+        /// Blocks until the executing submission completes and the data is available; aborts via GVM_REQUIRE if the queue has not submitted the read yet.
         virtual void wait() = 0;
-        /// Returns the bytes; throws std::logic_error before isReady(). For host-visible sources read without a staging copy, the bytes alias the buffer's mapped memory and reflect later GPU writes to that buffer.
+        /// Returns the bytes; aborts via GVM_REQUIRE before isReady(). For host-visible sources read without a staging copy, the bytes alias the buffer's mapped memory and reflect later GPU writes to that buffer.
         virtual eastl::span<const uint8_t> getData() const = 0;
         virtual ~ReadbackImpl() = default;
     };
     using Readback = eastl::intrusive_ptr<ReadbackImpl>;
 
-    class QueueImpl
+    class GVM_RHI_API QueueImpl
     {
     public:
         /// Reports timestamp query support and valid counter bits for this specific queue.
@@ -1719,7 +1668,7 @@ namespace GVM::RHI
         static const eastl::shared_ptr<Private::SubmissionState> &getSubmissionState(const Submission &submission);
     };
 
-    class SwapchainImpl
+    class GVM_RHI_API SwapchainImpl
     {
     public:
         virtual MultipleElements<TextureFormat> getSupportedFormats() const = 0;
@@ -1729,7 +1678,7 @@ namespace GVM::RHI
         virtual void destroy() = 0;
         virtual ~SwapchainImpl() = default;
     };
-    class BlitPassEncoderImpl : public ResourceObject, public RefCountedObject
+    class GVM_RHI_API BlitPassEncoderImpl : public ResourceObject, public RefCountedObject
     {
     public:
         virtual void copyBufferToBuffer(BufferRange source, BufferRange destination) = 0;
@@ -1744,7 +1693,7 @@ namespace GVM::RHI
         virtual ~BlitPassEncoderImpl() = default;
     };
 
-    class ComputePassEncoderImpl : public ResourceObject, public RefCountedObject
+    class GVM_RHI_API ComputePassEncoderImpl : public ResourceObject, public RefCountedObject
     {
     public:
         virtual void setPipeline(ComputePipeline pipeline) = 0;
@@ -1753,11 +1702,16 @@ namespace GVM::RHI
         virtual void setArguments(Arguments arguments) = 0;
         virtual void dispatchWorkgroups(uint32_t x, uint32_t y, uint32_t z) = 0;
         virtual void dispatchWorkgroupsIndirect(BufferRange indirectBuffer) = 0;
+        /**
+         * Copies multiple disjoint byte regions from source to destination via the backend's shared compute copy kernel.
+         * Supports arbitrary byte offsets and sizes. Overwrites the pass's currently bound compute pipeline and bind group 0.
+         */
+        virtual void copyBufferToBufferMultipleRegion(Buffer source, Buffer destination, Buffer regions, uint32_t regionCount) = 0;
         virtual void end() = 0;
         virtual ~ComputePassEncoderImpl() = default;
     };
 
-    class RenderPassEncoderImpl : public ResourceObject, public RefCountedObject
+    class GVM_RHI_API RenderPassEncoderImpl : public ResourceObject, public RefCountedObject
     {
     public:
         virtual void setScissorRect(uint32_t x, uint32_t y, uint32_t width, uint32_t height) = 0;
@@ -1793,7 +1747,7 @@ namespace GVM::RHI
         virtual ~RenderPassEncoderImpl() = default;
     };
 
-    class CommandEncoderImpl : public ResourceObject, public RefCountedObject
+    class GVM_RHI_API CommandEncoderImpl : public ResourceObject, public RefCountedObject
     {
     public:
         virtual void begin() = 0;
@@ -1806,7 +1760,7 @@ namespace GVM::RHI
         virtual ~CommandEncoderImpl() = default;
     };
 
-    class QuerySetImpl : public ResourceObject, public RefCountedObject
+    class GVM_RHI_API QuerySetImpl : public ResourceObject, public RefCountedObject
     {
     public:
         virtual QueryType getType() const = 0;
@@ -1815,27 +1769,22 @@ namespace GVM::RHI
         virtual ~QuerySetImpl() = default;
     };
 
-    class ShaderModuleImpl : public ResourceObject, public RefCountedObject
+    class GVM_RHI_API ShaderModuleImpl : public ResourceObject, public RefCountedObject
     {
     public:
         virtual ~ShaderModuleImpl() = default;
     };
 
-    class BufferImpl : public ResourceObject
+    class GVM_RHI_API BufferImpl : public ResourceObject, public RefCountedObject
     {
     public:
         virtual uint64_t getStorageSize() const = 0;
         // Buffers that expose CPU-visible memory must follow a strict map -> access range -> unmap
-        // sequence. Backends are allowed to throw on getMappedRange/getConstMappedRange when the
-        // buffer is not currently mapped.
+        // sequence. Calling getMappedRange/getConstMappedRange while unmapped aborts via GVM_REQUIRE.
         virtual void map() = 0;
         virtual void const *getConstMappedRange(uint64_t offset, uint64_t size) const = 0;
         virtual void *getMappedRange(uint64_t offset, uint64_t size) const = 0;
         virtual void unmap() = 0;
-        // Backend teardown hook. This is expected to run only when the backend/device has
-        // decided the native buffer is safe to retire. User-facing code should request
-        // retirement through Device::freeBuffer rather than assuming immediate physical free.
-        virtual void destroy() = 0;
         virtual ~BufferImpl() = default;
     };
 
@@ -1844,19 +1793,13 @@ namespace GVM::RHI
         , offset(offset)
         , size(size)
     {
-        if (buffer.isNull() || buffer.get() == nullptr)
-        {
-            throw std::invalid_argument("BufferRange requires a buffer.");
-        }
+        GVM_REQUIRE(!buffer.isNull(), "BufferRange requires a buffer.");
         const uint64_t bufferSize = buffer->getStorageSize();
-        if (offset > bufferSize || (size != WholeSize && size > bufferSize - offset))
-        {
-            throw std::out_of_range("BufferRange exceeds its buffer.");
-        }
+        GVM_REQUIRE(offset <= bufferSize && (size == WholeSize || size <= bufferSize - offset), "BufferRange exceeds its buffer.");
         this->size = size == WholeSize ? bufferSize - offset : size;
     }
 
-    class GpuTimestampFrameProfiler
+    class GVM_RHI_API GpuTimestampFrameProfiler
     {
     public:
         struct Scope
@@ -1866,180 +1809,19 @@ namespace GVM::RHI
             PassCounterWrites counterWrites = {};
         };
 
-        void init(Device device, uint32_t maxScopes, const eastl::string &label = "GpuTimestampFrameProfiler")
-        {
-            if (device == nullptr)
-            {
-                throw std::invalid_argument("GpuTimestampFrameProfiler::init requires a valid device.");
-            }
-            if (maxScopes == 0u)
-            {
-                throw std::invalid_argument("GpuTimestampFrameProfiler::init requires at least one scope.");
-            }
-            if (maxScopes > QuerySetIndexUndefined / 2u)
-            {
-                throw std::out_of_range("GpuTimestampFrameProfiler::init maxScopes is too large.");
-            }
-
-            mDevice = device;
-            mSupport = device->getTimestampQuerySupport();
-            if (mSupport.supported == False || mSupport.passTimestampWritesSupported == False)
-            {
-                throw std::runtime_error("GpuTimestampFrameProfiler::init requires pass timestamp query support.");
-            }
-
-            mMaxScopes = maxScopes;
-            mNextQuery = 0u;
-            mScopes.clear();
-            mScopes.reserve(maxScopes);
-
-            QuerySetDescriptor querySetDescriptor = {};
-            querySetDescriptor.label = label + ".queries";
-            querySetDescriptor.type = QueryType::Timestamp;
-            querySetDescriptor.count = maxScopes * 2u;
-            mQuerySet = device->createQuerySet(querySetDescriptor);
-
-            BufferDescriptor bufferDescriptor = {};
-            bufferDescriptor.label = label + ".resolve";
-            bufferDescriptor.usage = BufferUsage::QueryResolve | BufferUsage::CopySrc;
-            bufferDescriptor.size = static_cast<uint64_t>(querySetDescriptor.count) * sizeof(uint64_t);
-            mResolveBuffer = device->createBuffer(bufferDescriptor);
-        }
-
-        void reset()
-        {
-            mNextQuery = 0u;
-            mScopes.clear();
-        }
-
-        Scope writePass(const eastl::string &label)
-        {
-            if (mQuerySet == nullptr)
-            {
-                throw std::logic_error("GpuTimestampFrameProfiler::writePass was called before init.");
-            }
-            if (mScopes.size() >= mMaxScopes)
-            {
-                throw std::out_of_range("GpuTimestampFrameProfiler::writePass exceeded maxScopes.");
-            }
-
-            Scope scope = {};
-            scope.label = label;
-            scope.timestampWrites.querySet = mQuerySet;
-            scope.timestampWrites.beginningOfPassWriteIndex = mNextQuery++;
-            scope.timestampWrites.endOfPassWriteIndex = mNextQuery++;
-            mScopes.push_back(scope);
-            return scope;
-        }
-
-        void resolve(CommandEncoder encoder)
-        {
-            if (encoder == nullptr)
-            {
-                throw std::invalid_argument("GpuTimestampFrameProfiler::resolve requires a valid command encoder.");
-            }
-            if (mQuerySet == nullptr || mResolveBuffer.isNull())
-            {
-                throw std::logic_error("GpuTimestampFrameProfiler::resolve was called before init.");
-            }
-            if (mNextQuery == 0u)
-            {
-                return;
-            }
-
-            encoder->resolveQuerySet(mQuerySet, 0u, mNextQuery, BufferRange(mResolveBuffer, 0u, static_cast<uint64_t>(mNextQuery) * sizeof(uint64_t)));
-        }
-
-        void readbackBlocking(Queue queue, eastl::vector<TimestampRawResult> &outResults)
-        {
-            if (queue == nullptr)
-            {
-                throw std::invalid_argument("GpuTimestampFrameProfiler::readbackBlocking requires a valid queue.");
-            }
-            if (mResolveBuffer.isNull())
-            {
-                throw std::logic_error("GpuTimestampFrameProfiler::readbackBlocking was called before init.");
-            }
-
-            outResults.clear();
-            outResults.resize(mNextQuery);
-            if (mNextQuery == 0u)
-            {
-                return;
-            }
-
-            static_assert(sizeof(TimestampRawResult) == sizeof(uint64_t));
-            const uint64_t readbackBytes = static_cast<uint64_t>(mNextQuery) * sizeof(TimestampRawResult);
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#elif defined(__clang__)
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-#endif
-            /* Readback stays on the deprecated synchronous path so callers that already submit+block keep the same timing. */
-                        queue->readBuffer(BufferRange(mResolveBuffer, 0u, readbackBytes), outResults.data(), readbackBytes);
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#elif defined(__clang__)
-#pragma clang diagnostic pop
-#endif
-            eastl::vector<CommandEncoder> noUserEncoders;
-            queue->submit(noUserEncoders);
-        }
-
-        eastl::vector<TimestampRangeResult> buildRangeResults(const eastl::vector<TimestampRawResult> &rawResults) const
-        {
-            eastl::vector<TimestampRangeResult> results;
-            results.reserve(mScopes.size());
-            for (const Scope &scope : mScopes)
-            {
-                const uint32_t beginIndex = scope.timestampWrites.beginningOfPassWriteIndex;
-                const uint32_t endIndex = scope.timestampWrites.endOfPassWriteIndex;
-                if (beginIndex >= rawResults.size() || endIndex >= rawResults.size())
-                {
-                    continue;
-                }
-
-                TimestampRangeResult result = {};
-                result.label = scope.label;
-                result.beginIndex = beginIndex;
-                result.endIndex = endIndex;
-                result.beginRaw = rawResults[beginIndex].value;
-                result.endRaw = rawResults[endIndex].value;
-                result.durationNs = calculateTimestampDurationNs(mSupport, result.beginRaw, result.endRaw);
-                results.push_back(result);
-            }
-            return results;
-        }
-
-        QuerySet getQuerySet() const
-        {
-            return mQuerySet;
-        }
-
-        Buffer getResolveBuffer() const
-        {
-            return mResolveBuffer;
-        }
-
-        uint32_t getUsedQueryCount() const
-        {
-            return mNextQuery;
-        }
-
-        const TimestampQuerySupport &getSupport() const
-        {
-            return mSupport;
-        }
-
-        const eastl::vector<Scope> &getScopes() const
-        {
-            return mScopes;
-        }
+        void init(Device device, uint32_t maxScopes, const eastl::string &label = "GpuTimestampFrameProfiler");
+        void reset();
+        Scope writePass(const eastl::string &label);
+        void resolve(CommandEncoder encoder);
+        void readbackBlocking(Queue queue, eastl::vector<TimestampRawResult> &outResults);
+        eastl::vector<TimestampRangeResult> buildRangeResults(const eastl::vector<TimestampRawResult> &rawResults) const;
+        QuerySet getQuerySet() const { return mQuerySet; }
+        Buffer getResolveBuffer() const { return mResolveBuffer; }
+        uint32_t getUsedQueryCount() const { return mNextQuery; }
+        const TimestampQuerySupport &getSupport() const { return mSupport; }
+        const eastl::vector<Scope> &getScopes() const { return mScopes; }
 
     private:
-        Device mDevice = nullptr;
         QuerySet mQuerySet = nullptr;
         Buffer mResolveBuffer;
         TimestampQuerySupport mSupport = {};
@@ -2048,7 +1830,7 @@ namespace GVM::RHI
         uint32_t mNextQuery = 0u;
     };
 
-    class GpuPassCounterFrameProfiler
+    class GVM_RHI_API GpuPassCounterFrameProfiler
     {
     public:
         struct Scope
@@ -2057,260 +1839,26 @@ namespace GVM::RHI
             PassCounterWrites counterWrites = {};
         };
 
-        void init(Device device, uint32_t maxScopes, const eastl::string &label = "GpuPassCounterFrameProfiler")
-        {
-            if (device == nullptr)
-            {
-                throw std::invalid_argument("GpuPassCounterFrameProfiler::init requires a valid device.");
-            }
-            if (maxScopes == 0u)
-            {
-                throw std::invalid_argument("GpuPassCounterFrameProfiler::init requires at least one scope.");
-            }
-            if (maxScopes > QuerySetIndexUndefined / 2u)
-            {
-                throw std::out_of_range("GpuPassCounterFrameProfiler::init maxScopes is too large.");
-            }
-
-            mDevice = device;
-            mSupport = device->getPassCounterQuerySupport();
-            if (mSupport.supported == False)
-            {
-                eastl::string message = "GpuPassCounterFrameProfiler::init requires pass counter query support.";
-                if (mSupport.unsupportedReason != nullptr && mSupport.unsupportedReason[0] != '\0')
-                {
-                    message += " ";
-                    message += mSupport.unsupportedReason;
-                }
-                throw std::runtime_error(message.c_str());
-            }
-
-            mMaxScopes = maxScopes;
-            mNextQuery = 0u;
-            mScopes.clear();
-            mScopes.reserve(maxScopes);
-
-            QuerySetDescriptor stageDescriptor = {};
-            stageDescriptor.label = label + ".stage_utilization";
-            stageDescriptor.type = QueryType::PassCounterStageUtilization;
-            stageDescriptor.count = maxScopes * 2u;
-            mStageUtilizationQuerySet = device->createQuerySet(stageDescriptor);
-
-            QuerySetDescriptor statisticDescriptor = {};
-            statisticDescriptor.label = label + ".statistics";
-            statisticDescriptor.type = QueryType::PassCounterStatistic;
-            statisticDescriptor.count = maxScopes * 2u;
-            mStatisticQuerySet = device->createQuerySet(statisticDescriptor);
-
-            BufferDescriptor stageBufferDescriptor = {};
-            stageBufferDescriptor.label = label + ".stage_utilization.resolve";
-            stageBufferDescriptor.usage = BufferUsage::QueryResolve | BufferUsage::CopySrc;
-            stageBufferDescriptor.size = static_cast<uint64_t>(stageDescriptor.count) * sizeof(PassCounterStageUtilizationRawResult);
-            mStageUtilizationResolveBuffer = device->createBuffer(stageBufferDescriptor);
-
-            BufferDescriptor statisticBufferDescriptor = {};
-            statisticBufferDescriptor.label = label + ".statistics.resolve";
-            statisticBufferDescriptor.usage = BufferUsage::QueryResolve | BufferUsage::CopySrc;
-            statisticBufferDescriptor.size = static_cast<uint64_t>(statisticDescriptor.count) * sizeof(PassCounterStatisticRawResult);
-            mStatisticResolveBuffer = device->createBuffer(statisticBufferDescriptor);
-        }
-
-        void reset()
-        {
-            mNextQuery = 0u;
-            mScopes.clear();
-        }
-
-        Scope writePass(const eastl::string &label)
-        {
-            if (mStageUtilizationQuerySet == nullptr || mStatisticQuerySet == nullptr)
-            {
-                throw std::logic_error("GpuPassCounterFrameProfiler::writePass was called before init.");
-            }
-            if (mScopes.size() >= mMaxScopes)
-            {
-                throw std::out_of_range("GpuPassCounterFrameProfiler::writePass exceeded maxScopes.");
-            }
-
-            Scope scope = {};
-            scope.label = label;
-            scope.counterWrites.stageUtilizationQuerySet = mStageUtilizationQuerySet;
-            scope.counterWrites.stageUtilizationBeginIndex = mNextQuery++;
-            scope.counterWrites.stageUtilizationEndIndex = mNextQuery++;
-            scope.counterWrites.statisticQuerySet = mStatisticQuerySet;
-            scope.counterWrites.statisticBeginIndex = scope.counterWrites.stageUtilizationBeginIndex;
-            scope.counterWrites.statisticEndIndex = scope.counterWrites.stageUtilizationEndIndex;
-            mScopes.push_back(scope);
-            return scope;
-        }
-
-        void resolve(CommandEncoder encoder)
-        {
-            if (encoder == nullptr)
-            {
-                throw std::invalid_argument("GpuPassCounterFrameProfiler::resolve requires a valid command encoder.");
-            }
-            if (mStageUtilizationQuerySet == nullptr || mStatisticQuerySet == nullptr ||
-                mStageUtilizationResolveBuffer.isNull() || mStatisticResolveBuffer.isNull())
-            {
-                throw std::logic_error("GpuPassCounterFrameProfiler::resolve was called before init.");
-            }
-            if (mNextQuery == 0u)
-            {
-                return;
-            }
-
-            encoder->resolveQuerySet(
-                mStageUtilizationQuerySet,
-                0u,
-                mNextQuery,
-                BufferRange(
-                    mStageUtilizationResolveBuffer,
-                    0u,
-                    static_cast<uint64_t>(mNextQuery) * sizeof(PassCounterStageUtilizationRawResult)));
-            encoder->resolveQuerySet(
-                mStatisticQuerySet,
-                0u,
-                mNextQuery,
-                BufferRange(
-                    mStatisticResolveBuffer,
-                    0u,
-                    static_cast<uint64_t>(mNextQuery) * sizeof(PassCounterStatisticRawResult)));
-        }
-
+        void init(Device device, uint32_t maxScopes, const eastl::string &label = "GpuPassCounterFrameProfiler");
+        void reset();
+        Scope writePass(const eastl::string &label);
+        void resolve(CommandEncoder encoder);
         void readbackBlocking(
             Queue queue,
             eastl::vector<PassCounterStageUtilizationRawResult> &outStageResults,
-            eastl::vector<PassCounterStatisticRawResult> &outStatisticResults)
-        {
-            if (queue == nullptr)
-            {
-                throw std::invalid_argument("GpuPassCounterFrameProfiler::readbackBlocking requires a valid queue.");
-            }
-            if (mStageUtilizationResolveBuffer.isNull() || mStatisticResolveBuffer.isNull())
-            {
-                throw std::logic_error("GpuPassCounterFrameProfiler::readbackBlocking was called before init.");
-            }
-
-            outStageResults.clear();
-            outStatisticResults.clear();
-            outStageResults.resize(mNextQuery);
-            outStatisticResults.resize(mNextQuery);
-            if (mNextQuery == 0u)
-            {
-                return;
-            }
-
-            const uint64_t stageReadbackBytes =
-                static_cast<uint64_t>(mNextQuery) * sizeof(PassCounterStageUtilizationRawResult);
-            const uint64_t statisticReadbackBytes =
-                static_cast<uint64_t>(mNextQuery) * sizeof(PassCounterStatisticRawResult);
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#elif defined(__clang__)
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-#endif
-            /* Readback stays on the deprecated synchronous path so callers that already submit+block keep the same timing. */
-                        queue->readBuffer(BufferRange(mStageUtilizationResolveBuffer, 0u, stageReadbackBytes), outStageResults.data(), stageReadbackBytes);
-                        queue->readBuffer(BufferRange(mStatisticResolveBuffer, 0u, statisticReadbackBytes), outStatisticResults.data(), statisticReadbackBytes);
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#elif defined(__clang__)
-#pragma clang diagnostic pop
-#endif
-            eastl::vector<CommandEncoder> noUserEncoders;
-            queue->submit(noUserEncoders);
-        }
-
+            eastl::vector<PassCounterStatisticRawResult> &outStatisticResults);
         eastl::vector<PassCounterRangeResult> buildRangeResults(
             const eastl::vector<PassCounterStageUtilizationRawResult> &stageRawResults,
-            const eastl::vector<PassCounterStatisticRawResult> &statisticRawResults) const
-        {
-            eastl::vector<PassCounterRangeResult> results;
-            results.reserve(mScopes.size());
-            for (const Scope &scope : mScopes)
-            {
-                const uint32_t stageBeginIndex = scope.counterWrites.stageUtilizationBeginIndex;
-                const uint32_t stageEndIndex = scope.counterWrites.stageUtilizationEndIndex;
-                const uint32_t statisticBeginIndex = scope.counterWrites.statisticBeginIndex;
-                const uint32_t statisticEndIndex = scope.counterWrites.statisticEndIndex;
-                if (stageBeginIndex >= stageRawResults.size() || stageEndIndex >= stageRawResults.size() ||
-                    statisticBeginIndex >= statisticRawResults.size() || statisticEndIndex >= statisticRawResults.size())
-                {
-                    continue;
-                }
-
-                PassCounterRangeResult result = {};
-                result.label = scope.label;
-                result.stageBeginIndex = stageBeginIndex;
-                result.stageEndIndex = stageEndIndex;
-                result.statisticBeginIndex = statisticBeginIndex;
-                result.statisticEndIndex = statisticEndIndex;
-
-#define GVM_PASS_COUNTER_DELTA(fieldName) stageRawResults[stageEndIndex].fieldName - stageRawResults[stageBeginIndex].fieldName
-                result.stage.totalCycles = GVM_PASS_COUNTER_DELTA(totalCycles);
-                result.stage.vertexCycles = GVM_PASS_COUNTER_DELTA(vertexCycles);
-                result.stage.tessellationCycles = GVM_PASS_COUNTER_DELTA(tessellationCycles);
-                result.stage.postTessellationVertexCycles = GVM_PASS_COUNTER_DELTA(postTessellationVertexCycles);
-                result.stage.fragmentCycles = GVM_PASS_COUNTER_DELTA(fragmentCycles);
-                result.stage.renderTargetCycles = GVM_PASS_COUNTER_DELTA(renderTargetCycles);
-#undef GVM_PASS_COUNTER_DELTA
-
-#define GVM_PASS_COUNTER_DELTA(fieldName) statisticRawResults[statisticEndIndex].fieldName - statisticRawResults[statisticBeginIndex].fieldName
-                result.statistic.tessellationInputPatches = GVM_PASS_COUNTER_DELTA(tessellationInputPatches);
-                result.statistic.vertexInvocations = GVM_PASS_COUNTER_DELTA(vertexInvocations);
-                result.statistic.postTessellationVertexInvocations = GVM_PASS_COUNTER_DELTA(postTessellationVertexInvocations);
-                result.statistic.clipperInvocations = GVM_PASS_COUNTER_DELTA(clipperInvocations);
-                result.statistic.clipperPrimitivesOut = GVM_PASS_COUNTER_DELTA(clipperPrimitivesOut);
-                result.statistic.fragmentInvocations = GVM_PASS_COUNTER_DELTA(fragmentInvocations);
-                result.statistic.fragmentsPassed = GVM_PASS_COUNTER_DELTA(fragmentsPassed);
-                result.statistic.computeKernelInvocations = GVM_PASS_COUNTER_DELTA(computeKernelInvocations);
-#undef GVM_PASS_COUNTER_DELTA
-
-                results.push_back(result);
-            }
-            return results;
-        }
-
-        QuerySet getStageUtilizationQuerySet() const
-        {
-            return mStageUtilizationQuerySet;
-        }
-
-        QuerySet getStatisticQuerySet() const
-        {
-            return mStatisticQuerySet;
-        }
-
-        Buffer getStageUtilizationResolveBuffer() const
-        {
-            return mStageUtilizationResolveBuffer;
-        }
-
-        Buffer getStatisticResolveBuffer() const
-        {
-            return mStatisticResolveBuffer;
-        }
-
-        uint32_t getUsedQueryCount() const
-        {
-            return mNextQuery;
-        }
-
-        const PassCounterQuerySupport &getSupport() const
-        {
-            return mSupport;
-        }
-
-        const eastl::vector<Scope> &getScopes() const
-        {
-            return mScopes;
-        }
+            const eastl::vector<PassCounterStatisticRawResult> &statisticRawResults) const;
+        QuerySet getStageUtilizationQuerySet() const { return mStageUtilizationQuerySet; }
+        QuerySet getStatisticQuerySet() const { return mStatisticQuerySet; }
+        Buffer getStageUtilizationResolveBuffer() const { return mStageUtilizationResolveBuffer; }
+        Buffer getStatisticResolveBuffer() const { return mStatisticResolveBuffer; }
+        uint32_t getUsedQueryCount() const { return mNextQuery; }
+        const PassCounterQuerySupport &getSupport() const { return mSupport; }
+        const eastl::vector<Scope> &getScopes() const { return mScopes; }
 
     private:
-        Device mDevice = nullptr;
         QuerySet mStageUtilizationQuerySet = nullptr;
         QuerySet mStatisticQuerySet = nullptr;
         Buffer mStageUtilizationResolveBuffer;
@@ -2321,50 +1869,50 @@ namespace GVM::RHI
         uint32_t mNextQuery = 0u;
     };
 
-    class BindGroupLayoutImpl : public ResourceObject, public RefCountedObject
+    class GVM_RHI_API BindGroupLayoutImpl : public ResourceObject, public RefCountedObject
     {
     public:
         virtual ~BindGroupLayoutImpl() = default;
     };
 
-    class BindGroupImpl : public ResourceObject, public RefCountedObject
+    class GVM_RHI_API BindGroupImpl : public ResourceObject, public RefCountedObject
     {
     public:
         virtual ~BindGroupImpl() = default;
     };
 
     /** Owns one immutable backend argument snapshot; tasks may share or record it more than once. */
-    class ArgumentsImpl : public RefCountedObject
+    class GVM_RHI_API ArgumentsImpl : public RefCountedObject
     {
     public:
         virtual ~ArgumentsImpl() = default;
     };
 
-    class PipelineLayoutImpl : public ResourceObject, public RefCountedObject
+    class GVM_RHI_API PipelineLayoutImpl : public ResourceObject, public RefCountedObject
     {
     public:
         virtual ~PipelineLayoutImpl() = default;
     };
 
-    class ComputePipelineImpl : public ResourceObject, public RefCountedObject
+    class GVM_RHI_API ComputePipelineImpl : public ResourceObject, public RefCountedObject
     {
     public:
         virtual ~ComputePipelineImpl() = default;
     };
 
-    class RenderPipelineImpl : public ResourceObject, public RefCountedObject
+    class GVM_RHI_API RenderPipelineImpl : public ResourceObject, public RefCountedObject
     {
     public:
         virtual ~RenderPipelineImpl() = default;
     };
 
-    class SamplerImpl : public ResourceObject
+    class GVM_RHI_API SamplerImpl : public ResourceObject, public RefCountedObject
     {
     public:
         virtual ~SamplerImpl() = default;
     };
 
-    class TextureImpl : public ResourceObject
+    class GVM_RHI_API TextureImpl : public ResourceObject, public RefCountedObject
     {
     public:
         virtual TextureView createView(const TextureViewDescriptor &descriptor) = 0;
@@ -2387,14 +1935,16 @@ namespace GVM::RHI
         {
             return getDepth() > 1u ? TextureDimension::e3D : TextureDimension::e2D;
         }
-        // Backend teardown hook. As with BufferImpl::destroy, this is part of the backend's
-        // retirement path after Device::freeTexture has determined the native texture can be
-        // released safely.
-        virtual void destroy() = 0;
+        /// Returns the storage mode of this texture allocation (e.g. Persistent or TransientAttachment).
+        [[nodiscard]]
+        virtual TextureStorageMode getStorageMode() const
+        {
+            return TextureStorageMode::Persistent;
+        }
         virtual ~TextureImpl() = default;
     };
 
-    class TextureViewImpl : public ResourceObject
+    class GVM_RHI_API TextureViewImpl : public ResourceObject, public RefCountedObject
     {
     public:
         /// Returns the parent allocation for graph hazard analysis, or null when identity is unavailable.
@@ -2411,29 +1961,18 @@ namespace GVM::RHI
         /// Returns the mip-adjusted height exposed by this view for attachment layout decisions.
         [[nodiscard]]
         virtual uint32_t getHeight() const = 0;
-        // Backend teardown hook for view-side native objects owned by a retired texture/view.
-        virtual void destroy() = 0;
+        /// Returns an opaque 64-bit backend bindless handle (Metal MTLResourceID or Vulkan global argument-table slot).
+        [[nodiscard]]
+        virtual uint64_t getBindlessHandle() const { return 0u; }
         virtual ~TextureViewImpl() = default;
     };
-    Instance createInstance(const InstanceDescriptor &descriptor = {});
-    void setLoggingConfig(Instance instance, const LoggingConfig &config);
-    LoggingConfig getLoggingConfig(Instance instance);
-    inline Logger getLogger(Instance instance)
-    {
-        return instance != nullptr ? instance->getLogger() : Logger{};
-    }
-    inline Logger getDeviceLogger(Device device)
-    {
-        return device != nullptr ? device->getLogger() : Logger{};
-    }
-    inline bool shouldLog(const Logger &logger, LogLevel level)
-    {
-        return logger != nullptr && logger->shouldLog(level);
-    }
-    inline bool shouldLogChannel(const Logger &logger, LogChannel channel, LogLevel level)
-    {
-        return logger != nullptr && logger->shouldLogChannel(channel, level);
-    }
+    GVM_RHI_API Instance createInstance(const InstanceDescriptor &descriptor = {});
+    GVM_RHI_API void setLoggingConfig(Instance instance, const LoggingConfig &config);
+    GVM_RHI_API LoggingConfig getLoggingConfig(Instance instance);
+    inline Logger getLogger(Instance instance) { return instance != nullptr ? instance->getLogger() : Logger{}; }
+    inline Logger getDeviceLogger(Device device) { return device != nullptr ? device->getLogger() : Logger{}; }
+    inline bool shouldLog(const Logger &logger, LogLevel level) { return logger != nullptr && logger->shouldLog(level); }
+    inline bool shouldLogChannel(const Logger &logger, LogChannel channel, LogLevel level) { return logger != nullptr && logger->shouldLogChannel(channel, level); }
     inline void flushLogger(const Logger &logger)
     {
         if (logger != nullptr)
@@ -2441,48 +1980,48 @@ namespace GVM::RHI
             logger->flush();
         }
     }
-    inline void logMessage(
-        const Logger &logger,
-        LogLevel level,
-        eastl::string_view category,
-        eastl::string_view message)
+    inline void logMessage(const Logger &logger, LogLevel level, eastl::string_view category, eastl::string_view message)
     {
         if (logger != nullptr)
         {
             logger->log(level, category, message);
         }
     }
-    inline void logChannelMessage(
-        const Logger &logger,
-        LogChannel channel,
-        LogLevel level,
-        eastl::string_view category,
-        eastl::string_view message)
+    inline void logChannelMessage(const Logger &logger, LogChannel channel, LogLevel level, eastl::string_view category, eastl::string_view message)
     {
         if (logger != nullptr)
         {
             logger->logChannel(channel, level, category, message);
         }
     }
-    inline void logTraceMessage(const Logger &logger, eastl::string_view category, eastl::string_view message)
-    {
-        logMessage(logger, LogLevel::Trace, category, message);
-    }
-    inline void logDebugMessage(const Logger &logger, eastl::string_view category, eastl::string_view message)
-    {
-        logMessage(logger, LogLevel::Debug, category, message);
-    }
-    inline void logInfoMessage(const Logger &logger, eastl::string_view category, eastl::string_view message)
-    {
-        logMessage(logger, LogLevel::Info, category, message);
-    }
-    inline void logWarnMessage(const Logger &logger, eastl::string_view category, eastl::string_view message)
-    {
-        logMessage(logger, LogLevel::Warn, category, message);
-    }
-    inline void logErrorMessage(const Logger &logger, eastl::string_view category, eastl::string_view message)
-    {
-        logMessage(logger, LogLevel::Error, category, message);
-    }
-    void destroyInstance(Instance instance);
+    inline void logTraceMessage(const Logger &logger, eastl::string_view category, eastl::string_view message) { logMessage(logger, LogLevel::Trace, category, message); }
+    inline void logDebugMessage(const Logger &logger, eastl::string_view category, eastl::string_view message) { logMessage(logger, LogLevel::Debug, category, message); }
+    inline void logInfoMessage(const Logger &logger, eastl::string_view category, eastl::string_view message) { logMessage(logger, LogLevel::Info, category, message); }
+    inline void logWarnMessage(const Logger &logger, eastl::string_view category, eastl::string_view message) { logMessage(logger, LogLevel::Warn, category, message); }
+    inline void logErrorMessage(const Logger &logger, eastl::string_view category, eastl::string_view message) { logMessage(logger, LogLevel::Error, category, message); }
+    GVM_RHI_API void destroyInstance(Instance instance);
 } // namespace GVM::RHI
+
+namespace eastl
+{
+    template <class T>
+    struct hash<GVM::RHI::ResourceRef<T>>
+    {
+        size_t operator()(const GVM::RHI::ResourceRef<T> &ref) const noexcept
+        {
+            return eastl::hash<const T *>{}(ref.get());
+        }
+    };
+} // namespace eastl
+
+namespace std
+{
+    template <class T>
+    struct hash<GVM::RHI::ResourceRef<T>>
+    {
+        size_t operator()(const GVM::RHI::ResourceRef<T> &ref) const noexcept
+        {
+            return std::hash<const T *>{}(ref.get());
+        }
+    };
+} // namespace std

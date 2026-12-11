@@ -1,25 +1,35 @@
 #include "GraphDevice.hpp"
 #include <EASTL/algorithm.h>
 #include <EASTL/fixed_vector.h>
-#include <stdexcept>
+#include <GVMRHI/GVMAssert.hpp>
 
 namespace GVM::Core::Private
 {
+    namespace
+    {
+        /** Invokes and immediately clears every non-empty completion callback in callbacks. */
+        void invokeAndClearCallbacks(eastl::vector<eastl::function<void()>> &callbacks) noexcept
+        {
+            for (auto &callback : callbacks)
+            {
+                if (callback)
+                {
+                    callback();
+                    callback = nullptr;
+                }
+            }
+        }
+    } // namespace
+
     GraphDevice::GraphDevice(RHI::DeviceImpl &device)
         : mDevice(device)
     {
         mQueues.push_back(device.getQueue({.prefer = RHI::QueuePreference::Graphics}));
-        if (mQueues.front() == nullptr)
-        {
-            throw std::invalid_argument("GPU graph runtime requires a graphics-capable queue.");
-        }
+        GVM_REQUIRE(mQueues.front() != nullptr, "GPU graph runtime requires a graphics-capable queue.");
         for (const auto preference : {RHI::QueuePreference::Compute, RHI::QueuePreference::Transfer})
         {
             auto *candidate = device.getQueue({.prefer = preference});
-            if (candidate == nullptr)
-            {
-                throw std::invalid_argument("GPU graph requires a compatible queue for each pass kind.");
-            }
+            GVM_REQUIRE(candidate != nullptr, "GPU graph requires a compatible queue for each pass kind.");
             const auto found = eastl::find(mQueues.begin(), mQueues.end(), candidate);
             const auto index = static_cast<uint32_t>(found - mQueues.begin());
             if (found == mQueues.end())
@@ -27,17 +37,6 @@ namespace GVM::Core::Private
                 mQueues.push_back(candidate);
             }
             (preference == RHI::QueuePreference::Compute ? mCandidates.compute : mCandidates.transfer) = index;
-        }
-        for (size_t queueIndex = 0; queueIndex < mQueues.size() && queueIndex < mEncoderBudgets.size(); ++queueIndex)
-        {
-            const uint32_t rawCap = mQueues[queueIndex]->getMaxUnsubmittedCommandEncoderCount();
-            const uint32_t capacity = eastl::max(rawCap, kBatchSubmitEncoderOverhead + 2u);
-            const uint32_t maxPasses = capacity > 13u
-                ? eastl::min(192u, capacity - 9u)
-                : eastl::max(1u, capacity - kBatchSubmitEncoderOverhead - 1u);
-            mEncoderBudgets[queueIndex].capacity = capacity;
-            mEncoderBudgets[queueIndex].maxBatchPasses = maxPasses;
-            mEncoderBudgets[queueIndex].maxRootReservation = maxPasses + kBatchSubmitEncoderOverhead;
         }
     }
 
@@ -88,190 +87,19 @@ namespace GVM::Core::Private
         return result;
     }
 
-    RHI::DeviceImpl &GraphDevice::device() const
-    {
-        return mDevice;
-    }
+    RHI::DeviceImpl &GraphDevice::device() const { return mDevice; }
     RHI::Queue GraphDevice::queue(uint32_t index) const
     {
-        return mQueues.at(index);
+        GVM_REQUIRE(index < mQueues.size(), "GraphDevice::queue index out of range.");
+        return mQueues[index];
     }
-    PassQueues GraphDevice::candidates() const
-    {
-        return mCandidates;
-    }
+    PassQueues GraphDevice::candidates() const { return mCandidates; }
 
-    bool GraphDevice::canReserveEncoderBudgetLocked(const QueueEncoderBudget &budget, uint32_t count, bool speculative) noexcept
-    {
-        if (count == 0u)
-        {
-            return true;
-        }
-        if (speculative)
-        {
-            if (budget.capacity <= budget.maxRootReservation)
-            {
-                return false;
-            }
-            for (const auto &waiter : budget.waiters)
-            {
-                if (!waiter.speculative)
-                {
-                    return false;
-                }
-            }
-            const uint32_t speculativeLimit = budget.capacity - budget.maxRootReservation;
-            return count <= speculativeLimit && budget.reserved <= speculativeLimit - count;
-        }
-        if (budget.reserved == 0u)
-        {
-            return true;
-        }
-        return count <= budget.capacity && budget.reserved <= budget.capacity - count;
-    }
-
-    uint32_t GraphDevice::maxBatchPassCount(uint32_t queueIndex) const noexcept
-    {
-        if (queueIndex >= mEncoderBudgets.size())
-        {
-            return 1u;
-        }
-        return mEncoderBudgets[queueIndex].maxBatchPasses;
-    }
-
-    bool GraphDevice::canReserveQueueEncoders(uint32_t queueIndex, uint32_t count, bool speculative) const noexcept
-    {
-        if (queueIndex >= mEncoderBudgets.size())
-        {
-            return false;
-        }
-        const QueueEncoderBudget &budget = mEncoderBudgets[queueIndex];
-        std::lock_guard lock(budget.mutex);
-        return canReserveEncoderBudgetLocked(budget, count, speculative);
-    }
-
-    bool GraphDevice::canEverReserveSpeculatively(uint32_t queueIndex, uint32_t count) const noexcept
-    {
-        if (queueIndex >= mEncoderBudgets.size())
-        {
-            return false;
-        }
-        const QueueEncoderBudget &budget = mEncoderBudgets[queueIndex];
-        if (budget.capacity <= budget.maxRootReservation)
-        {
-            return false;
-        }
-        return count <= (budget.capacity - budget.maxRootReservation);
-    }
-
-    bool GraphDevice::tryReserveQueueEncoders(uint32_t queueIndex, uint32_t count, bool speculative) noexcept
-    {
-        if (queueIndex >= mEncoderBudgets.size())
-        {
-            return false;
-        }
-        QueueEncoderBudget &budget = mEncoderBudgets[queueIndex];
-        std::lock_guard lock(budget.mutex);
-        if (!canReserveEncoderBudgetLocked(budget, count, speculative))
-        {
-            return false;
-        }
-        budget.reserved += count;
-        return true;
-    }
-
-    void GraphDevice::releaseQueueEncoders(uint32_t queueIndex, uint32_t count) noexcept
-    {
-        if (queueIndex >= mEncoderBudgets.size() || count == 0u)
-        {
-            return;
-        }
-        eastl::vector<eastl::function<void()>> toWake;
-        {
-            QueueEncoderBudget &budget = mEncoderBudgets[queueIndex];
-            std::lock_guard lock(budget.mutex);
-            budget.reserved = budget.reserved > count ? (budget.reserved - count) : 0u;
-            if (!budget.waiters.empty())
-            {
-                toWake.reserve(budget.waiters.size());
-                while (!budget.waiters.empty())
-                {
-                    toWake.push_back(eastl::move(budget.waiters.front().callback));
-                    budget.waiters.pop_front();
-                }
-            }
-        }
-        for (auto &callback : toWake)
-        {
-            if (callback)
-            {
-                callback();
-            }
-        }
-    }
-
-    bool GraphDevice::waitForQueueEncoders(
-        uint32_t queueIndex,
-        uint32_t count,
-        bool speculative,
-        const void *owner,
-        eastl::function<void()> callback)
-    {
-        if (queueIndex >= mEncoderBudgets.size() || !callback)
-        {
-            return false;
-        }
-        eastl::function<void()> replacedCallback;
-        {
-            QueueEncoderBudget &budget = mEncoderBudgets[queueIndex];
-            std::lock_guard lock(budget.mutex);
-            if (canReserveEncoderBudgetLocked(budget, count, speculative))
-            {
-                return false;
-            }
-            for (auto &existing : budget.waiters)
-            {
-                if (existing.owner == owner)
-                {
-                    existing.speculative = existing.speculative && speculative;
-                    replacedCallback = eastl::move(existing.callback);
-                    existing.callback = eastl::move(callback);
-                    return true;
-                }
-            }
-            budget.waiters.push_back({owner, speculative, eastl::move(callback)});
-        }
-        return true;
-    }
-
-    void GraphDevice::cancelQueueEncoderWaiters(const void *owner) noexcept
-    {
-        if (owner == nullptr)
-        {
-            return;
-        }
-        eastl::vector<eastl::function<void()>> cancelledCallbacks;
-        for (auto &budget : mEncoderBudgets)
-        {
-            std::lock_guard lock(budget.mutex);
-            for (auto it = budget.waiters.begin(); it != budget.waiters.end();)
-            {
-                if (it->owner == owner)
-                {
-                    cancelledCallbacks.push_back(eastl::move(it->callback));
-                    it = budget.waiters.erase(it);
-                }
-                else
-                {
-                    ++it;
-                }
-            }
-        }
-    }
     uint32_t GraphDevice::queueLoad(uint32_t index) const
     {
         return index < mQueueLoads.size() ? mQueueLoads[index].load(std::memory_order_relaxed) : 0u;
     }
+
     void GraphDevice::retainQueueLoad(uint32_t index)
     {
         if (index < mQueueLoads.size())
@@ -279,6 +107,7 @@ namespace GVM::Core::Private
             mQueueLoads[index].fetch_add(1u, std::memory_order_relaxed);
         }
     }
+
     void GraphDevice::releaseQueueLoad(uint32_t index)
     {
         if (index < mQueueLoads.size())
@@ -286,16 +115,10 @@ namespace GVM::Core::Private
             mQueueLoads[index].fetch_sub(1u, std::memory_order_relaxed);
         }
     }
-    std::unique_lock<std::mutex> GraphDevice::lockResources()
-    {
-        return std::unique_lock<std::mutex>(mResourceMutex);
-    }
+
     std::unique_lock<std::mutex> GraphDevice::lockQueue(uint32_t index)
     {
-        if (index >= mQueues.size() || index >= mQueueMutexes.size())
-        {
-            throw std::out_of_range("GraphDevice queue index out of range.");
-        }
+        GVM_REQUIRE(index < mQueues.size() && index < mQueueMutexes.size(), "GraphDevice queue index out of range.");
         return std::unique_lock<std::mutex>(mQueueMutexes[index]);
     }
 
@@ -327,28 +150,18 @@ namespace GVM::Core::Private
         }
         if (submission.hasNativeCompletionCallback())
         {
-            (void)submission.tryAddNativeCompletionCallback(eastl::move(callback));
-            return;
-        }
-        try
-        {
-            if (submission.isComplete())
+            if (submission.tryAddNativeCompletionCallback(callback))
             {
-                callback();
                 return;
             }
         }
-        catch (...)
+        if (submission.isComplete())
         {
             callback();
             return;
         }
 
-        if (queueIndex >= mPendingCompletions.size())
-        {
-            queueIndex = 0u;
-        }
-
+        GVM_REQUIRE(queueIndex < mPendingCompletions.size(), "GraphDevice::awaitSubmission queue index out of range.");
         const uint64_t serial = submission.timelineValue();
         bool fireInline = false;
         {
@@ -421,48 +234,10 @@ namespace GVM::Core::Private
                 mBridgeInKernelWait = true;
             }
 
-            bool waitFailed = false;
-            try
-            {
-                (void)RHI::waitAny(
-                    eastl::span<const RHI::Submission>(activeSubmissions.data(), activeSubmissions.size()),
-                    mHostTimeline.isValid() ? &mHostTimeline : nullptr,
-                    hostTarget);
-            }
-            catch (...)
-            {
-                waitFailed = true;
-            }
-            if (waitFailed && !activeSubmissions.empty())
-            {
-                bool anyObservedComplete = false;
-                for (const auto &sub : activeSubmissions)
-                {
-                    try
-                    {
-                        if (sub.isComplete())
-                        {
-                            anyObservedComplete = true;
-                            break;
-                        }
-                    }
-                    catch (...)
-                    {
-                        anyObservedComplete = true;
-                        break;
-                    }
-                }
-                if (!anyObservedComplete)
-                {
-                    try
-                    {
-                        (void)activeSubmissions.front().wait();
-                    }
-                    catch (...)
-                    {
-                    }
-                }
-            }
+            (void)RHI::waitAny(
+                eastl::span<const RHI::Submission>(activeSubmissions.data(), activeSubmissions.size()),
+                mHostTimeline.isValid() ? &mHostTimeline : nullptr,
+                hostTarget);
 
             eastl::vector<eastl::function<void()>> ready;
             {
@@ -471,35 +246,14 @@ namespace GVM::Core::Private
                 mWaitedMinSerial.fill(std::numeric_limits<uint64_t>::max());
                 for (auto &entries : mPendingCompletions)
                 {
-                    while (!entries.empty())
+                    while (!entries.empty() && entries.front().submission.isComplete())
                     {
-                        bool done = false;
-                        try
-                        {
-                            done = entries.front().submission.isComplete();
-                        }
-                        catch (...)
-                        {
-                            done = true;
-                        }
-                        if (!done)
-                        {
-                            break;
-                        }
                         ready.push_back(eastl::move(entries.front().callback));
                         entries.pop_front();
                     }
                 }
             }
-
-            for (auto &cb : ready)
-            {
-                if (cb)
-                {
-                    cb();
-                    cb = nullptr;
-                }
-            }
+            invokeAndClearCallbacks(ready);
         }
 
         eastl::vector<eastl::function<void()>> remaining;
@@ -514,13 +268,6 @@ namespace GVM::Core::Private
                 }
             }
         }
-        for (auto &cb : remaining)
-        {
-            if (cb)
-            {
-                cb();
-                cb = nullptr;
-            }
-        }
+        invokeAndClearCallbacks(remaining);
     }
-}
+} // namespace GVM::Core::Private

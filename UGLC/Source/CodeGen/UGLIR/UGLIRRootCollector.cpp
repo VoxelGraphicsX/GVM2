@@ -3,7 +3,7 @@
 #include "UGLIRNameUtils.hpp"
 #include "UGLIRTypeSpelling.hpp"
 
-#include <CodeGen/DiagnosticError.hpp>
+#include <CodeGen/Diagnostics.hpp>
 
 namespace UGLC::CodeGen::UGLIR
 {
@@ -81,6 +81,10 @@ namespace UGLC::CodeGen::UGLIR
                 return;
             }
             const clang::QualType shaderType = getTemplateTypeArgument(type, 0);
+            if (shaderType.isNull())
+            {
+                return;
+            }
             const clang::CXXRecordDecl *shaderRecordDecl = recordDefinition(shaderType.getNonReferenceType()->getAsCXXRecordDecl());
             if (shaderRecordDecl == nullptr)
             {
@@ -128,7 +132,13 @@ namespace UGLC::CodeGen::UGLIR
                 {
                     if (makeUGLIRRecordSymbolName(*root.recordDecl) == symbolName &&
                         root.recordDecl->getCanonicalDecl() != recordDecl->getCanonicalDecl())
-                        throw UGLC::CodeGen::DiagnosticError(recordDecl != nullptr ? (recordDecl)->getLocation() : clang::SourceLocation(), clang::DiagnosticsEngine::Error, "UGLIR: distinct shader declarations have the same symbol: " + symbolName);
+                    {
+                        UGLC::CodeGen::reportClangError(
+                            mContext,
+                            recordDecl->getLocation(),
+                            "UGLIR: distinct shader declarations have the same symbol: " + symbolName);
+                        return;
+                    }
                 }
                 return;
             }

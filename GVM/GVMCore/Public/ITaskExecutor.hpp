@@ -17,7 +17,7 @@ namespace GVM::Core
     };
 
     /// Executes ready jobs without knowing graph dependencies, GPU queues, or renderer state.
-    class ITaskExecutor
+    class GVM_CORE_API ITaskExecutor
     {
     public:
         using WaitPredicate = bool (*)(const void *) noexcept;

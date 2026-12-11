@@ -1,8 +1,5 @@
-#include "CPPHostClassValidator.hpp"
+#include "CPPVisitor.hpp"
 
-#include <CodeGen/IntegerConstantExpressionUtils.hpp>
-#include <CodeGen/ShaderBackendRegistry.hpp>
-#include <CodeGen/ShaderBackendValidation.hpp>
 #include <CodeGen/UGLC.Constants.hpp>
 
 #include <algorithm>
@@ -13,13 +10,9 @@ namespace UGLC::CodeGen::CPP
 {
     namespace
     {
-        /** Portable clip-array ceiling from Vulkan's minimum maxClipDistances limit.
-         * https://docs.vulkan.org/spec/latest/chapters/limits.html#limits-minmax
-         * This applies only when shaderClipDistance is available and enabled at runtime.
-         */
+        /** Portable clip-array ceiling from Vulkan's minimum maxClipDistances limit. */
         constexpr uint32_t MaximumPortableClipDistanceCount = 8u;
 
-        /** Recognizes the portable float-array representation of user clipping planes. */
         bool isPortableClipDistanceField(const clang::FieldDecl &field)
         {
             const clang::ConstantArrayType *arrayType =
@@ -29,222 +22,168 @@ namespace UGLC::CodeGen::CPP
                 arrayType->getSize().getZExtValue() > 0u &&
                 arrayType->getSize().getZExtValue() <= MaximumPortableClipDistanceCount;
         }
-
-        std::string trimCopy(const std::string &input)
-        {
-            size_t first = input.find_first_not_of(" \t\r\n");
-            if (first == std::string::npos)
-            {
-                return "";
-            }
-
-            size_t last = input.find_last_not_of(" \t\r\n");
-            return input.substr(first, last - first + 1);
-        }
-
-        bool isFunctionStyleAttributeName(const std::string &rawAttribute, const std::string &attributeName)
-        {
-            if (rawAttribute == attributeName)
-            {
-                return true;
-            }
-
-            return rawAttribute.size() > attributeName.size() && rawAttribute.starts_with(attributeName) && rawAttribute[attributeName.size()] == '(';
-        }
-
-        std::vector<std::string> splitAttributeParameters(const std::string &rawAttribute)
-        {
-            std::vector<std::string> result;
-            size_t leftParen = rawAttribute.find('(');
-            size_t rightParen = rawAttribute.rfind(')');
-            if (leftParen == std::string::npos || rightParen == std::string::npos || rightParen < leftParen)
-            {
-                return result;
-            }
-
-            std::string params = rawAttribute.substr(leftParen + 1, rightParen - leftParen - 1);
-            size_t start = 0;
-            while (start <= params.size())
-            {
-                size_t end = params.find(',', start);
-                std::string currentParam = end == std::string::npos ? params.substr(start) : params.substr(start, end - start);
-                result.emplace_back(trimCopy(currentParam));
-                if (end == std::string::npos)
-                {
-                    break;
-                }
-                start = end + 1;
-            }
-            return result;
-        }
     } // namespace
 
-    CPPHostClassValidator::CPPHostClassValidator(CPPVisitor &visitor)
-        : mVisitor(visitor)
+    int CPPVisitor::parseValidatedFieldAttributeLocation(
+        const clang::FieldDecl *fieldDecl,
+        const std::string &renderClassName,
+        const std::string &missingPrefix,
+        const std::string &recordRole,
+        const std::string &recordTypeName)
     {
-    }
-
-    std::array<std::string, 3> CPPHostClassValidator::getValidatedLocalWorkGroupSize(const clang::CXXRecordDecl *decl)
-    {
-        constexpr const char *LocalWorkGroupSizeAttributeName = "LocalWorkGroupSize";
-
         std::vector<std::string> matchedAttributes;
-        for (const auto *attr : mVisitor.getAllAttributes(decl))
+        for (const auto *attr : getAllAttributes(fieldDecl))
         {
-            std::string rawAttribute = mVisitor.generateRawAttribute(attr);
-            if (isFunctionStyleAttributeName(rawAttribute, LocalWorkGroupSizeAttributeName))
+            const std::string rawAttribute = generateRawAttribute(attr);
+            if (isExactIndexedAttribute(rawAttribute, mUGLAttributeAttributeName))
             {
                 matchedAttributes.emplace_back(rawAttribute);
             }
         }
-
-        std::string computeClassName = decl->getQualifiedNameAsString();
         if (matchedAttributes.empty())
         {
-            mVisitor.throwCodegenError("ComputeClass \"" + computeClassName + "\" is missing required attribute [[LocalWorkGroupSize(x, y, z)]].");
+            reportError(fieldDecl, "RenderClass \"" + renderClassName + "\" requires " + missingPrefix + " of " + recordRole + " \"" + recordTypeName + "\" to declare an explicit [[AttributeN]]. Field \"" + fieldDecl->getNameAsString() + "\" is missing one.");
+            return -1;
         }
-
         if (matchedAttributes.size() > 1)
         {
-            mVisitor.throwCodegenError("ComputeClass \"" + computeClassName + "\" has more than one [[LocalWorkGroupSize(...)]] attribute.");
+            reportError(fieldDecl, "RenderClass \"" + renderClassName + "\" field \"" + fieldDecl->getNameAsString() + "\" in " + recordRole + " \"" + recordTypeName + "\" declares multiple [[AttributeN]] annotations.");
+            return -1;
         }
-
-        std::vector<std::string> params = splitAttributeParameters(matchedAttributes.front());
-        if (params.size() != 3)
+        const int location = getAttributeNumber(matchedAttributes.front(), mUGLAttributeAttributeName);
+        if (location < 0)
         {
-            mVisitor.throwCodegenError("ComputeClass \"" + computeClassName + "\" requires [[LocalWorkGroupSize(x, y, z)]] with exactly 3 arguments, but got " + std::to_string(params.size()) + ".");
+            reportError(fieldDecl, "RenderClass \"" + renderClassName + "\" field \"" + fieldDecl->getNameAsString() + "\" in " + recordRole + " \"" + recordTypeName + "\" has an invalid attribute annotation. Expected [[Attribute0]], [[Attribute1]], etc.");
+            return -1;
         }
-
-        std::array<std::string, 3> evaluatedParams = {"", "", ""};
-        for (size_t i = 0; i < params.size(); ++i)
-        {
-            if (params[i].empty())
-            {
-                mVisitor.throwCodegenError("ComputeClass \"" + computeClassName + "\" has an empty argument in [[LocalWorkGroupSize(x, y, z)]].");
-            }
-
-            const auto evaluated = evaluateCompileTimeIntegerExpression(params[i], decl, *mVisitor.Context);
-            if (!evaluated.success)
-            {
-                if (const auto substitutedValue = mVisitor.tryResolveTemplateSubstitutionValueByName(params[i]); substitutedValue.has_value())
-                {
-                    evaluatedParams[i] = *substitutedValue;
-                    continue;
-                }
-                mVisitor.throwCodegenError("ComputeClass \"" + computeClassName + "\" argument " + std::string(1, static_cast<char>('x' + static_cast<int>(i))) + " in [[LocalWorkGroupSize(x, y, z)]] must resolve to a compile-time positive integer, but expression \"" + params[i] + "\" " + evaluated.error + ".");
-            }
-            if (evaluated.value <= 0)
-            {
-                mVisitor.throwCodegenError("ComputeClass \"" + computeClassName + "\" argument " + std::string(1, static_cast<char>('x' + static_cast<int>(i))) + " in [[LocalWorkGroupSize(x, y, z)]] must resolve to a compile-time positive integer, but expression \"" + params[i] + "\" evaluates to " + std::to_string(evaluated.value) + ".");
-            }
-            evaluatedParams[i] = std::to_string(evaluated.value);
-        }
-
-        return evaluatedParams;
+        return location;
     }
 
-    bool CPPHostClassValidator::isShaderClassBindGroupParamType(const clang::QualType &qt) const
+    void CPPVisitor::validateAttachmentRecordFields(
+        const clang::CXXRecordDecl *decl,
+        const std::string &ownerKind,
+        const std::string &ownerName,
+        const std::string &fieldPrefix,
+        const std::string &mustBeClause,
+        const std::string &duplicateDepthMsg,
+        const std::string &depthNotLastMsg)
     {
-        return mVisitor.checkTypeCanonicalName(qt, mUGLBindGroupName) || mVisitor.checkTypeCanonicalName(qt, mUGLRenderSetName);
-    }
-
-    void CPPHostClassValidator::validateShaderClassBindGroupSlots(const clang::CXXRecordDecl *decl, const clang::FunctionDecl *createFunc, const std::string &ownerKind)
-    {
-        if (decl == nullptr || createFunc == nullptr)
+        if (decl == nullptr || hasError())
         {
             return;
         }
 
-        for (const auto *parameter : createFunc->parameters())
-            for (const auto *attribute : parameter->specific_attrs<clang::AnnotateAttr>())
-                if (attribute->getAnnotation().starts_with("Args")) return;
+        bool sawDepthAttachment = false;
+        const auto fields = getAllFieldFromRecord(decl);
+        for (size_t i = 0; i < fields.size(); ++i)
+        {
+            const auto *field = fields[i];
+            const bool isColorLike = checkTypeCanonicalName(field->getType(), mUGLColorAttachmentName) ||
+                checkTypeCanonicalName(field->getType(), mUGLPixelLocalColorAttachmentName);
+            const bool isDepthLike = checkTypeCanonicalName(field->getType(), mUGLDepthAttachmentName) ||
+                checkTypeCanonicalName(field->getType(), mUGLPixelLocalDepthAttachmentName);
+            if (!isColorLike && !isDepthLike)
+            {
+                reportError(field, fieldPrefix + " field \"" + field->getNameAsString() + "\" " + mustBeClause + ", but found \"" + generateTypeCanonicalName(field->getType()) + "\".");
+                return;
+            }
+            (void)requireAttachmentTemplateType(field, ownerKind, ownerName);
+            if (hasError())
+            {
+                return;
+            }
+            if (isDepthLike)
+            {
+                if (sawDepthAttachment)
+                {
+                    reportError(field, duplicateDepthMsg);
+                    return;
+                }
+                if (i + 1 != fields.size())
+                {
+                    reportError(field, depthNotLastMsg);
+                    return;
+                }
+                sawDepthAttachment = true;
+            }
+        }
+    }
 
-        const ShaderBackendCapabilities &capabilities = UGLC::CodeGen::getPrimaryShaderBackendCapabilities();
+    void CPPVisitor::validateShaderClassBindGroupSlots(const clang::CXXRecordDecl *decl, const clang::FunctionDecl *createFunc, const std::string &ownerKind)
+    {
+        if (decl == nullptr || createFunc == nullptr || hasError())
+        {
+            return;
+        }
+        for (const auto *parameter : createFunc->parameters())
+        {
+            for (const auto *attribute : parameter->specific_attrs<clang::AnnotateAttr>())
+            {
+                if (attribute->getAnnotation().starts_with("Args"))
+                {
+                    return;
+                }
+            }
+        }
+
+        const std::string slotRangeMessage =
+            "The Metal backend only supports [[Slot0]] through [[Slot" + std::to_string(MaxBindGroupCount - 1) +
+            "]] for shader bind-group parameters. Attributes beyond this range, such as [[Slot" +
+            std::to_string(MaxBindGroupCount) + "]], are rejected before code generation.";
         std::unordered_map<int, const clang::ParmVarDecl *> usedSlotParams;
         for (unsigned paramIndex = 0; paramIndex < createFunc->getNumParams(); ++paramIndex)
         {
             const clang::ParmVarDecl *param = createFunc->getParamDecl(paramIndex);
-            if (!isShaderClassBindGroupParamType(param->getType()))
+            if (!checkTypeCanonicalName(param->getType(), mUGLBindGroupName) && !checkTypeCanonicalName(param->getType(), mUGLRenderSetName))
             {
                 continue;
             }
-
             std::vector<std::string> matchedSlotAttributes;
-            for (const auto *attr : mVisitor.getAllAttributes(param))
+            for (const auto *attr : getAllAttributes(param))
             {
-                const std::string rawAttribute = mVisitor.generateRawAttribute(attr);
-                if (mVisitor.isExactIndexedAttribute(rawAttribute, mUGLAttributeSlotName))
+                const std::string rawAttribute = generateRawAttribute(attr);
+                if (isExactIndexedAttribute(rawAttribute, mUGLAttributeSlotName))
                 {
                     matchedSlotAttributes.emplace_back(rawAttribute);
                 }
             }
-
             if (matchedSlotAttributes.size() > 1)
             {
-                mVisitor.throwCodegenError(ownerKind + " \"" + decl->getQualifiedNameAsString() + "\" parameter \"" + param->getNameAsString() + "\" declares multiple [[SlotN]] attributes.");
+                reportError(param, ownerKind + " \"" + decl->getQualifiedNameAsString() + "\" parameter \"" + param->getNameAsString() + "\" declares multiple [[SlotN]] attributes.");
+                return;
             }
-
             if (matchedSlotAttributes.empty())
             {
-                std::string error = ownerKind + " \"" + decl->getQualifiedNameAsString() + "\" parameter \"" + param->getNameAsString() + "\" of type \"" + mVisitor.generateTypeCanonicalName(param->getType()) + "\" must declare a supported [[SlotN]] attribute. ";
-                error += buildBindGroupSlotSupportRangeMessage(capabilities) + " ";
-                error += "Add one supported slot annotation or reduce the total number of bind groups.";
-                mVisitor.throwCodegenError(error);
+                reportError(param, ownerKind + " \"" + decl->getQualifiedNameAsString() + "\" parameter \"" + param->getNameAsString() + "\" of type \"" + generateTypeCanonicalName(param->getType()) + "\" must declare a supported [[SlotN]] attribute. " + slotRangeMessage + " Add one supported slot annotation or reduce the total number of bind groups.");
+                return;
             }
-
-            const int bindGroupIndex = mVisitor.getAttributeNumber(matchedSlotAttributes.front(), mUGLAttributeSlotName);
+            const int bindGroupIndex = getAttributeNumber(matchedSlotAttributes.front(), mUGLAttributeSlotName);
             if (bindGroupIndex < 0)
             {
-                mVisitor.throwCodegenError(ownerKind + " \"" + decl->getQualifiedNameAsString() + "\" parameter \"" + param->getNameAsString() + "\" has an invalid slot annotation. Expected [[Slot0]], [[Slot1]], etc.");
+                reportError(param, ownerKind + " \"" + decl->getQualifiedNameAsString() + "\" parameter \"" + param->getNameAsString() + "\" has an invalid slot annotation. Expected [[Slot0]], [[Slot1]], etc.");
+                return;
             }
-
-            validateBindGroupSlotIndexOrThrow(capabilities, ownerKind, decl->getQualifiedNameAsString(), param->getNameAsString(), bindGroupIndex);
-
+            if (bindGroupIndex >= MaxBindGroupCount)
+            {
+                reportError(param, ownerKind + " \"" + decl->getQualifiedNameAsString() + "\" uses bind group \"" + param->getNameAsString() + "\" on [[" + std::string(mUGLAttributeSlotName) + std::to_string(bindGroupIndex) + "]], but the Metal backend only supports " + std::to_string(MaxBindGroupCount) + " bind-group parameters per shader entry (buffer(0) through buffer(" + std::to_string(MaxBindGroupCount - 1) + ")). This slot would map to [[buffer(" + std::to_string(bindGroupIndex) + ")]]. Reduce the highest [[SlotN]] or the total number of bind groups.");
+                return;
+            }
             if (auto iter = usedSlotParams.find(bindGroupIndex); iter != usedSlotParams.end())
             {
-                mVisitor.throwCodegenError(ownerKind + " \"" + decl->getQualifiedNameAsString() + "\" reuses [[Slot" + std::to_string(bindGroupIndex) + "]] on both parameter \"" + iter->second->getNameAsString() + "\" and parameter \"" + param->getNameAsString() + "\".");
+                reportError(param, ownerKind + " \"" + decl->getQualifiedNameAsString() + "\" reuses [[Slot" + std::to_string(bindGroupIndex) + "]] on both parameter \"" + iter->second->getNameAsString() + "\" and parameter \"" + param->getNameAsString() + "\".");
+                return;
             }
             usedSlotParams.emplace(bindGroupIndex, param);
         }
     }
 
-    int CPPHostClassValidator::getValidatedVertexAttributeLocation(const clang::FieldDecl *fieldDecl, const std::string &renderClassName, const std::string &vertexInputTypeName)
+    std::vector<CPPVisitor::VertexAttributeLayoutInfo> CPPVisitor::getValidatedVertexAttributeLayout(const clang::ParmVarDecl *vertexInputParam, const std::string &renderClassName)
     {
-        std::vector<std::string> matchedAttributes;
-        for (const auto *attr : mVisitor.getAllAttributes(fieldDecl))
-        {
-            std::string rawAttribute = mVisitor.generateRawAttribute(attr);
-            if (mVisitor.isExactIndexedAttribute(rawAttribute, mUGLAttributeAttributeName))
-            {
-                matchedAttributes.emplace_back(rawAttribute);
-            }
-        }
-
-        if (matchedAttributes.empty())
-        {
-            mVisitor.throwCodegenError("RenderClass \"" + renderClassName + "\" requires every field of vertex input \"" + vertexInputTypeName + "\" to declare an explicit [[AttributeN]]. Field \"" + fieldDecl->getNameAsString() + "\" is missing one.");
-        }
-
-        if (matchedAttributes.size() > 1)
-        {
-            mVisitor.throwCodegenError("RenderClass \"" + renderClassName + "\" field \"" + fieldDecl->getNameAsString() + "\" in vertex input \"" + vertexInputTypeName + "\" declares multiple [[AttributeN]] annotations.");
-        }
-
-        int location = mVisitor.getAttributeNumber(matchedAttributes.front(), mUGLAttributeAttributeName);
-        if (location < 0)
-        {
-            mVisitor.throwCodegenError("RenderClass \"" + renderClassName + "\" field \"" + fieldDecl->getNameAsString() + "\" in vertex input \"" + vertexInputTypeName + "\" has an invalid attribute annotation. Expected [[Attribute0]], [[Attribute1]], etc.");
-        }
-
-        return location;
-    }
-
-    std::vector<CPPVisitor::VertexAttributeLayoutInfo> CPPHostClassValidator::getValidatedVertexAttributeLayout(const clang::ParmVarDecl *vertexInputParam, const std::string &renderClassName)
-    {
-        const auto *vertexInputRecord = mVisitor.getUnqualifiedType(vertexInputParam->getType())->getAsCXXRecordDecl();
+        const auto *vertexInputRecord = getUnqualifiedType(vertexInputParam->getType())->getAsCXXRecordDecl();
         if (vertexInputRecord == nullptr)
         {
-            mVisitor.throwCodegenError("RenderClass \"" + renderClassName + "\" uses [[VertexInput0]] parameter \"" + vertexInputParam->getNameAsString() + "\" with non-record type \"" + mVisitor.generateTypeCanonicalName(vertexInputParam->getType()) + "\".");
+            reportError(vertexInputParam, "RenderClass \"" + renderClassName + "\" uses [[VertexInput0]] parameter \"" + vertexInputParam->getNameAsString() + "\" with non-record type \"" + generateTypeCanonicalName(vertexInputParam->getType()) + "\".");
+            return {};
         }
 
         std::string vertexInputTypeName = vertexInputRecord->getQualifiedNameAsString();
@@ -252,84 +191,46 @@ namespace UGLC::CodeGen::CPP
         if (const auto *specializationDecl = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(vertexInputRecord);
             specializationDecl != nullptr && specializationDecl->getSpecializedTemplate() != nullptr)
         {
-            mVisitor.pushTemplateSubstitutionContext(specializationDecl);
+            pushTemplateSubstitutionContext(specializationDecl);
             vertexInputRecord = specializationDecl->getSpecializedTemplate()->getTemplatedDecl();
-            vertexInputTypeName = mVisitor.generateTypeCanonicalName(vertexInputParam->getType());
+            vertexInputTypeName = generateTypeCanonicalName(vertexInputParam->getType());
             pushedTemplateContext = true;
         }
 
-        std::vector<CPPVisitor::VertexAttributeLayoutInfo> layoutInfos;
+        std::vector<VertexAttributeLayoutInfo> layoutInfos;
         std::unordered_map<int, const clang::FieldDecl *> locationToFieldMap;
-        for (const auto *fieldDecl : mVisitor.getAllFieldFromRecord(vertexInputRecord))
+        for (const auto *fieldDecl : getAllFieldFromRecord(vertexInputRecord))
         {
-            int location = getValidatedVertexAttributeLocation(fieldDecl, renderClassName, vertexInputTypeName);
+            const int location = parseValidatedFieldAttributeLocation(fieldDecl, renderClassName, "every field", "vertex input", vertexInputTypeName);
+            if (location < 0 || hasError())
+            {
+                layoutInfos.clear();
+                break;
+            }
             if (auto iter = locationToFieldMap.find(location); iter != locationToFieldMap.end())
             {
-                mVisitor.throwCodegenError("RenderClass \"" + renderClassName + "\" vertex input \"" + vertexInputTypeName + "\" reuses [[Attribute" + std::to_string(location) + "]] on both field \"" + iter->second->getNameAsString() + "\" and field \"" + fieldDecl->getNameAsString() + "\".");
+                reportError(fieldDecl, "RenderClass \"" + renderClassName + "\" vertex input \"" + vertexInputTypeName + "\" reuses [[Attribute" + std::to_string(location) + "]] on both field \"" + iter->second->getNameAsString() + "\" and field \"" + fieldDecl->getNameAsString() + "\".");
+                layoutInfos.clear();
+                break;
             }
-
             locationToFieldMap.emplace(location, fieldDecl);
             layoutInfos.push_back({.fieldDecl = fieldDecl, .shaderLocation = location});
         }
-
-        std::sort(layoutInfos.begin(), layoutInfos.end(), [](const CPPVisitor::VertexAttributeLayoutInfo &lhs, const CPPVisitor::VertexAttributeLayoutInfo &rhs) {
+        std::sort(layoutInfos.begin(), layoutInfos.end(), [](const VertexAttributeLayoutInfo &lhs, const VertexAttributeLayoutInfo &rhs) {
             return lhs.shaderLocation < rhs.shaderLocation;
         });
 
         if (pushedTemplateContext)
         {
-            mVisitor.popTemplateSubstitutionContext();
+            popTemplateSubstitutionContext();
         }
         return layoutInfos;
     }
 
-    bool CPPHostClassValidator::isRenderVaryingSystemSemanticField(const clang::FieldDecl *fieldDecl) const
+    std::unordered_map<int, CPPVisitor::RenderVaryingLayoutInfo> CPPVisitor::collectValidatedRenderVaryingLayout(const clang::CXXRecordDecl *recordDecl, const std::string &renderClassName, const std::string &recordRole, bool requirePosition)
     {
-        if (fieldDecl == nullptr)
-        {
-            return false;
-        }
-
-        return mVisitor.checkAttibuteByName(fieldDecl, mUGLAttributePositionName) ||
-            mVisitor.checkAttibuteByName(fieldDecl, mUGLAttributeClipDistanceName) ||
-            mVisitor.checkAttibuteByName(fieldDecl, mUGLAttributePrimitiveIDName) ||
-            mVisitor.checkAttibuteByName(fieldDecl, mUGLAttributeBarycentricsName);
-    }
-
-    int CPPHostClassValidator::getValidatedRenderVaryingAttributeLocation(const clang::FieldDecl *fieldDecl, const std::string &renderClassName, const std::string &recordRole, const std::string &recordTypeName) const
-    {
-        std::vector<std::string> matchedAttributes;
-        for (const auto *attr : mVisitor.getAllAttributes(fieldDecl))
-        {
-            const std::string rawAttribute = mVisitor.generateRawAttribute(attr);
-            if (mVisitor.isExactIndexedAttribute(rawAttribute, mUGLAttributeAttributeName))
-            {
-                matchedAttributes.emplace_back(rawAttribute);
-            }
-        }
-
-        if (matchedAttributes.empty())
-        {
-            mVisitor.throwCodegenError("RenderClass \"" + renderClassName + "\" requires every non-system field of " + recordRole + " \"" + recordTypeName + "\" to declare an explicit [[AttributeN]]. Field \"" + fieldDecl->getNameAsString() + "\" is missing one.");
-        }
-        if (matchedAttributes.size() > 1)
-        {
-            mVisitor.throwCodegenError("RenderClass \"" + renderClassName + "\" field \"" + fieldDecl->getNameAsString() + "\" in " + recordRole + " \"" + recordTypeName + "\" declares multiple [[AttributeN]] annotations.");
-        }
-
-        const int location = mVisitor.getAttributeNumber(matchedAttributes.front(), mUGLAttributeAttributeName);
-        if (location < 0)
-        {
-            mVisitor.throwCodegenError("RenderClass \"" + renderClassName + "\" field \"" + fieldDecl->getNameAsString() + "\" in " + recordRole + " \"" + recordTypeName + "\" has an invalid attribute annotation. Expected [[Attribute0]], [[Attribute1]], etc.");
-        }
-
-        return location;
-    }
-
-    std::unordered_map<int, CPPVisitor::RenderVaryingLayoutInfo> CPPHostClassValidator::collectValidatedRenderVaryingLayout(const clang::CXXRecordDecl *recordDecl, const std::string &renderClassName, const std::string &recordRole, bool requirePosition) const
-    {
-        std::unordered_map<int, CPPVisitor::RenderVaryingLayoutInfo> locationToFieldMap;
-        if (recordDecl == nullptr)
+        std::unordered_map<int, RenderVaryingLayoutInfo> locationToFieldMap;
+        if (recordDecl == nullptr || hasError())
         {
             return locationToFieldMap;
         }
@@ -338,75 +239,74 @@ namespace UGLC::CodeGen::CPP
         const clang::FieldDecl *positionField = nullptr;
         const clang::FieldDecl *primitiveIDField = nullptr;
         const clang::FieldDecl *barycentricsField = nullptr;
+        const auto recordUniqueSemantic = [&](const clang::FieldDecl *fieldDecl, std::string_view attrName, const clang::FieldDecl *&slot) -> bool {
+            if (!checkAttibuteByName(fieldDecl, attrName))
+            {
+                return false;
+            }
+            if (slot != nullptr)
+            {
+                reportError(fieldDecl, "RenderClass \"" + renderClassName + "\" " + recordRole + " \"" + recordTypeName + "\" declares duplicate [[" + std::string(attrName) + "]] fields \"" + slot->getNameAsString() + "\" and \"" + fieldDecl->getNameAsString() + "\".");
+                return true;
+            }
+            slot = fieldDecl;
+            return true;
+        };
+
         for (const auto *fieldDecl : recordDecl->fields())
         {
-            if (mVisitor.checkAttibuteByName(fieldDecl, mUGLAttributeClipDistanceName))
+            if (checkAttibuteByName(fieldDecl, mUGLAttributeClipDistanceName))
             {
                 if (!isPortableClipDistanceField(*fieldDecl))
                 {
-                    mVisitor.throwCodegenError("RenderClass \"" + renderClassName +
-                        "\" [[ClipDistance]] must be a float array containing one to eight planes.");
+                    reportError(fieldDecl, "RenderClass \"" + renderClassName + "\" [[ClipDistance]] must be a float array containing one to eight planes.");
+                    return {};
                 }
                 continue;
             }
-            if (mVisitor.checkAttibuteByName(fieldDecl, mUGLAttributePositionName))
+            if (recordUniqueSemantic(fieldDecl, mUGLAttributePositionName, positionField) ||
+                recordUniqueSemantic(fieldDecl, mUGLAttributePrimitiveIDName, primitiveIDField) ||
+                recordUniqueSemantic(fieldDecl, mUGLAttributeBarycentricsName, barycentricsField))
             {
-                if (positionField != nullptr)
-                {
-                    mVisitor.throwCodegenError("RenderClass \"" + renderClassName + "\" " + recordRole + " \"" + recordTypeName + "\" declares duplicate [[" + mUGLAttributePositionName + "]] fields \"" + positionField->getNameAsString() + "\" and \"" + fieldDecl->getNameAsString() + "\".");
-                }
-                positionField = fieldDecl;
-                continue;
-            }
-            if (mVisitor.checkAttibuteByName(fieldDecl, mUGLAttributePrimitiveIDName))
-            {
-                if (primitiveIDField != nullptr)
-                {
-                    mVisitor.throwCodegenError("RenderClass \"" + renderClassName + "\" " + recordRole + " \"" + recordTypeName + "\" declares duplicate [[" + mUGLAttributePrimitiveIDName + "]] fields \"" + primitiveIDField->getNameAsString() + "\" and \"" + fieldDecl->getNameAsString() + "\".");
-                }
-                primitiveIDField = fieldDecl;
-                continue;
-            }
-            if (mVisitor.checkAttibuteByName(fieldDecl, mUGLAttributeBarycentricsName))
-            {
-                if (barycentricsField != nullptr)
-                {
-                    mVisitor.throwCodegenError("RenderClass \"" + renderClassName + "\" " + recordRole + " \"" + recordTypeName + "\" declares duplicate [[" + mUGLAttributeBarycentricsName + "]] fields \"" + barycentricsField->getNameAsString() + "\" and \"" + fieldDecl->getNameAsString() + "\".");
-                }
-                barycentricsField = fieldDecl;
+                if (hasError()) { return {}; }
                 continue;
             }
 
-            const int location = getValidatedRenderVaryingAttributeLocation(fieldDecl, renderClassName, recordRole, recordTypeName);
+            const int location = parseValidatedFieldAttributeLocation(fieldDecl, renderClassName, "every non-system field", recordRole, recordTypeName);
+            if (location < 0 || hasError())
+            {
+                return {};
+            }
             if (auto iter = locationToFieldMap.find(location); iter != locationToFieldMap.end())
             {
-                mVisitor.throwCodegenError("RenderClass \"" + renderClassName + "\" " + recordRole + " \"" + recordTypeName + "\" reuses [[Attribute" + std::to_string(location) + "]] on both field \"" + iter->second.fieldDecl->getNameAsString() + "\" and field \"" + fieldDecl->getNameAsString() + "\".");
+                reportError(fieldDecl, "RenderClass \"" + renderClassName + "\" " + recordRole + " \"" + recordTypeName + "\" reuses [[Attribute" + std::to_string(location) + "]] on both field \"" + iter->second.fieldDecl->getNameAsString() + "\" and field \"" + fieldDecl->getNameAsString() + "\".");
+                return {};
             }
-
-            locationToFieldMap.emplace(location,
-                                       CPPVisitor::RenderVaryingLayoutInfo{
-                                           .fieldDecl = fieldDecl,
-                                           .fieldType = mVisitor.getUnqualifiedType(fieldDecl->getType()),
-                                       });
+            locationToFieldMap.emplace(location, RenderVaryingLayoutInfo{
+                .fieldDecl = fieldDecl,
+                .fieldType = getUnqualifiedType(fieldDecl->getType()),
+            });
         }
 
         if (requirePosition && positionField == nullptr)
         {
-            mVisitor.throwCodegenError("RenderClass \"" + renderClassName + "\" requires " + recordRole + " \"" + recordTypeName + "\" to declare exactly one [[" + mUGLAttributePositionName + "]] field.");
+            reportError(recordDecl, "RenderClass \"" + renderClassName + "\" requires " + recordRole + " \"" + recordTypeName + "\" to declare exactly one [[" + std::string(mUGLAttributePositionName) + "]] field.");
+            return {};
         }
-
         return locationToFieldMap;
     }
 
-    void CPPHostClassValidator::validateVertexFragmentVaryingContract(const clang::CXXRecordDecl *vertexOutputRecord, const clang::CXXRecordDecl *fragmentInputRecord, const std::string &renderClassName) const
+    void CPPVisitor::validateVertexFragmentVaryingContract(const clang::CXXRecordDecl *vertexOutputRecord, const clang::CXXRecordDecl *fragmentInputRecord, const std::string &renderClassName)
     {
-        if (vertexOutputRecord == nullptr || fragmentInputRecord == nullptr)
+        if (vertexOutputRecord == nullptr || fragmentInputRecord == nullptr || hasError())
         {
             return;
         }
 
         const auto vertexLayout = collectValidatedRenderVaryingLayout(vertexOutputRecord, renderClassName, "vertex output", true);
+        if (hasError()) { return; }
         const auto fragmentLayout = collectValidatedRenderVaryingLayout(fragmentInputRecord, renderClassName, "fragment input");
+        if (hasError()) { return; }
         const std::string vertexOutputName = vertexOutputRecord->getQualifiedNameAsString().empty() ? vertexOutputRecord->getNameAsString() : vertexOutputRecord->getQualifiedNameAsString();
         const std::string fragmentInputName = fragmentInputRecord->getQualifiedNameAsString().empty() ? fragmentInputRecord->getNameAsString() : fragmentInputRecord->getQualifiedNameAsString();
 
@@ -415,155 +315,111 @@ namespace UGLC::CodeGen::CPP
             auto vertexIter = vertexLayout.find(location);
             if (vertexIter == vertexLayout.end())
             {
-                mVisitor.throwCodegenError("RenderClass \"" + renderClassName + "\" fragment input \"" + fragmentInputName + "\" field \"" + fragmentInfo.fieldDecl->getNameAsString() + "\" declares [[Attribute" + std::to_string(location) + "]], but vertex output \"" + vertexOutputName + "\" does not provide it.");
+                reportError(fragmentInfo.fieldDecl, "RenderClass \"" + renderClassName + "\" fragment input \"" + fragmentInputName + "\" field \"" + fragmentInfo.fieldDecl->getNameAsString() + "\" declares [[Attribute" + std::to_string(location) + "]], but vertex output \"" + vertexOutputName + "\" does not provide it.");
+                return;
             }
-
-            if (!mVisitor.Context->hasSameType(fragmentInfo.fieldType, vertexIter->second.fieldType))
+            if (!Context->hasSameType(fragmentInfo.fieldType, vertexIter->second.fieldType))
             {
-                mVisitor.throwCodegenError("RenderClass \"" + renderClassName + "\" fragment input \"" + fragmentInputName + "\" field \"" + fragmentInfo.fieldDecl->getNameAsString() + "\" declares [[Attribute" + std::to_string(location) + "]] with type \"" + mVisitor.generateTypeCanonicalName(fragmentInfo.fieldType) + "\", but vertex output \"" + vertexOutputName + "\" field \"" + vertexIter->second.fieldDecl->getNameAsString() + "\" uses type \"" +
-                                           mVisitor.generateTypeCanonicalName(vertexIter->second.fieldType) + "\".");
+                reportError(fragmentInfo.fieldDecl, "RenderClass \"" + renderClassName + "\" fragment input \"" + fragmentInputName + "\" field \"" + fragmentInfo.fieldDecl->getNameAsString() + "\" declares [[Attribute" + std::to_string(location) + "]] with type \"" + generateTypeCanonicalName(fragmentInfo.fieldType) + "\", but vertex output \"" + vertexOutputName + "\" field \"" + vertexIter->second.fieldDecl->getNameAsString() + "\" uses type \"" + generateTypeCanonicalName(vertexIter->second.fieldType) + "\".");
+                return;
             }
         }
     }
 
-    const clang::FunctionDecl *CPPHostClassValidator::requireCreateMethod(const clang::CXXRecordDecl *decl, const std::string &ownerKind) const
+    const clang::FunctionDecl *CPPVisitor::requireCreateMethod(const clang::CXXRecordDecl *decl, const std::string &ownerKind) const
     {
-        const auto *createFunc = mVisitor.getMethodFromClass(decl, "create", mVisitor.makeCreateMethodLookupOptions());
-        if (createFunc != nullptr)
+        if (const auto *createFunc = getMethodFromClass(decl, "create", makeCreateMethodLookupOptions()))
         {
             return createFunc;
         }
-
-        mVisitor.throwCodegenError(ownerKind + " \"" + decl->getQualifiedNameAsString() + "\" is missing required constructor method \"create(...)\".");
+        if (!hasError())
+        {
+            reportError(decl, ownerKind + " \"" + decl->getQualifiedNameAsString() + "\" is missing required constructor method \"create(...)\".");
+        }
+        return nullptr;
     }
 
-    const clang::FunctionDecl *CPPHostClassValidator::requireRendererRenderMethod(const clang::CXXRecordDecl *decl) const
+    const clang::FunctionDecl *CPPVisitor::requireRendererRenderMethod(const clang::CXXRecordDecl *decl) const
     {
         MethodLookupOptions options;
         options.requireBody = true;
-        const auto *renderFunc = mVisitor.getMethodFromClass(decl, "render", options);
-        if (renderFunc != nullptr)
+        if (const auto *renderFunc = getMethodFromClass(decl, "render", options))
         {
             return renderFunc;
         }
-
-        mVisitor.throwCodegenError("Renderer \"" + decl->getQualifiedNameAsString() + "\" is missing required method \"render(...)\".");
+        if (!hasError())
+        {
+            reportError(decl, "Renderer \"" + decl->getQualifiedNameAsString() + "\" is missing required method \"render(...)\".");
+        }
+        return nullptr;
     }
 
-    void CPPHostClassValidator::validateFrameBufferFields(const clang::CXXRecordDecl *decl, const std::string &framebufferName) const
+    void CPPVisitor::validateFrameBufferFields(const clang::CXXRecordDecl *decl, const std::string &framebufferName)
     {
-        if (decl == nullptr)
-        {
-            return;
-        }
-
-        bool sawDepthAttachment = false;
-        const auto fields = mVisitor.getAllFieldFromRecord(decl);
-        for (size_t i = 0; i < fields.size(); ++i)
-        {
-            const auto *field = fields[i];
-            const bool isColorLikeAttachment = mVisitor.checkTypeCanonicalName(field->getType(), mUGLColorAttachmentName) ||
-                                               mVisitor.checkTypeCanonicalName(field->getType(), mUGLPixelLocalColorAttachmentName);
-            const bool isDepthLikeAttachment = mVisitor.checkTypeCanonicalName(field->getType(), mUGLDepthAttachmentName) ||
-                                               mVisitor.checkTypeCanonicalName(field->getType(), mUGLPixelLocalDepthAttachmentName);
-            if (!isColorLikeAttachment && !isDepthLikeAttachment)
-            {
-                mVisitor.throwCodegenError("FrameBuffer \"" + framebufferName + "\" field \"" + field->getNameAsString() + "\" must be declared as UGL::ColorAttachment<Format>, UGL::DepthStencilAttachment<Format>, UGL::PixelLocalColorAttachment<Format, ...>, or UGL::PixelLocalDepthAttachment<Format, ...>, but found \"" + mVisitor.generateTypeCanonicalName(field->getType()) + "\".");
-            }
-
-            (void)requireAttachmentTemplateType(field, "FrameBuffer", framebufferName);
-            if (isDepthLikeAttachment)
-            {
-                if (sawDepthAttachment)
-                {
-                    mVisitor.throwCodegenError("FrameBuffer \"" + framebufferName + "\" can not contain more than one depth attachment.");
-                }
-                if (i + 1 != fields.size())
-                {
-                    mVisitor.throwCodegenError("FrameBuffer \"" + framebufferName + "\" requires depth attachment to be the last field.");
-                }
-                sawDepthAttachment = true;
-            }
-        }
+        validateAttachmentRecordFields(
+            decl,
+            "FrameBuffer",
+            framebufferName,
+            "FrameBuffer \"" + framebufferName + "\"",
+            "must be declared as UGL::ColorAttachment<Format>, UGL::DepthStencilAttachment<Format>, UGL::PixelLocalColorAttachment<Format, ...>, or UGL::PixelLocalDepthAttachment<Format, ...>",
+            "FrameBuffer \"" + framebufferName + "\" can not contain more than one depth attachment.",
+            "FrameBuffer \"" + framebufferName + "\" requires depth attachment to be the last field.");
     }
 
-    clang::QualType CPPHostClassValidator::requireAttachmentTemplateType(const clang::FieldDecl *fieldDecl, const std::string &ownerKind, const std::string &ownerName) const
+    clang::QualType CPPVisitor::requireAttachmentTemplateType(const clang::FieldDecl *fieldDecl, const std::string &ownerKind, const std::string &ownerName) const
     {
-        const auto templateArgs = mVisitor.getTemplateArgumentsFromType(fieldDecl->getType());
+        const auto templateArgs = getTemplateArgumentsFromType(fieldDecl->getType());
         if (templateArgs.empty() || templateArgs.front().getKind() != clang::TemplateArgument::Type || templateArgs.front().getAsType().isNull())
         {
-            mVisitor.throwCodegenError(ownerKind + " \"" + ownerName + "\" field \"" + fieldDecl->getNameAsString() + "\" requires exactly one concrete attachment format template argument.");
+            reportError(fieldDecl, ownerKind + " \"" + ownerName + "\" field \"" + fieldDecl->getNameAsString() + "\" requires exactly one concrete attachment format template argument.");
+            return {};
         }
-
-        return mVisitor.getUnqualifiedType(templateArgs.front().getAsType());
+        return getUnqualifiedType(templateArgs.front().getAsType());
     }
 
-    void CPPHostClassValidator::validateRenderTargetRecord(const clang::CXXRecordDecl *recordDecl, const std::string &renderClassName) const
+    void CPPVisitor::validateRenderTargetRecord(const clang::CXXRecordDecl *recordDecl, const std::string &renderClassName)
     {
-        if (recordDecl == nullptr)
+        if (recordDecl == nullptr || hasError())
         {
             return;
         }
-
         const std::string recordName = recordDecl->getQualifiedNameAsString().empty() ? recordDecl->getNameAsString() : recordDecl->getQualifiedNameAsString();
-        bool sawDepthAttachment = false;
-        const auto fields = mVisitor.getAllFieldFromRecord(recordDecl);
-        for (size_t i = 0; i < fields.size(); ++i)
-        {
-            const auto *field = fields[i];
-            const bool isColorLikeAttachment = mVisitor.checkTypeCanonicalName(field->getType(), mUGLColorAttachmentName) ||
-                                               mVisitor.checkTypeCanonicalName(field->getType(), mUGLPixelLocalColorAttachmentName);
-            const bool isDepthLikeAttachment = mVisitor.checkTypeCanonicalName(field->getType(), mUGLDepthAttachmentName) ||
-                                               mVisitor.checkTypeCanonicalName(field->getType(), mUGLPixelLocalDepthAttachmentName);
-            if (!isColorLikeAttachment && !isDepthLikeAttachment)
-            {
-                mVisitor.throwCodegenError("RenderClass \"" + renderClassName + "\" render target \"" + recordName + "\" field \"" + field->getNameAsString() + "\" must be UGL::ColorAttachment<Format>, UGL::DepthStencilAttachment<Format>, UGL::PixelLocalColorAttachment<Format, ...>, or UGL::PixelLocalDepthAttachment<Format, ...>, but found \"" + mVisitor.generateTypeCanonicalName(field->getType()) + "\".");
-            }
-
-            (void)requireAttachmentTemplateType(field, "RenderClass \"" + renderClassName + "\" render target", recordName);
-            if (isDepthLikeAttachment)
-            {
-                if (sawDepthAttachment)
-                {
-                    mVisitor.throwCodegenError("RenderClass \"" + renderClassName + "\" has more than one depth attachment in render target \"" + recordName + "\".");
-                }
-                if (i + 1 != fields.size())
-                {
-                    mVisitor.throwCodegenError("RenderClass \"" + renderClassName + "\" requires depth attachment to be the last field in render target \"" + recordName + "\".");
-                }
-                sawDepthAttachment = true;
-            }
-        }
+        validateAttachmentRecordFields(
+            recordDecl,
+            "RenderClass \"" + renderClassName + "\" render target",
+            recordName,
+            "RenderClass \"" + renderClassName + "\" render target \"" + recordName + "\"",
+            "must be UGL::ColorAttachment<Format>, UGL::DepthStencilAttachment<Format>, UGL::PixelLocalColorAttachment<Format, ...>, or UGL::PixelLocalDepthAttachment<Format, ...>",
+            "RenderClass \"" + renderClassName + "\" has more than one depth attachment in render target \"" + recordName + "\".",
+            "RenderClass \"" + renderClassName + "\" requires depth attachment to be the last field in render target \"" + recordName + "\".");
     }
 
-    void CPPHostClassValidator::validateRenderSetComponentFieldAttributes(const clang::FieldDecl *fieldDecl, const std::string &renderSetName) const
+    void CPPVisitor::validateRenderSetComponentFieldAttributes(const clang::FieldDecl *fieldDecl, const std::string &renderSetName)
     {
-        if (fieldDecl == nullptr)
+        if (fieldDecl == nullptr || hasError())
         {
             return;
         }
-
         std::vector<std::string> illegalAttributes;
-        for (const auto *attr : mVisitor.getAllAttributes(fieldDecl))
+        for (const auto *attr : getAllAttributes(fieldDecl))
         {
-            const std::string rawAttribute = mVisitor.generateRawAttribute(attr);
-            if (mVisitor.isExactIndexedAttribute(rawAttribute, mUGLAttributeBindingName) || mVisitor.isExactIndexedAttribute(rawAttribute, mUGLAttributeSlotName))
+            const std::string rawAttribute = generateRawAttribute(attr);
+            if (isExactIndexedAttribute(rawAttribute, mUGLAttributeBindingName) || isExactIndexedAttribute(rawAttribute, mUGLAttributeSlotName))
             {
                 illegalAttributes.emplace_back(rawAttribute);
             }
         }
-
         if (!illegalAttributes.empty())
         {
-            mVisitor.throwCodegenError("RenderSet \"" + renderSetName + "\" field \"" + fieldDecl->getNameAsString() + "\" uses unsupported binding-style annotation(s) " + stringJoin(illegalAttributes, ", ") + ". RenderSet components must use [[RenderSetVertexBuffer]] / [[RenderSetIndexBuffer]] only where applicable.");
+            reportError(fieldDecl, "RenderSet \"" + renderSetName + "\" field \"" + fieldDecl->getNameAsString() + "\" uses unsupported binding-style annotation(s) " + stringJoin(illegalAttributes, ", ") + ". RenderSet components must use [[RenderSetVertexBuffer]] / [[RenderSetIndexBuffer]] only where applicable.");
         }
     }
 
-    void CPPHostClassValidator::validateRenderSetTextureResourceCount(const clang::FieldDecl *fieldDecl, const std::string &renderSetName, int maxResourceCount) const
+    void CPPVisitor::validateRenderSetTextureResourceCount(const clang::FieldDecl *fieldDecl, const std::string &renderSetName, int maxResourceCount) const
     {
         if (maxResourceCount <= 0)
         {
-            mVisitor.throwCodegenError("RenderSet \"" + renderSetName + "\" texture component field \"" + fieldDecl->getNameAsString() + "\" requires MaxResourceCount to be greater than 0.");
+            reportError(fieldDecl, "RenderSet \"" + renderSetName + "\" texture component field \"" + fieldDecl->getNameAsString() + "\" requires MaxResourceCount to be greater than 0.");
         }
     }
 } // namespace UGLC::CodeGen::CPP

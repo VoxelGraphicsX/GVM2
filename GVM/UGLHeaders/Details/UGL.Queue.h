@@ -2,6 +2,7 @@
 #include "UGL.Resources.h"
 #include "UGL.Swapchain.h"
 #include "UGL.Sync.h"
+#include <span>
 #include <type_traits>
 namespace UGL
 {
@@ -50,27 +51,27 @@ namespace UGL
         }
 
         template <typename T, class... Args>
-            requires(std::is_base_of_v<IFrameBuffer, T> && (... && Private::RenderPassPhase<Args>))
+            requires(std::is_base_of_v<IFrameBuffer, T> && (... && Private::RenderPassPhase<std::remove_cvref_t<Args>>))
         QueueImpl *renderPass(string name, const T &framebuffer, Args &&...args)
         {
             return this;
         }
 
         template <typename T, class... Args>
-            requires(std::is_base_of_v<IFrameBuffer, T> && (... && Private::RenderPassPhase<Args>))
+            requires(std::is_base_of_v<IFrameBuffer, T> && (... && Private::RenderPassPhase<std::remove_cvref_t<Args>>))
         QueueImpl *renderPass(string name, const T &framebuffer, const GpuTimestampFrameProfiler::Scope &timestampScope, Args &&...args)
         {
             return this;
         }
 
         template <class... Args>
-            requires(... && std::is_same_v<Args, ComputePassTaskDescriptor>)
+            requires(... && std::is_same_v<std::remove_cvref_t<Args>, ComputePassTaskDescriptor>)
         QueueImpl *computePass(string name, Args &&...args)
         {
             return this;
         }
         template <class... Args>
-            requires(... && std::is_same_v<Args, ComputePassTaskDescriptor>)
+            requires(... && std::is_same_v<std::remove_cvref_t<Args>, ComputePassTaskDescriptor>)
         QueueImpl *computePass(string name, const GpuTimestampFrameProfiler::Scope &timestampScope, Args &&...args)
         {
             return this;
@@ -85,14 +86,14 @@ namespace UGL
         }
 
         template <class... Args>
-            requires(... && std::is_same_v<Args, BlitPassTaskDescriptor>)
+            requires(... && std::is_same_v<std::remove_cvref_t<Args>, BlitPassTaskDescriptor>)
         QueueImpl *blitPass(string name, Args &&...args)
         {
             return this;
         }
 
         template <class... Args>
-            requires(... && std::is_same_v<Args, BlitPassTaskDescriptor>)
+            requires(... && std::is_same_v<std::remove_cvref_t<Args>, BlitPassTaskDescriptor>)
         QueueImpl *blitPass(string name, const GpuTimestampFrameProfiler::Scope &timestampScope, Args &&...args)
         {
             return this;
@@ -109,7 +110,7 @@ namespace UGL
         }
 
         template <class SourceTexture, class... Args>
-            requires(IsSampledTexture<SourceTexture> && IsTextureDimension2D<SourceTexture> && (... && std::is_same_v<Args, RenderPassTaskDescriptor>))
+            requires(IsSampledTexture<SourceTexture> && IsTextureDimension2D<SourceTexture> && (... && std::is_same_v<std::remove_cvref_t<Args>, RenderPassTaskDescriptor>))
         QueueImpl *renderToSwapchain(const SwapchainQueryResult &swapchainResult,
                                      SourceTexture sourceTexture,
                                      const RenderToSwapchainDescriptor &descriptor,
@@ -119,10 +120,10 @@ namespace UGL
         }
 
         template <class SourceTexture, class... Args>
-            requires(IsSampledTexture<SourceTexture> && IsTextureDimension2D<SourceTexture> && (... && std::is_same_v<Args, RenderPassTaskDescriptor>))
+            requires(IsSampledTexture<SourceTexture> && IsTextureDimension2D<SourceTexture> && (... && std::is_same_v<std::remove_cvref_t<Args>, RenderPassTaskDescriptor>))
         QueueImpl *renderToSwapchain(const SwapchainQueryResult &swapchainResult, SourceTexture sourceTexture, Args &&...args)
         {
-            return renderToSwapchain(swapchainResult, sourceTexture, RenderToSwapchainDescriptor{}, args...);
+            return renderToSwapchain(swapchainResult, sourceTexture, RenderToSwapchainDescriptor{}, std::forward<Args>(args)...);
         }
 
         QueueImpl *writeBuffer(IsCopyDstBuffer auto buffer, void const *data, uint64_t size)

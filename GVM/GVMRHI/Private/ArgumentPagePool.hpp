@@ -7,10 +7,26 @@
 #include <EASTL/atomic.h>
 #include <condition_variable>
 #include <mutex>
-#include <stdexcept>
 
 namespace GVM::RHI::Private
 {
+    /**
+     * Sub-allocation alignment in bytes for GPU argument pages.
+     * Matches Metal macOS 256-byte root buffer offset alignment, which also satisfies Vulkan storage/BDA alignment.
+     */
+    inline constexpr uint64_t kArgumentPageOffsetAlignmentBytes = 256u;
+
+    /**
+     * Inline small-buffer tuning capacities for Argument snapshots (eastl::fixed_vector with overflow enabled).
+     * These are CPU heap-allocation avoidance heuristics, not hardware limits; larger argument snapshots grow onto the heap.
+     * - Value bytes (128): covers common uniform payloads plus several 64-bit buffer address/length pairs inline.
+     * - Per-category uses (4): covers typical single-pass buffer or texture binding counts inline.
+     * - Combined resources/objects (8): derived as 2 * per-category inline capacity (buffers + textures/samplers).
+     */
+    inline constexpr size_t kArgumentInlineValueBytes = 128u;
+    inline constexpr size_t kArgumentInlinePerCategoryCapacity = 4u;
+    inline constexpr size_t kArgumentInlineCombinedResourceCapacity = kArgumentInlinePerCategoryCapacity * 2u;
+
     /**
      * Pools reusable 64 KiB Args parameter pages for one device and owns all Args memory accounting.
      * TPage must expose a `uint64_t size` member. Backend hooks createPage, destroyPage and
@@ -24,93 +40,59 @@ namespace GVM::RHI::Private
         static constexpr uint64_t StandardPageSize = 64u * 1024u;
         /** Maximum pooled free bytes kept for reuse; surplus standard pages are destroyed on release. */
         static constexpr uint64_t FreeByteLimit = 1024u * 1024u;
+        /** Default per-device argument parameter page budget (32 MiB) balancing burst capacity and GPU footprint. */
+        static constexpr uint64_t DefaultPageByteLimit = 32u * 1024u * 1024u;
 
         /** Adds CPU snapshot bytes; snapshots are counted for diagnostics and never limited. */
-        void addSnapshotBytes(uint64_t bytes) { mSnapshotBytes.fetch_add(bytes, eastl::memory_order_relaxed); }
+        void addSnapshotBytes(uint64_t bytes)
+        {
+            mSnapshotBytes.fetch_add(bytes, eastl::memory_order_relaxed);
+        }
         /** Removes CPU snapshot bytes when a snapshot is released. */
-        void removeSnapshotBytes(uint64_t bytes) { mSnapshotBytes.fetch_sub(bytes, eastl::memory_order_relaxed); }
+        void removeSnapshotBytes(uint64_t bytes)
+        {
+            mSnapshotBytes.fetch_sub(bytes, eastl::memory_order_relaxed);
+        }
 
         /**
          * Returns a parameter page of at least minBytes by reusing a pooled page, allocating within the
-         * limit, recycling pooled pages, or waiting for the oldest submitted work. Throws
-         * ArgumentMemoryExhausted only when no submitted work can still release pages, and
-         * std::logic_error when accounting reports in-flight pages without pending GPU work.
+         * limit, recycling pooled pages, or waiting for the oldest submitted work. Aborts via
+         * GVM_FATAL only when no submitted work can still release pages.
          */
         TPage acquire(uint64_t minBytes)
         {
-            const uint64_t size = eastl::max<uint64_t>(StandardPageSize, (minBytes + 255u) & ~uint64_t(255u));
+            constexpr uint64_t kAlignMask = kArgumentPageOffsetAlignmentBytes - 1u;
+            const uint64_t size = eastl::max<uint64_t>(StandardPageSize, (minBytes + kAlignMask) & ~kAlignMask);
             for (;;)
             {
-                Step step = Step::Throw;
                 TPage page{};
+                const Step step = selectAcquireStep(size, page);
+                if (step == Step::Reuse)
                 {
-                    std::unique_lock<std::mutex> lock(mMutex);
-                    if (size == StandardPageSize && !mFreePages.empty())
-                    {
-                        page = eastl::move(mFreePages.back());
-                        mFreePages.pop_back();
-                        mFreeBytes -= StandardPageSize;
-                        mRecordingBytes += StandardPageSize;
-                        return page;
-                    }
-                    const uint64_t limit = mLimit.load(eastl::memory_order_relaxed);
-                    if (size <= limit && mRecordingBytes + mInFlightBytes + mFreeBytes + size <= limit)
-                    {
-                        mRecordingBytes += size;
-                        step = Step::Create;
-                    }
-                    else if (size > limit)
-                    {
-                        step = Step::Throw;
-                    }
-                    else if (!mFreePages.empty())
-                    {
-                        step = Step::Recycle;
-                        page = eastl::move(mFreePages.back());
-                        mFreePages.pop_back();
-                        mFreeBytes -= page.size;
-                    }
-                    else if (mInFlightBytes != 0)
-                    {
-                        step = Step::Wait;
-                    }
+                    return page;
                 }
-                switch (step)
+                if (step == Step::Create)
                 {
-                    case Step::Create:
+                    TPage createdPage = createPage(size);
+                    if (tryCommitCreatedPage(size))
                     {
-                        try
-                        {
-                            page = createPage(size);
-                        }
-                        catch (...)
-                        {
-                            std::lock_guard<std::mutex> lock(mMutex);
-                            mRecordingBytes -= size;
-                            throw;
-                        }
-                        mAllocationCount.fetch_add(1, eastl::memory_order_relaxed);
-                        return page;
+                        return createdPage;
                     }
-                    case Step::Recycle:
-                        destroyPage(page);
-                        continue;
-                    case Step::Wait:
-                        if (!waitForSubmittedWork())
-                        {
-                            std::lock_guard<std::mutex> lock(mMutex);
-                            if (mInFlightBytes != 0)
-                            {
-                                throw std::logic_error(
-                                    "Args page accounting reports in-flight pages without pending GPU work.");
-                            }
-                        }
-                        continue;
-                    case Step::Throw:
-                    default:
-                        throw ArgumentMemoryExhausted(
-                            "Args parameter pages exceed the argument memory budget; submit or discard recorded work, or raise the budget.");
+                    destroyPage(createdPage);
+                    continue;
                 }
+                if (step == Step::Recycle)
+                {
+                    destroyPage(page);
+                    continue;
+                }
+                if (step == Step::Wait)
+                {
+                    waitForSubmittedPages();
+                    continue;
+                }
+                GVM_FATAL(
+                    "Args parameter pages exceed the argument memory budget; submit or discard recorded work, or raise the budget.");
             }
         }
 
@@ -188,10 +170,7 @@ namespace GVM::RHI::Private
         /** Changes the page-byte limit; nonzero; applies to later page allocations and may change at any time. */
         void setLimit(uint64_t bytes)
         {
-            if (bytes == 0)
-            {
-                throw std::invalid_argument("Argument memory budgets must be nonzero.");
-            }
+            GVM_REQUIRE(bytes != 0u, "Argument memory budgets must be nonzero.");
             mLimit.store(bytes, eastl::memory_order_relaxed);
         }
 
@@ -237,11 +216,66 @@ namespace GVM::RHI::Private
         /** Selects the next acquire action after the locked state inspection. */
         enum class Step
         {
+            Reuse,
             Create,
             Recycle,
             Wait,
-            Throw
+            Fatal
         };
+
+        Step selectAcquireStep(uint64_t size, TPage &outPage)
+        {
+            std::unique_lock<std::mutex> lock(mMutex);
+            if (size == StandardPageSize && !mFreePages.empty())
+            {
+                outPage = eastl::move(mFreePages.back());
+                mFreePages.pop_back();
+                mFreeBytes -= StandardPageSize;
+                mRecordingBytes += StandardPageSize;
+                return Step::Reuse;
+            }
+            const uint64_t limit = mLimit.load(eastl::memory_order_relaxed);
+            if (size > limit)
+            {
+                return Step::Fatal;
+            }
+            if (mRecordingBytes + mInFlightBytes + mFreeBytes <= limit - size)
+            {
+                return Step::Create;
+            }
+            if (!mFreePages.empty())
+            {
+                outPage = eastl::move(mFreePages.back());
+                mFreePages.pop_back();
+                mFreeBytes -= outPage.size;
+                return Step::Recycle;
+            }
+            return mInFlightBytes != 0u ? Step::Wait : Step::Fatal;
+        }
+
+        /** Re-checks the budget under mMutex after unlocked page creation and commits accounting when within limit. */
+        bool tryCommitCreatedPage(uint64_t size)
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            const uint64_t limit = mLimit.load(eastl::memory_order_relaxed);
+            if (size > limit || mRecordingBytes + mInFlightBytes + mFreeBytes > limit - size)
+            {
+                return false;
+            }
+            mRecordingBytes += size;
+            mAllocationCount.fetch_add(1, eastl::memory_order_relaxed);
+            return true;
+        }
+
+        void waitForSubmittedPages()
+        {
+            if (waitForSubmittedWork())
+            {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(mMutex);
+            GVM_REQUIRE(mInFlightBytes == 0u, "Args page accounting reports in-flight pages without pending GPU work.");
+        }
 
         eastl::vector<TPage> mFreePages;
         mutable std::mutex mMutex;
@@ -250,7 +284,7 @@ namespace GVM::RHI::Private
         uint64_t mRecordingBytes = 0;
         uint64_t mInFlightBytes = 0;
         uint64_t mFreeBytes = 0;
-        eastl::atomic<uint64_t> mLimit{32u * 1024u * 1024u};
+        eastl::atomic<uint64_t> mLimit{DefaultPageByteLimit};
         eastl::atomic<uint64_t> mAllocationCount{0};
     };
 }

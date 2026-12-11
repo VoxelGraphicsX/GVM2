@@ -69,7 +69,6 @@ namespace GVM::ThreeSamples
               GVM::Samples::SampleApplicationCreateInfo{
                   .sampleName = GVM_THREE_SAMPLE_NAME,
                   .preferredGraphicsBackend = options.backend,
-                  .diagnosticsOverlayEnabled = false,
               })
         , mImpl(eastl::make_unique<Impl>(options))
     {

@@ -24,7 +24,6 @@ namespace GVM::Core::Private
         eastl::shared_ptr<TaskGraphDefinition> definition;
         uint32_t index = 0;
         eastl::function<eastl::any(const eastl::any &)> resolve;
-        eastl::function<eastl::vector<const void *>(const eastl::any &)> resources;
     };
 
     /// Describes one owning operation and its earlier graph dependencies, independent of workers.
@@ -38,7 +37,7 @@ namespace GVM::Core::Private
     };
 
     /// Owns a graph definition; execution snapshots isolate callable state between submissions.
-    class TaskGraphDefinition final
+    class GVM_CORE_API TaskGraphDefinition final
     {
     public:
         /// Appends an operation whose predecessors must already belong to this definition.
@@ -61,7 +60,8 @@ namespace GVM::Core::Private
             return false;
         }
         else if constexpr (eastl::is_same_v<U, RHI::Buffer> || eastl::is_same_v<U, RHI::BufferRange> ||
-            eastl::is_same_v<U, RHI::Texture> || eastl::is_same_v<U, RHI::TextureView>)
+            eastl::is_same_v<U, RHI::Texture> || eastl::is_same_v<U, RHI::TextureView> ||
+            eastl::is_same_v<U, RHI::Sampler>)
         {
             return true;
         }
@@ -91,37 +91,52 @@ namespace GVM::Core::Private
         }
     }();
 
-    /// Visits only GPU allocation identities in a typed output; CPU leaves never expose mapped storage.
-    template <class T, class Visitor>
-    void visitGraphResources(const T &value, const Visitor &visitor)
+    /// Reports whether an explicit GraphResourceTraits<T> specialization marks T as non-exportable.
+    template <class T>
+    constexpr bool traitForbidsRootExport() noexcept
     {
-        using U = eastl::remove_cvref_t<T>;
-        if constexpr (eastl::is_same_v<U, RHI::Buffer> || eastl::is_same_v<U, RHI::Texture>)
+        if constexpr (requires { GraphResourceTraits<T>::allowsRootExport; })
         {
-            visitor(value.get());
+            return !GraphResourceTraits<T>::allowsRootExport;
         }
-        else if constexpr (eastl::is_same_v<U, RHI::BufferRange>)
+        else
         {
-            visitor(value.buffer.get());
-        }
-        else if constexpr (eastl::is_same_v<U, RHI::TextureView>)
-        {
-            visitor(value.isNull() ? nullptr : value->getSourceTexture());
-        }
-        else if constexpr (GraphResourceTraits<U>::containsResources)
-        {
-            GraphResourceTraits<U>::visit(value, visitor);
-        }
-        else if constexpr (containsGraphResources<U> && requires { value.__gvm_visitResources(visitor); })
-        {
-            value.__gvm_visitResources(visitor);
-        }
-        else if constexpr (containsGraphResources<U> && (eastl::is_array_v<U> || requires { value.begin(); value.end(); }))
-        {
-            for (const auto &element : value)
-            {
-                visitGraphResources(element, visitor);
-            }
+            return false;
         }
     }
+
+    /// Identifies graph-internal resource carriers (such as RenderSet and RenderSetView) that cannot be exported as root execution results.
+    template <class T>
+    inline constexpr bool containsNonExportableGraphResources = []
+    {
+        using U = eastl::remove_cvref_t<T>;
+        if constexpr (eastl::is_void_v<U>)
+        {
+            return false;
+        }
+        else if constexpr (traitForbidsRootExport<U>())
+        {
+            return true;
+        }
+        else if constexpr (requires { U::__gvm_forbidsExport; })
+        {
+            return U::__gvm_forbidsExport;
+        }
+        else if constexpr (requires { U::__gvm_hasNonExportableResources(); })
+        {
+            return U::__gvm_hasNonExportableResources();
+        }
+        else if constexpr (eastl::is_array_v<U>)
+        {
+            return containsNonExportableGraphResources<eastl::remove_extent_t<U>>;
+        }
+        else if constexpr (requires { typename U::value_type; })
+        {
+            return containsNonExportableGraphResources<typename U::value_type>;
+        }
+        else
+        {
+            return false;
+        }
+    }();
 }

@@ -2,7 +2,6 @@
 #include "MDefines.hpp"
 #include <EASTL/unordered_map.h>
 #include <GVMRHI/GVMRHI.hpp>
-#include <GVMRHI/Private/ComputePassValidator.hpp>
 #include <Metal/Metal.hpp>
 namespace GVM::RHI::Metal
 {
@@ -14,15 +13,15 @@ namespace GVM::RHI::Metal
     public:
         MComputePassEncoder();
         ~MComputePassEncoder();
-        void init(MDevice *device, GVM::RHI::CommandEncoder commandEncoder, const ComputePassDescriptor &descriptor);
+        void init(MDevice *device, MCommandEncoder *commandEncoder, const ComputePassDescriptor &descriptor);
         virtual void setPipeline(ComputePipeline pipeline) override;
         virtual void setBindGroup(BindGroup group, uint32_t groupIndex) override;
         /** Records and binds a snapshot compatible with the selected compute pipeline. */
         void setArguments(Arguments arguments) override;
         virtual void dispatchWorkgroups(uint32_t x, uint32_t y, uint32_t z) override;
         virtual void dispatchWorkgroupsIndirect(BufferRange indirectBuffer) override;
+        virtual void copyBufferToBufferMultipleRegion(Buffer source, Buffer destination, Buffer regions, uint32_t regionCount) override;
         virtual void end() override;
-        MTL::ComputeCommandEncoder *getNativeEncoder() const;
 
     private:
         /** Encodes a retained native dispatch input after public handle resolution. */
@@ -33,17 +32,18 @@ namespace GVM::RHI::Metal
         MDevice *mDevice = nullptr;
         MCommandEncoder *mWeakCommandEncoder = nullptr;
         MTL::Size mLastThreadGroupSize;
-        MTL::CommandBuffer *mCommandBuffer;
+        MTL::CommandBuffer *mCommandBuffer = nullptr;
         struct CommandCacheData
         {
             ComputePipeline pipeline = nullptr;
             eastl::unordered_map<std::uint32_t, BindGroup> bindgroups;
         } mCacheData{};
         bool mEnded = false;
-        /// Throws std::runtime_error when a pass-scoped API is called after end().
-        void ensureOpen(const char *apiName) const;
+        bool mWroteBindlessTexture = false;
+        bool mCurrentArgumentsWriteBindlessTexture = false;
+        bool mCurrentBindGroupWritesBindlessTexture = false;
+        bool mPendingBindlessTextureBarrier = false;
         MArguments *mCurrentArguments = nullptr;
-        Private::ComputePassValidator mValidator;
     };
 
 } // namespace GVM::RHI::Metal

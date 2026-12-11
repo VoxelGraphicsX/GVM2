@@ -1,293 +1,193 @@
 #include "MDevice.hpp"
 #include "MBindGroup.hpp"
-#include "MBindGroupLayout.hpp"
 #include "MBuffer.hpp"
 #include "MComputePipeline.hpp"
-#include "MDiagnosticsOverlayShaders.hpp"
 #include "MInstance.hpp"
-#include "MPipelineLayout.hpp"
 #include "MQuerySet.hpp"
 #include "MQueue.hpp"
 #include "MRenderPipeline.hpp"
-#include "MSampler.hpp"
-#include "MShaderModule.hpp"
 #include "MTexture.hpp"
 #include "MUtilShaders/MUtilShaders.hpp"
 #include <GVMRHI/Private/GEnumUtils.hpp>
-#include <GVMRHI/Private/RHIDiagnosticsOverlay.hpp>
 #include <EASTL/make_intrusive.h>
-#include <stdexcept>
+#include <TargetConditionals.h>
+
 namespace GVM::RHI::Metal
 {
     namespace
     {
-        template <typename HandleType>
-        void eraseTrackedHandle(eastl::vector<HandleType> &handles, const HandleType &handle)
+        /** Creates and initializes one uncached Metal RHI handle after checking device usability. */
+        template <typename ImplT, typename HandleT, typename DescT>
+        HandleT createMetalHandle(MDevice *device, const char *apiName, const DescT &descriptor)
         {
-            auto it = eastl::find(handles.begin(), handles.end(), handle);
-            if (it != handles.end())
-            {
-                handles.erase(it);
-            }
+            device->ensureUsable(apiName);
+            auto obj = eastl::make_intrusive<ImplT>();
+            obj->init(device, descriptor);
+            return HandleT(obj);
         }
-
-        MTL::CounterSet *findCounterSet(MTL::Device *device, NS::String *counterSetName)
+        MTL::CounterSet *findRetainedCounterSet(MTL::Device *device, NS::String *name)
         {
-            if (device == nullptr || counterSetName == nullptr)
+            if (device == nullptr || name == nullptr)
             {
                 return nullptr;
             }
-            NS::Array *counterSets = device->counterSets();
-            const NS::UInteger counterSetCount = counterSets != nullptr ? counterSets->count() : 0u;
-            for (NS::UInteger index = 0; index < counterSetCount; ++index)
+            NS::Array *sets = device->counterSets();
+            const NS::UInteger count = sets != nullptr ? sets->count() : 0u;
+            for (NS::UInteger i = 0u; i < count; ++i)
             {
-                auto *counterSet = counterSets->object<MTL::CounterSet>(index);
-                if (counterSet != nullptr &&
-                    counterSet->name() != nullptr &&
-                    counterSet->name()->isEqualToString(counterSetName))
+                auto *set = sets->object<MTL::CounterSet>(i);
+                if (set != nullptr && set->name() != nullptr && set->name()->isEqualToString(name))
                 {
-                    return counterSet;
+                    return set->retain();
                 }
             }
             return nullptr;
         }
 
-        /** Rounds a texel extent up to a compressed-format block count. */
-        uint64_t divideRoundUp(uint64_t value, uint64_t divisor)
+        template <typename ImplT, typename HandleT, typename DescT>
+        HandleT createCachedMetalObject(MDevice *device, Private::DeviceObjectCache &cache, const char *apiName, const DescT &descriptor)
         {
-            return divisor == 0u ? 0u : (value + divisor - 1u) / divisor;
+            device->ensureUsable(apiName);
+            return cache.getOrCreate(descriptor, [&]()
+            {
+                auto obj = eastl::make_intrusive<ImplT>();
+                obj->init(device, descriptor);
+                return HandleT(obj);
+            });
         }
 
-        /** Estimates storage bytes for a live texture using public texture dimensions and format block metadata. */
-        uint64_t estimateTextureStorageBytes(Texture texture)
+        void releaseCounterSet(MTL::CounterSet *&set) noexcept
         {
-            if (texture.isNull())
+            if (set != nullptr)
             {
-                return 0u;
+                set->release();
+                set = nullptr;
             }
-
-            const Private::BlockInfo block = Private::getTextureBlockInfo(texture->getFormat());
-            uint64_t estimatedBytes = 0u;
-            for (uint32_t mipLevel = 0u; mipLevel < texture->getMipLevelCount(); ++mipLevel)
-            {
-                const uint64_t mipWidth = eastl::max(1u, texture->getWidth() >> mipLevel);
-                const uint64_t mipHeight = eastl::max(1u, texture->getHeight() >> mipLevel);
-                const uint64_t mipDepth = eastl::max(1u, texture->getDepth() >> mipLevel);
-                const uint64_t blockColumns = divideRoundUp(mipWidth, block.width);
-                const uint64_t blockRows = divideRoundUp(mipHeight, block.height);
-                estimatedBytes += blockColumns * blockRows * mipDepth * texture->getArrayLayerCount() * block.bytes;
-            }
-            return estimatedBytes;
         }
-
-        /** Adds a live buffer handle to a diagnostics snapshot when the handle is valid. */
-        void appendBufferSnapshotEntry(DiagnosticsResourceSnapshot &snapshot, Buffer buffer)
-        {
-            if (buffer.isNull())
-            {
-                return;
-            }
-
-            DiagnosticsResourceSnapshotEntry entry = {};
-            entry.kind = DiagnosticsResourceKind::Buffer;
-            entry.label = buffer->getLabelName();
-            entry.estimatedBytes = buffer->getStorageSize();
-            snapshot.totalEstimatedBytes += entry.estimatedBytes;
-            snapshot.entries.push_back(entry);
-        }
-
-        /** Adds a live texture handle to a diagnostics snapshot when the handle is valid. */
-        void appendTextureSnapshotEntry(DiagnosticsResourceSnapshot &snapshot, Texture texture)
-        {
-            if (texture.isNull())
-            {
-                return;
-            }
-
-            DiagnosticsResourceSnapshotEntry entry = {};
-            entry.kind = DiagnosticsResourceKind::Texture;
-            entry.label = texture->getLabelName();
-            entry.estimatedBytes = estimateTextureStorageBytes(texture);
-            entry.width = texture->getWidth();
-            entry.height = texture->getHeight();
-            entry.depth = texture->getDepth();
-            entry.mipLevelCount = texture->getMipLevelCount();
-            entry.arrayLayerCount = texture->getArrayLayerCount();
-            entry.format = texture->getFormat();
-            snapshot.totalEstimatedBytes += entry.estimatedBytes;
-            snapshot.entries.push_back(entry);
-        }
-
+        std::atomic<uint64_t> gNextMetalDeviceId{1u};
     } // namespace
 
-    void MDevice::ensureResourcePoolsInitialized(const char *apiName) const
+    void MCompletionHandlerTracker::begin() noexcept
     {
-        if (!mResourcePoolsInitialized)
+        std::lock_guard<std::mutex> lock(mutex);
+        ++pending;
+    }
+
+    void MCompletionHandlerTracker::end() noexcept
+    {
+        bool notify = false;
         {
-            throw std::logic_error(std::string(apiName) + " was called before MDevice resource pools finished initialization.");
+            std::lock_guard<std::mutex> lock(mutex);
+            if (pending > 0u)
+            {
+                --pending;
+                notify = (pending == 0u);
+            }
+        }
+        if (notify)
+        {
+            cv.notify_all();
+        }
+    }
+
+    void MCompletionHandlerTracker::waitUntilIdle() noexcept
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        while (pending != 0u)
+        {
+            cv.wait(lock);
         }
     }
 
     MDevice::MDevice()
+        : mDeviceId(gNextMetalDeviceId.fetch_add(1u, std::memory_order_relaxed))
     {
         mArgumentPagePool = eastl::make_intrusive<MArgumentPagePool>(*this);
     }
-    thread_local NS::AutoreleasePool *MDevice::mMainPool = nullptr;
+
+    MDevice::~MDevice() { destroy(); }
+
     void MDevice::init(MInstance *instance)
     {
+        const auto autoreleasePool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         mInstance = instance;
-        mLostState->setCallback(instance->getDescriptor().deviceLostCallback);
-        mLogger = instance != nullptr ? instance->getLogger() : Logger{};
-        mDiagnosticsOverlayConfig = instance != nullptr ? instance->getDescriptor().diagnosticsOverlay : RuntimeDiagnosticsOverlayConfig{};
-        this->activateGCPool();
-        this->mNativeDevice = MTL::CreateSystemDefaultDevice();
-        if (this->mNativeDevice == nullptr)
+        mLogger = instance->getLogger();
+        mNativeDevice = MTL::CreateSystemDefaultDevice();
+#if TARGET_OS_OSX
+        if (mNativeDevice == nullptr)
         {
-            NS::Array *devices = MTL::CopyAllDevices();
-            const NS::UInteger deviceCount = devices != nullptr ? devices->count() : 0u;
-            for (NS::UInteger i = 0; i < deviceCount; ++i)
+            if (NS::Array *devices = MTL::CopyAllDevices())
             {
-                if (auto *candidate = devices->object<MTL::Device>(i))
+                for (NS::UInteger i = 0u; i < devices->count(); ++i)
                 {
-                    this->mNativeDevice = candidate->retain();
-                    break;
+                    if (auto *candidate = devices->object<MTL::Device>(i))
+                    {
+                        mNativeDevice = candidate->retain();
+                        break;
+                    }
                 }
-            }
-            if (devices != nullptr)
-            {
                 devices->release();
             }
         }
-        if (this->mNativeDevice == nullptr)
-        {
-            throw std::runtime_error("MDevice::init failed to acquire a native Metal device.");
-        }
+#endif
+        GVM_REQUIRE(mNativeDevice != nullptr, "MDevice::init failed to acquire a native Metal device.");
         mArgumentBuffersTier = mNativeDevice->argumentBuffersSupport();
-        mMaxIndirectCountDraws = !mNativeDevice->supportsFamily(MTL::GPUFamilyApple1) &&
-            mNativeDevice->supportsFamily(MTL::GPUFamilyMac2) ? 16384u : UINT32_MAX;
-        mMemoryProperties.unifiedMemory = this->mNativeDevice->hasUnifiedMemory() ? True : False;
-        mTimestampCounterSet = findCounterSet(this->mNativeDevice, MTL::CommonCounterSetTimestamp);
-        if (mTimestampCounterSet != nullptr)
-        {
-            mTimestampCounterSet = mTimestampCounterSet->retain();
-        }
-        mStageUtilizationCounterSet = findCounterSet(this->mNativeDevice, MTL::CommonCounterSetStageUtilization);
-        if (mStageUtilizationCounterSet != nullptr)
-        {
-            mStageUtilizationCounterSet = mStageUtilizationCounterSet->retain();
-        }
-        mStatisticCounterSet = findCounterSet(this->mNativeDevice, MTL::CommonCounterSetStatistic);
-        if (mStatisticCounterSet != nullptr)
-        {
-            mStatisticCounterSet = mStatisticCounterSet->retain();
-        }
-        const bool supportsStageBoundaryCounters =
-            this->mNativeDevice->supportsCounterSampling(MTL::CounterSamplingPointAtStageBoundary);
-        mTimestampQuerySupport.supported =
-            mTimestampCounterSet != nullptr && supportsStageBoundaryCounters ? True : False;
-        mTimestampQuerySupport.validBits = mTimestampQuerySupport.supported ? 64u : 0u;
-        mTimestampQuerySupport.tickPeriodNs = 1.0;
-        mTimestampQuerySupport.passTimestampWritesSupported = mTimestampQuerySupport.supported;
-        mPassCounterQuerySupport.backendName = "metal";
-        mPassCounterQuerySupport.requiresExclusiveProfilingLock = False;
-        mPassCounterQuerySupport.supportsSingleSubmitCounterPass = True;
-        mPassCounterQuerySupport.supported =
-            mStageUtilizationCounterSet != nullptr && mStatisticCounterSet != nullptr && supportsStageBoundaryCounters ? True : False;
-        if (mPassCounterQuerySupport.supported == False)
-        {
-            mPassCounterQuerySupport.unsupportedReason =
-                "Metal device does not expose stage utilization/statistic counter sets with stage-boundary sampling.";
-        }
+        mMaxIndirectCountDraws = !mNativeDevice->supportsFamily(MTL::GPUFamilyApple1) && mNativeDevice->supportsFamily(MTL::GPUFamilyMac2) ? 16384u : UINT32_MAX;
+        mMemoryProperties.unifiedMemory = mNativeDevice->hasUnifiedMemory() ? True : False;
+        mTimestampCounterSet = findRetainedCounterSet(mNativeDevice, MTL::CommonCounterSetTimestamp);
+        mStageUtilizationCounterSet = findRetainedCounterSet(mNativeDevice, MTL::CommonCounterSetStageUtilization);
+        mStatisticCounterSet = findRetainedCounterSet(mNativeDevice, MTL::CommonCounterSetStatistic);
+
+        const bool stageCounters = mNativeDevice->supportsCounterSampling(MTL::CounterSamplingPointAtStageBoundary);
+        const Bool tsSupported = (mTimestampCounterSet != nullptr && stageCounters) ? True : False;
+        mTimestampQuerySupport = {tsSupported, tsSupported ? 64u : 0u, 1.0, tsSupported};
+        const Bool pcSupported = (mStageUtilizationCounterSet != nullptr && mStatisticCounterSet != nullptr && stageCounters) ? True : False;
+        mPassCounterQuerySupport = {
+            pcSupported, "metal", False, True,
+            pcSupported ? "" : "Metal device does not expose stage utilization/statistic counter sets with stage-boundary sampling.",
+        };
 
         mDestroyed = false;
-        mResourcePoolsInitialized = false;
-        mBufferPool.init();
-        mTexturePool.init();
-        mTextureViewPool.init();
-        mSamplerPool.init();
-        mLiveBuffers.clear();
-        mLiveTextures.clear();
-        mLiveSamplers.clear();
-        mResourcePoolsInitialized = true;
+        mCompletionHandlerTracker = eastl::make_shared<MCompletionHandlerTracker>();
         mFrameSemaphore = dispatch_semaphore_create(MAX_FRAME_COUNT);
 
-        // Pools must be initialized before any subsystem allocates pooled handles.
-        // MQueue::init creates persistent write-buffer blocks immediately.
-        this->mMainQueue = new MQueue();
-        this->mMainQueue->init(this, "MainQueue");
-        if (mDiagnosticsOverlayConfig.enabled != False)
+        const auto residencyDesc = NS::TransferPtr(MTL::ResidencySetDescriptor::alloc()->init());
+        GVM_REQUIRE(residencyDesc.get() != nullptr, "MDevice::init failed to allocate MTLResidencySetDescriptor.");
+        residencyDesc->setLabel(NS::String::string("GVM_BindlessResidencySet", NS::UTF8StringEncoding));
+        residencyDesc->setInitialCapacity(256u);
+        NS::Error *residencyError = nullptr;
+        mResidencySet = mNativeDevice->newResidencySet(residencyDesc.get(), &residencyError);
+        if (mResidencySet == nullptr)
         {
-#if GVM_DIAGNOSTICS_OVERLAY_ENABLED
-            mDiagnosticsOverlayQueue = GVM::RHI::Private::createDiagnosticsOverlayQueue(this, mMainQueue, createMetalDiagnosticsOverlayShaderProvider());
-#else
-            throw std::runtime_error("Diagnostics overlay was requested, but this build was compiled with GVM_DIAGNOSTICS_OVERLAY_ENABLED=0.");
-#endif
+            eastl::string message = "MDevice::init failed to create Metal residency set";
+            if (residencyError != nullptr && residencyError->localizedDescription() != nullptr)
+            {
+                message += ": ";
+                message += residencyError->localizedDescription()->utf8String();
+            }
+            GVM_FATAL(message.c_str());
         }
+        mResidencySet->requestResidency();
+
+        auto mainQueue = eastl::make_unique<MQueue>();
+        mainQueue->init(this, "MainQueue");
+        mMainQueue = eastl::move(mainQueue);
 
         mIndirectIndexedRenderCommandConvertShaderExecutor = eastl::make_intrusive<MIndirectBufferConvertShaderExecutorImpl>();
         mIndirectIndexedRenderCommandConvertShaderExecutor->init(this, {});
-
-        const ShaderModule fullscreenVertexShader = createShaderModule({
-            .label = "FullscreenTextureVertexShader",
-            .code = getFullscreenTextureVertexShader(),
-        });
-        const ShaderModule fullscreenFragmentShader = createShaderModule({
-            .label = "FullscreenTextureFragmentShader",
-            .code = getFullscreenTextureFragmentShader(),
-        });
-        mFullscreenTextureExecutor.init(*this, {
-            .vertex = fullscreenVertexShader,
-            .vertexEntryPoint = "vertexMain",
-            .fragment = fullscreenFragmentShader,
-            .fragmentEntryPoint = "fragmentMain",
-            .flippedFragment = fullscreenFragmentShader,
-            .flippedFragmentEntryPoint = "fragmentMainFlipped",
-        });
+        const ShaderModule vs = createShaderModule({"FullscreenTextureVertexShader", getFullscreenTextureVertexShader(), {}, {}});
+        const ShaderModule fs = createShaderModule({"FullscreenTextureFragmentShader", getFullscreenTextureFragmentShader(), {}, {}});
+        mFullscreenTextureExecutor.init(*this, {vs, "vertexMain", fs, "fragmentMain", fs, "fragmentMainFlipped"});
     }
 
-    Queue MDevice::getQueue(const QueueDescriptor &descriptor)
+    MQueue *MDevice::getOrCreateSecondaryQueue(eastl::unique_ptr<MQueue> &slot, bool &unavailable, const char *name)
     {
-        if (descriptor.index != 0)
-        {
-            return DeviceImpl::getQueue(descriptor);
-        }
-        if (descriptor.prefer == QueuePreference::Transfer)
-        {
-            {
-                std::lock_guard lock(mQueueMutex);
-                if (mTransferQueue == nullptr && !mTransferUnavailable)
-                {
-                    uint32_t maxCmdBuffers = MQueue::DefaultMaxCommandBufferCount;
-                    auto native = NS::TransferPtr(mNativeDevice->newCommandQueue(maxCmdBuffers));
-                    if (!native)
-                    {
-                        maxCmdBuffers = 64u;
-                        native = NS::TransferPtr(mNativeDevice->newCommandQueue());
-                    }
-                    if (native)
-                    {
-                        auto candidate = eastl::make_unique<MQueue>();
-                        candidate->init(this, "TransferQueue", native.get(), maxCmdBuffers);
-                        mTransferQueue = candidate.release();
-                    }
-                    else
-                    {
-                        mTransferUnavailable = true;
-                    }
-                }
-                if (mTransferQueue != nullptr)
-                {
-                    return mTransferQueue;
-                }
-            }
-            return getQueue({.prefer = QueuePreference::Compute});
-        }
-        if (descriptor.prefer != QueuePreference::Compute)
-        {
-            return DeviceImpl::getQueue(descriptor);
-        }
         std::lock_guard lock(mQueueMutex);
-        if (mComputeQueue == nullptr && !mComputeUnavailable)
+        if (mDestroyed.load(std::memory_order_acquire) || mNativeDevice == nullptr)
+        {
+            return nullptr;
+        }
+        if (slot == nullptr && !unavailable)
         {
             uint32_t maxCmdBuffers = MQueue::DefaultMaxCommandBufferCount;
             auto native = NS::TransferPtr(mNativeDevice->newCommandQueue(maxCmdBuffers));
@@ -296,353 +196,179 @@ namespace GVM::RHI::Metal
                 maxCmdBuffers = 64u;
                 native = NS::TransferPtr(mNativeDevice->newCommandQueue());
             }
-            if (!native)
+            if (native)
             {
-                mComputeUnavailable = true;
-                return getMainQueue();
+                auto candidate = eastl::make_unique<MQueue>();
+                candidate->init(this, name, native.get(), maxCmdBuffers);
+                slot = eastl::move(candidate);
             }
-            auto candidate = eastl::make_unique<MQueue>();
-            candidate->init(this, "ComputeQueue", native.get(), maxCmdBuffers);
-            mComputeQueue = candidate.release();
+            else
+            {
+                unavailable = true;
+            }
         }
-        return mComputeQueue != nullptr ? mComputeQueue : getMainQueue();
+        return slot.get();
     }
 
-    Queue MDevice::getMainQueue() const
+    Queue MDevice::getQueue(const QueueDescriptor &descriptor)
     {
-#if GVM_DIAGNOSTICS_OVERLAY_ENABLED
-        return mDiagnosticsOverlayQueue != nullptr ? mDiagnosticsOverlayQueue : mMainQueue;
-#else
-        return mMainQueue;
-#endif
+        ensureUsable("MDevice::getQueue");
+        if (descriptor.index != 0u)
+        {
+            return DeviceImpl::getQueue(descriptor);
+        }
+        if (descriptor.prefer == QueuePreference::Transfer)
+        {
+            if (MQueue *q = getOrCreateSecondaryQueue(mTransferQueue, mTransferUnavailable, "TransferQueue"))
+            {
+                return q;
+            }
+            return getQueue({.prefer = QueuePreference::Compute});
+        }
+        if (descriptor.prefer == QueuePreference::Compute)
+        {
+            if (MQueue *q = getOrCreateSecondaryQueue(mComputeQueue, mComputeUnavailable, "ComputeQueue"))
+            {
+                return q;
+            }
+            return getMainQueue();
+        }
+        return DeviceImpl::getQueue(descriptor);
     }
 
-    TimestampQuerySupport MDevice::getTimestampQuerySupport() const
-    {
-        return mTimestampQuerySupport;
-    }
+    Queue MDevice::getMainQueue() const { return mMainQueue.get(); }
 
-    PassCounterQuerySupport MDevice::getPassCounterQuerySupport() const
-    {
-        return mPassCounterQuerySupport;
-    }
+    TimestampQuerySupport MDevice::getTimestampQuerySupport() const { return mTimestampQuerySupport; }
+    PassCounterQuerySupport MDevice::getPassCounterQuerySupport() const { return mPassCounterQuerySupport; }
+    DeviceMemoryProperties MDevice::getMemoryProperties() const { return mMemoryProperties; }
+    eastl::vector<uint8_t> MDevice::getPipelineCacheData() const { return {}; }
+    ArgumentMemoryStatistics MDevice::getArgumentMemoryStatistics() const { return mArgumentPagePool->statistics(); }
+    const eastl::intrusive_ptr<MArgumentPagePool> &MDevice::getArgumentPagePool() const { return mArgumentPagePool; }
+    Private::ResourceSnapshotTracker &MDevice::getResourceSnapshotTracker() noexcept { return mResourceSnapshotTracker; }
+    const eastl::shared_ptr<MCompletionHandlerTracker> &MDevice::getCompletionHandlerTracker() const { return mCompletionHandlerTracker; }
+    const dispatch_semaphore_t &MDevice::getFrameSemaphore() const { return mFrameSemaphore; }
+    MTL::Device *MDevice::getNativeDevice() const { return mNativeDevice; }
+    MTL::ArgumentBuffersTier MDevice::getArgumentBuffersTier() const { return mArgumentBuffersTier; }
+    uint32_t MDevice::getMaxIndirectCountDraws() const { return mMaxIndirectCountDraws; }
+    MQueue *MDevice::getMainQueueImpl() const { return mMainQueue.get(); }
+    uint64_t MDevice::getDeviceId() const noexcept { return mDeviceId; }
+    Logger MDevice::getLogger() const { return mLogger; }
+    MIndirectBufferConvertShaderExecutor MDevice::getIndirectIndexedRenderCommandConvertShaderExecutor() const { return mIndirectIndexedRenderCommandConvertShaderExecutor; }
+    Private::FullscreenTextureExecutor &MDevice::getFullscreenTextureExecutor() { return mFullscreenTextureExecutor; }
+    Private::DeviceObjectCache &MDevice::getObjectCache() { return mObjectCache; }
+    void MDevice::setArgumentMemoryBudget(uint64_t bytes) { mArgumentPagePool->setLimit(bytes); }
 
-    /** Returns cached memory topology for the selected Metal device. */
     DeviceMemoryBudget MDevice::getMemoryBudget() const
     {
-        DeviceMemoryBudget budget = {};
-        budget.reportedByDriver = True;
-        MemoryHeapBudget heap = {};
-        heap.budgetBytes = mNativeDevice->recommendedMaxWorkingSetSize();
-        heap.usageBytes = mNativeDevice->currentAllocatedSize();
-        heap.deviceLocal = True;
-        budget.heaps.push_back(heap);
-        return budget;
+        ensureUsable("MDevice::getMemoryBudget");
+        return {{{mNativeDevice->recommendedMaxWorkingSetSize(), mNativeDevice->currentAllocatedSize(), True}}, True};
     }
 
-    DeviceMemoryProperties MDevice::getMemoryProperties() const
-    {
-        return mMemoryProperties;
-    }
-
-    /** Returns the diagnostics overlay configuration captured from the owning Metal instance. */
-    RuntimeDiagnosticsOverlayConfig MDevice::getDiagnosticsOverlayConfig() const
-    {
-        return mDiagnosticsOverlayConfig;
-    }
-
-    eastl::vector<uint8_t> MDevice::getPipelineCacheData() const
-    {
-        return {};
-    }
-
-    /** Copies live buffer and texture metadata without waiting for GPU work. */
     DiagnosticsResourceSnapshot MDevice::getDiagnosticsResourceSnapshot() const
     {
-        DiagnosticsResourceSnapshot snapshot = {};
-        std::lock_guard lock(mResourceSnapshotMutex);
-        snapshot.entries.reserve(mLiveBuffers.size() + mLiveTextures.size());
-        for (Buffer buffer : mLiveBuffers)
-        {
-            appendBufferSnapshotEntry(snapshot, buffer);
-        }
-        for (Texture texture : mLiveTextures)
-        {
-            appendTextureSnapshotEntry(snapshot, texture);
-        }
-        return snapshot;
+        return mResourceSnapshotTracker.snapshot();
     }
 
-    void MDevice::ensureUsable(const char *apiName) const
+    void MDevice::ensureUsable(const char *) const
     {
-        if (mDestroyed || mNativeDevice == nullptr)
-        {
-            throw std::runtime_error((eastl::string(apiName) + " was called on a destroyed Metal device.").c_str());
-        }
-        mLostState->throwIfLost(apiName);
+        GVM_REQUIRE(!mDestroyed.load(std::memory_order_acquire) && mNativeDevice != nullptr,
+            "Metal device API called on a destroyed Metal device.");
     }
 
-    DeviceLostState &MDevice::getLostState()
-    {
-        return *mLostState;
-    }
-
-    const eastl::shared_ptr<DeviceLostState> &MDevice::getLostStateHandle() const
-    {
-        return mLostState;
-    }
-
-    eastl::optional<DeviceLostInfo> MDevice::getLostInfo() const
-    {
-        return mLostState->getInfo();
-    }
-
-    Buffer MDevice::createBuffer(const BufferDescriptor &descriptor)
-    {
-        ensureResourcePoolsInitialized("MDevice::createBuffer");
-
-        auto pBuffer = new MBuffer();
-        pBuffer->init(this, descriptor);
-        auto handle = mBufferPool.alloc(pBuffer);
-        trackBuffer(handle);
-        return handle;
-    }
+    Buffer MDevice::createBuffer(const BufferDescriptor &d) { return createMetalHandle<MBuffer, Buffer>(this, "MDevice::createBuffer", d); }
 
     QuerySet MDevice::createQuerySet(const QuerySetDescriptor &descriptor)
     {
-        eastl::intrusive_ptr<MQuerySet> querySet = eastl::make_intrusive<MQuerySet>();
-        MTL::CounterSet *counterSet = nullptr;
-        switch (descriptor.type)
-        {
-        case QueryType::Timestamp:
-            counterSet = mTimestampCounterSet;
-            break;
-        case QueryType::PassCounterStageUtilization:
-            counterSet = mStageUtilizationCounterSet;
-            break;
-        case QueryType::PassCounterStatistic:
-            counterSet = mStatisticCounterSet;
-            break;
-        default:
-            break;
-        }
-        querySet->init(this, descriptor, counterSet);
+        ensureUsable("MDevice::createQuerySet");
+        auto querySet = eastl::make_intrusive<MQuerySet>();
+        MTL::CounterSet *set = descriptor.type == QueryType::Timestamp ? mTimestampCounterSet
+            : (descriptor.type == QueryType::PassCounterStageUtilization ? mStageUtilizationCounterSet
+                : (descriptor.type == QueryType::PassCounterStatistic ? mStatisticCounterSet : nullptr));
+        querySet->init(this, descriptor, set);
         return querySet;
     }
 
-    Texture MDevice::createTexture(const TextureDescriptor &descriptor)
-    {
-        ensureResourcePoolsInitialized("MDevice::createTexture");
-
-        auto pTexture = new MTexture();
-        pTexture->init(this, descriptor);
-        auto handle = mTexturePool.alloc(pTexture);
-        trackTexture(handle);
-        return handle;
-    }
+    Texture MDevice::createTexture(const TextureDescriptor &d) { return createMetalHandle<MTexture, Texture>(this, "MDevice::createTexture", d); }
 
     Texture MDevice::wrapNativeTexture(MTL::Texture &nativeTexture, TextureUsageFlags usage, const eastl::string &label)
     {
-        ensureResourcePoolsInitialized("MDevice::wrapNativeTexture");
-
-        auto pTexture = new MTexture();
-        pTexture->initWithNativeTexture(this, &nativeTexture, usage, label);
-        auto handle = mTexturePool.alloc(pTexture);
-        trackTexture(handle);
-        return handle;
+        ensureUsable("MDevice::wrapNativeTexture");
+        auto texture = eastl::make_intrusive<MTexture>();
+        texture->initWithNativeTexture(this, &nativeTexture, usage, label);
+        return texture;
     }
 
-    ShaderModule MDevice::createShaderModule(const ShaderModuleDescriptor &descriptor)
-    {
-        if (ShaderModule cached = mObjectCache.find(descriptor))
-        {
-            return cached;
-        }
-        eastl::intrusive_ptr<MShaderModule> shaderModule = eastl::make_intrusive<MShaderModule>();
-        shaderModule->init(this, descriptor);
-        return mObjectCache.insert(descriptor, shaderModule);
-    }
+    ShaderModule MDevice::createShaderModule(const ShaderModuleDescriptor &d) { return createCachedMetalObject<MShaderModule, ShaderModule>(this, mObjectCache, "MDevice::createShaderModule", d); }
+    ComputePipeline MDevice::createComputePipeline(const ComputePipelineDescriptor &d) { return createCachedMetalObject<MComputePipeline, ComputePipeline>(this, mObjectCache, "MDevice::createComputePipeline", d); }
+    RenderPipeline MDevice::createRenderPipeline(const RenderPipelineDescriptor &d) { return createCachedMetalObject<MRenderPipeline, RenderPipeline>(this, mObjectCache, "MDevice::createRenderPipeline", d); }
+    BindGroupLayout MDevice::createBindGroupLayout(const BindGroupLayoutDescriptor &d) { return createCachedMetalObject<MBindGroupLayout, BindGroupLayout>(this, mObjectCache, "MDevice::createBindGroupLayout", d); }
+    PipelineLayout MDevice::createPipelineLayout(const PipelineLayoutDescriptor &d) { return createCachedMetalObject<MPipelineLayout, PipelineLayout>(this, mObjectCache, "MDevice::createPipelineLayout", d); }
+    BindGroup MDevice::createBindGroup(const BindGroupDescriptor &d) { return createMetalHandle<MBindGroup, BindGroup>(this, "MDevice::createBindGroup", d); }
+    Sampler MDevice::createSampler(const SamplerDescriptor &d) { return createMetalHandle<MSampler, Sampler>(this, "MDevice::createSampler", d); }
 
-    ComputePipeline MDevice::createComputePipeline(const ComputePipelineDescriptor &descriptor)
+    Arguments MDevice::createArguments(const ArgumentsDescriptor &descriptor)
     {
-        if (ComputePipeline cached = mObjectCache.find(descriptor))
-        {
-            return cached;
-        }
-        eastl::intrusive_ptr<MComputePipeline> pipeline = eastl::make_intrusive<MComputePipeline>();
-        pipeline->init(this, descriptor);
-        return mObjectCache.insert(descriptor, pipeline);
-    }
-
-    RenderPipeline MDevice::createRenderPipeline(const RenderPipelineDescriptor &descriptor)
-    {
-        if (RenderPipeline cached = mObjectCache.find(descriptor))
-        {
-            return cached;
-        }
-        eastl::intrusive_ptr<MRenderPipeline> pipeline = eastl::make_intrusive<MRenderPipeline>();
-        pipeline->init(this, descriptor);
-        return mObjectCache.insert(descriptor, pipeline);
-    }
-
-    BindGroupLayout MDevice::createBindGroupLayout(const BindGroupLayoutDescriptor &descriptor)
-    {
-        if (BindGroupLayout cached = mObjectCache.find(descriptor))
-        {
-            return cached;
-        }
-        eastl::intrusive_ptr<MBindGroupLayout> bindGroupLayout = eastl::make_intrusive<MBindGroupLayout>();
-        bindGroupLayout->init(this, descriptor);
-        return mObjectCache.insert(descriptor, bindGroupLayout);
-    }
-
-    PipelineLayout MDevice::createPipelineLayout(const PipelineLayoutDescriptor &descriptor)
-    {
-        if (PipelineLayout cached = mObjectCache.find(descriptor))
-        {
-            return cached;
-        }
-        eastl::intrusive_ptr<MPipelineLayout> pipelineLayout = eastl::make_intrusive<MPipelineLayout>();
-        pipelineLayout->init(this, descriptor);
-        return mObjectCache.insert(descriptor, pipelineLayout);
-    }
-
-    BindGroup MDevice::createBindGroup(const BindGroupDescriptor &descriptor)
-    {
-        eastl::intrusive_ptr<MBindGroup> bindGroup = eastl::make_intrusive<MBindGroup>();
-        bindGroup->init(this, descriptor);
-        return bindGroup;
-    }
-
-    Sampler MDevice::createSampler(const SamplerDescriptor &descriptor)
-    {
-        ensureResourcePoolsInitialized("MDevice::createSampler");
-        auto sampler = new MSampler();
-        sampler->init(this, descriptor);
-        auto handle = mSamplerPool.alloc(sampler);
-        trackSampler(handle);
-        return handle;
-    }
-
-    void MDevice::freeBuffer(Buffer buffer)
-    {
-        if (buffer.isNull())
-        {
-            return;
-        }
-        // GVMRHI exposes immediate logical destruction to user code. On Metal, resources that
-        // are still referenced by in-flight command buffers remain retained by the runtime, so
-        // this path is safe to use as the backend's retirement entry point.
-        untrackBuffer(buffer);
-        buffer.get()->destroy();
-        mBufferPool.freeByHandle(buffer);
-    }
-
-    void MDevice::freeTexture(Texture texture)
-    {
-        if (texture.isNull())
-        {
-            return;
-        }
-        // Same lifetime contract as freeBuffer(): user code can retire the handle immediately,
-        // while Metal keeps native objects alive until command-buffer references are gone.
-        untrackTexture(texture);
-        texture.get()->destroy();
-        mTexturePool.freeByHandle(texture);
-    }
-
-    void MDevice::freeSampler(Sampler sampler)
-    {
-        if (sampler.isNull())
-        {
-            return;
-        }
-        untrackSampler(sampler);
-        mSamplerPool.freeByHandle(sampler);
+        ensureUsable("MDevice::createArguments");
+        auto snapshot = eastl::make_intrusive<MArguments>();
+        snapshot->init(*this, descriptor);
+        return snapshot;
     }
 
     void MDevice::destroy()
     {
-        if (mDestroyed)
+        if (mDestroyed.exchange(true, std::memory_order_acq_rel))
         {
             return;
         }
-        mDestroyed = true;
-        mResourcePoolsInitialized = false;
-
-        if (this->mMainQueue != nullptr)
+        eastl::unique_ptr<MQueue> transferQueueToDestroy;
+        eastl::unique_ptr<MQueue> computeQueueToDestroy;
+        eastl::unique_ptr<MQueue> mainQueueToDestroy;
         {
-#if GVM_DIAGNOSTICS_OVERLAY_ENABLED
-            if (mDiagnosticsOverlayQueue != nullptr)
-            {
-                mDiagnosticsOverlayQueue->destroy();
-                delete mDiagnosticsOverlayQueue;
-                mDiagnosticsOverlayQueue = nullptr;
-            }
-#endif
-            if (mTransferQueue != nullptr)
-            {
-                mTransferQueue->destroy();
-                delete mTransferQueue;
-                mTransferQueue = nullptr;
-            }
-            if (mComputeQueue != nullptr)
-            {
-                mComputeQueue->destroy();
-                delete mComputeQueue;
-                mComputeQueue = nullptr;
-            }
-            this->mMainQueue->destroy();
-            delete this->mMainQueue;
-            this->mMainQueue = nullptr;
+            std::lock_guard lock(mQueueMutex);
+            transferQueueToDestroy = eastl::move(mTransferQueue);
+            computeQueueToDestroy = eastl::move(mComputeQueue);
+            mainQueueToDestroy = eastl::move(mMainQueue);
         }
-
+        for (eastl::unique_ptr<MQueue> *slot : {&transferQueueToDestroy, &computeQueueToDestroy, &mainQueueToDestroy})
+        {
+            if (*slot != nullptr)
+            {
+                (*slot)->destroy();
+                slot->reset();
+            }
+        }
+        if (mCompletionHandlerTracker)
+        {
+            mCompletionHandlerTracker->waitUntilIdle();
+        }
         mIndirectIndexedRenderCommandConvertShaderExecutor = nullptr;
-        mFullscreenTextureExecutor = Private::FullscreenTextureExecutor{};
-
-        eastl::vector<Sampler> liveSamplers;
         {
-            std::lock_guard lock(mResourceSnapshotMutex);
-            liveSamplers.swap(mLiveSamplers);
+            Private::BufferCopyMultipleRegionResources releasedCopy;
+            std::lock_guard<std::mutex> lock(mBufferCopyResourcesMutex);
+            eastl::swap(mBufferCopyResources, releasedCopy);
         }
-        for (auto &sampler : liveSamplers)
-        {
-            freeSampler(sampler);
-        }
-
-        eastl::vector<Texture> liveTextures;
-        eastl::vector<Buffer> liveBuffers;
-        {
-            std::lock_guard lock(mResourceSnapshotMutex);
-            liveTextures.swap(mLiveTextures);
-            liveBuffers.swap(mLiveBuffers);
-        }
-        for (auto &texture : liveTextures)
-        {
-            freeTexture(texture);
-        }
-
-        for (auto &buffer : liveBuffers)
-        {
-            freeBuffer(buffer);
-        }
-
-        if (mTimestampCounterSet != nullptr)
-        {
-            mTimestampCounterSet->release();
-            mTimestampCounterSet = nullptr;
-        }
-        if (mStageUtilizationCounterSet != nullptr)
-        {
-            mStageUtilizationCounterSet->release();
-            mStageUtilizationCounterSet = nullptr;
-        }
-        if (mStatisticCounterSet != nullptr)
-        {
-            mStatisticCounterSet->release();
-            mStatisticCounterSet = nullptr;
-        }
+        mFullscreenTextureExecutor.reset();
         mObjectCache.clear();
+        if (mArgumentPagePool != nullptr)
+        {
+            mArgumentPagePool->destroyFreePages();
+        }
+        GVM_REQUIRE(mResourceSnapshotTracker.liveCount() == 0u,
+            "MDevice::destroy called while RHI buffers or textures are still alive; release all device resources before destroying the instance.");
+        {
+            std::lock_guard lock(mResidencyMutex);
+            if (mResidencySet != nullptr)
+            {
+                mResidencySet->endResidency();
+                mResidencySet->removeAllAllocations();
+                mResidencySet->release();
+                mResidencySet = nullptr;
+            }
+            mResidencyCommittedGen.store(mResidencyDirtyGen.load(std::memory_order_relaxed), std::memory_order_release);
+        }
+        releaseCounterSet(mTimestampCounterSet);
+        releaseCounterSet(mStageUtilizationCounterSet);
+        releaseCounterSet(mStatisticCounterSet);
         if (mNativeDevice != nullptr)
         {
             mNativeDevice->release();
@@ -656,105 +382,78 @@ namespace GVM::RHI::Metal
         RHI::flushLogger(mLogger);
         mLogger = nullptr;
         mInstance = nullptr;
-        this->releaseGCPool();
     }
 
-    const dispatch_semaphore_t &MDevice::getFrameSemaphore() const
+    void MDevice::attachResidencySetToQueue(MTL::CommandQueue *queue)
     {
-        return mFrameSemaphore;
-    }
-
-    MTL::Device *MDevice::getNativeDevice() const
-    {
-        return mNativeDevice;
-    }
-
-    MQueue *MDevice::getMainQueueImpl() const
-    {
-        return mMainQueue;
-    }
-
-    Logger MDevice::getLogger() const
-    {
-        return mLogger;
-    }
-
-    void MDevice::beginFrame()
-    {
-    }
-
-    void MDevice::endFrame()
-    {
-        mFrameIndex = (mFrameIndex + 1) % MAX_FRAME_COUNT;
-    }
-
-    MIndirectBufferConvertShaderExecutor MDevice::getIndirectIndexedRenderCommandConvertShaderExecutor() const
-    {
-        return this->mIndirectIndexedRenderCommandConvertShaderExecutor;
-    }
-
-    Private::FullscreenTextureExecutor &MDevice::getFullscreenTextureExecutor()
-    {
-        return mFullscreenTextureExecutor;
-    }
-
-    uint64_t MDevice::getFrameIndex() const
-    {
-        return mFrameIndex;
-    }
-
-    void MDevice::trackBuffer(Buffer buffer)
-    {
-        if (!buffer.isNull())
+        std::lock_guard lock(mResidencyMutex);
+        if (queue != nullptr && mResidencySet != nullptr)
         {
-            std::lock_guard lock(mResourceSnapshotMutex);
-            mLiveBuffers.push_back(buffer);
+            queue->addResidencySet(mResidencySet);
         }
     }
 
-    void MDevice::trackTexture(Texture texture)
+    void MDevice::detachResidencySetFromQueue(MTL::CommandQueue *queue)
     {
-        if (!texture.isNull())
+        std::lock_guard lock(mResidencyMutex);
+        if (queue != nullptr && mResidencySet != nullptr)
         {
-            std::lock_guard lock(mResourceSnapshotMutex);
-            mLiveTextures.push_back(texture);
+            queue->removeResidencySet(mResidencySet);
         }
     }
 
-    void MDevice::trackSampler(Sampler sampler)
+    void MDevice::registerResidentAllocation(const MTL::Allocation *allocation)
     {
-        if (!sampler.isNull())
+        std::lock_guard lock(mResidencyMutex);
+        if (allocation != nullptr && mResidencySet != nullptr)
         {
-            std::lock_guard lock(mResourceSnapshotMutex);
-            mLiveSamplers.push_back(sampler);
+            mResidencySet->addAllocation(allocation);
+            mResidencyDirtyGen.fetch_add(1u, std::memory_order_release);
         }
     }
 
-    void MDevice::untrackBuffer(Buffer buffer)
+    void MDevice::unregisterResidentAllocation(const MTL::Allocation *allocation)
     {
-        std::lock_guard lock(mResourceSnapshotMutex);
-        eraseTrackedHandle(mLiveBuffers, buffer);
+        std::lock_guard lock(mResidencyMutex);
+        if (allocation != nullptr && mResidencySet != nullptr)
+        {
+            mResidencySet->removeAllocation(allocation);
+            mResidencyDirtyGen.fetch_add(1u, std::memory_order_release);
+        }
     }
 
-    void MDevice::untrackTexture(Texture texture)
+    void MDevice::flushResidencySetIfNeeded()
     {
-        std::lock_guard lock(mResourceSnapshotMutex);
-        eraseTrackedHandle(mLiveTextures, texture);
+        if (mResidencyCommittedGen.load(std::memory_order_acquire) >= mResidencyDirtyGen.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        std::lock_guard lock(mResidencyMutex);
+        const uint64_t dirty = mResidencyDirtyGen.load(std::memory_order_relaxed);
+        if (mResidencySet != nullptr && mResidencyCommittedGen.load(std::memory_order_relaxed) < dirty)
+        {
+            mResidencySet->commit();
+            mResidencyCommittedGen.store(dirty, std::memory_order_release);
+        }
     }
 
-    void MDevice::untrackSampler(Sampler sampler)
+    Private::BufferCopyMultipleRegionResources MDevice::getOrCreateBufferCopyMultipleRegionResources()
     {
-        std::lock_guard lock(mResourceSnapshotMutex);
-        eraseTrackedHandle(mLiveSamplers, sampler);
+        ensureUsable("MDevice::getOrCreateBufferCopyMultipleRegionResources");
+        {
+            std::lock_guard<std::mutex> lock(mBufferCopyResourcesMutex);
+            if (mBufferCopyResources.pipeline != nullptr)
+            {
+                return mBufferCopyResources;
+            }
+        }
+        static const ShaderModuleDescriptor copyShader = {"BufferCopyMultipleRegionShader", getCopyBufferToBufferMultipleRegion(), {}, {}};
+        auto created = Private::createBufferCopyMultipleRegionResources(*this, {&copyShader, "executeCopyBufferCommands"});
+        std::lock_guard<std::mutex> lock(mBufferCopyResourcesMutex);
+        if (mBufferCopyResources.pipeline == nullptr && !mDestroyed.load(std::memory_order_acquire))
+        {
+            mBufferCopyResources = created;
+        }
+        return mBufferCopyResources.pipeline != nullptr ? mBufferCopyResources : created;
     }
-
-    Arguments MDevice::createArguments(const ArgumentsDescriptor &descriptor)
-    {
-        auto snapshot = eastl::make_intrusive<MArguments>();
-        snapshot->init(*this, descriptor);
-        return snapshot;
-    }
-
-    void MDevice::setArgumentMemoryBudget(uint64_t bytes) { mArgumentPagePool->setLimit(bytes); }
-
 } // namespace GVM::RHI::Metal

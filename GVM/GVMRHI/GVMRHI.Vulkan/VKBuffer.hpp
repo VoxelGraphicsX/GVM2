@@ -1,18 +1,18 @@
 #pragma once
 
 #include "VKCommon.hpp"
-#include "VKResourceLifetime.hpp"
-#include "VKDefines.hpp"
+#include <GVMRHI/Private/ResourceSnapshotTracker.hpp>
 
 namespace GVM::RHI::Vulkan
 {
     /** Resolves a live buffer interval and checks device, usage, alignment, and bounds without retaining it. */
     VKBuffer &resolveBufferRange(VKDevice &device, BufferRange &range, BufferUsageFlags usage, uint32_t alignment);
 
-    class VKBuffer final : public BufferImpl
+    class GVM_RHI_TEST_API VKBuffer final : public BufferImpl
     {
     public:
         VKBuffer() = default;
+        ~VKBuffer() override;
 
         void init(VKDevice &device, const BufferDescriptor &descriptor);
         /** Returns the owning logical device for argument capture. */
@@ -25,7 +25,6 @@ namespace GVM::RHI::Vulkan
         void const *getConstMappedRange(uint64_t offset, uint64_t size) const override;
         void *getMappedRange(uint64_t offset, uint64_t size) const override;
         void unmap() override;
-        void destroy() override;
 
         [[nodiscard]]
         vk::Buffer getNativeBuffer() const;
@@ -75,26 +74,10 @@ namespace GVM::RHI::Vulkan
         void recordHostWrite();
         void flushAllocation(uint64_t offset, uint64_t size) const;
         void invalidateAllocation(uint64_t offset, uint64_t size) const;
-        /** Stores the pool handle issued by the device right after allocation; used to enqueue this resource for destruction when its last reference is released. */
-        void setHandle(Buffer handle);
-        /** Returns the pool handle issued at creation. */
-        [[nodiscard]] Buffer getHandle() const;
-        /** Adds one holder reference keeping this resource alive past free*() until GPU work completes. */
-        void retainReference();
-        /** Drops one holder reference; enqueues the resource for destruction when the last one is released after free*(). */
-        void releaseReference();
-        /** Releases the user handle's reference exactly once; reports whether destruction may proceed. */
-        [[nodiscard]] VKUserReleaseResult releaseUserReference();
-        /** Reports whether free*() has been called on this resource. */
-        [[nodiscard]] bool isDestroyRequested() const;
-        /** Reports whether the user handle was released and no holder references remain. */
-        [[nodiscard]] bool isDestroyable() const;
-        [[nodiscard]] bool isConcurrentSharing() const { return mConcurrentSharing; }
-        /** Returns the live reference count, including the user handle's while it is held. */
-        [[nodiscard]] uint32_t getReferenceCount() const;
 
     private:
         VKDevice *mDevice = nullptr;
+        uint32_t mSnapshotSlot = Private::ResourceSnapshotTracker::InvalidSlot;
         BufferDescriptor mDescriptor = {};
         vk::Buffer mBuffer;
         vk::DeviceAddress mDeviceAddress = 0;
@@ -103,10 +86,7 @@ namespace GVM::RHI::Vulkan
         VmaAllocationInfo mAllocationInfo = {};
         void *mPersistentMappedData = nullptr;
         VkMemoryPropertyFlags mMemoryProperties = 0;
-        VKResourceLifetime mLifetime = {};
-        Buffer mHandle = {};
         bool mIsMapped = false;
         bool mDestroyed = false;
-        bool mConcurrentSharing = false;
     };
 } // namespace GVM::RHI::Vulkan

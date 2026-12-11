@@ -1,4 +1,5 @@
 #pragma once
+#include <GVMRHI/GVMExport.hpp>
 #include <GVMRHI/Submission.hpp>
 #include <EASTL/functional.h>
 #include <EASTL/span.h>
@@ -7,7 +8,7 @@
 namespace GVM::RHI::Private
 {
     /// Cross-platform host-driven 64-bit monotonic timeline state paired with multi-submission waits.
-    class HostTimelineState
+    class GVM_RHI_TEST_API HostTimelineState
     {
     public:
         virtual ~HostTimelineState();
@@ -32,14 +33,14 @@ namespace GVM::RHI::Private
     };
 
     /// Provides backend completion for an accepted submission, including retained-handle lifetime.
-    class SubmissionState
+    class GVM_RHI_TEST_API SubmissionState
     {
     public:
         /// Releases completion storage after the last public handle and dependent submission retire.
         virtual ~SubmissionState();
         /// Returns the monotonic per-queue serial associated with this submission.
         virtual uint64_t timelineValue() const noexcept = 0;
-        /// Queries or waits for successful completion; zero never blocks and failures throw.
+        /// Queries or waits for successful completion; zero never blocks and GPU failures abort via GVM_FATAL.
         virtual bool wait(uint64_t timeoutNanoseconds) const = 0;
         /// Reports whether the backend pushes completion callbacks natively without host wait threads.
         virtual bool hasNativeCompletionCallback() const noexcept { return false; }

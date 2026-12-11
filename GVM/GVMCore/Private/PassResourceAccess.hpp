@@ -1,10 +1,13 @@
 #pragma once
+#include <EASTL/shared_ptr.h>
+#include <EASTL/vector.h>
 #include <GVMRHI/GVMRHI.hpp>
 
 namespace GVM::Core::Private
 {
+    struct RenderSetViewData;
     /// Describes one immutable resource access; buffers carry byte ranges and textures carry subresource ranges.
-    struct PassResourceAccess
+    struct GVM_CORE_API PassResourceAccess
     {
         const void *resource = nullptr;
         uint64_t offset = 0;
@@ -36,5 +39,7 @@ namespace GVM::Core::Private
     {
         eastl::vector<PassResourceAccess> accesses;
         bool complete = false;
+        /// Deduplicated read-only RenderSetView snapshots expanded once when a pass is finalized in RenderNode::append().
+        eastl::vector<eastl::shared_ptr<const RenderSetViewData>> renderSetViews;
     };
 }

@@ -1,31 +1,16 @@
 #pragma once
-#include <EASTL/functional.h>
 #include <GVMRHI/GVMRHI.hpp>
 namespace GVM::Core
 {
 
-class IBindGroup
-{
-protected:
-    GVM::RHI::Device mDevice;
-    GVM::RHI::BindGroupLayout bindGroupLayout;
-    GVM::RHI::BindGroup bindGroup;
-    eastl::function<void()> createBindGroupFn;
-    explicit IBindGroup(GVM::RHI::Device device);
-    virtual ~IBindGroup() = default;
-    void create();
-
-public:
-};
-
-struct ColorAttachment : public GVM::RHI::RenderPassColorAttachment
+struct GVM_CORE_API ColorAttachment : public GVM::RHI::RenderPassColorAttachment
 {
     ColorAttachment() = default;
     ColorAttachment(const GVM::RHI::TextureView &textureView);
     ColorAttachment &operator=(const GVM::RHI::TextureView &textureView);
 };
 
-struct DepthStencilAttachment : public GVM::RHI::RenderPassDepthStencilAttachment
+struct GVM_CORE_API DepthStencilAttachment : public GVM::RHI::RenderPassDepthStencilAttachment
 {
     DepthStencilAttachment() = default;
     DepthStencilAttachment(const GVM::RHI::TextureView &textureView);
@@ -62,7 +47,7 @@ enum class PixelLocalStore
     Force32 = 0x7FFFFFFF
 };
 
-struct PixelLocalColorAttachment : public ColorAttachment
+struct GVM_CORE_API PixelLocalColorAttachment : public ColorAttachment
 {
     PixelLocalColorAttachment()
     {
@@ -72,7 +57,7 @@ struct PixelLocalColorAttachment : public ColorAttachment
     PixelLocalColorAttachment &operator=(const GVM::RHI::TextureView &textureView);
 };
 
-struct PixelLocalDepthAttachment : public DepthStencilAttachment
+struct GVM_CORE_API PixelLocalDepthAttachment : public DepthStencilAttachment
 {
     PixelLocalDepthAttachment()
     {

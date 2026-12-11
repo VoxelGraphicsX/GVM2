@@ -1,24 +1,29 @@
 #pragma once
 
 #include "Task.hpp"
+#include <GVMRHI/GVMAssert.hpp>
 #include "IRenderNode.hpp"
 #include <GVMRHI/GVMRHI.hpp>
 #include "../Private/TaskGraphDefinition.hpp"
 #include <EASTL/tuple.h>
 #include <EASTL/type_traits.h>
+#include <concepts>
 #include <stdexcept>
 
 namespace GVM::Core
 {
+    class TaskGraph;
+
     namespace Private
     {
         template <class Value>
         TaskGraphOutput makeTaskGraphOutput(Task<Value> &&output)
         {
+            auto binding = eastl::move(output).takeBinding();
             return TaskGraphOutput{
-                eastl::move(output.mDefinition),
-                output.mIndex,
-                [resolve = eastl::move(output.mResolve)](const eastl::any &value) -> eastl::any
+                eastl::move(binding.definition),
+                binding.index,
+                [resolve = eastl::move(binding.resolve)](const eastl::any &value) -> eastl::any
                 {
                     if constexpr (eastl::is_void_v<Value>)
                     {
@@ -28,18 +33,6 @@ namespace GVM::Core
                     {
                         return resolve(value);
                     }
-                },
-                [](const eastl::any &value)
-                {
-                    eastl::vector<const void *> resources;
-                    if constexpr (!eastl::is_void_v<Value> && containsGraphResources<Value>)
-                    {
-                        visitGraphResources(eastl::any_cast<const Value &>(value), [&resources](const void *resource)
-                        {
-                            resources.push_back(resource);
-                        });
-                    }
-                    return resources;
                 }};
         }
 
@@ -132,11 +125,19 @@ namespace GVM::Core
             static constexpr bool deferred = false;
             static constexpr bool deferredVector = true;
         };
+
+        /// Pairs one deferred vector element's producer node index with its typed result extractor.
+        template <class Element>
+        struct TaskVectorElementResolver
+        {
+            uint32_t index = 0;
+            eastl::function<Element(const eastl::any &)> resolve;
+        };
     }
 
     /// Builds an owning DAG of ordinary CPU callables, nested TaskGraphs, and invocation-local RenderNode subgraphs.
     /// The DSL compiler enforces the stronger transitive resource and capture contract.
-    class TaskGraph final
+    class GVM_CORE_API TaskGraph final
     {
     public:
         /// Creates an empty graph whose outputs remain valid after the builder is destroyed.
@@ -194,20 +195,15 @@ namespace GVM::Core
                         {
                             TaskGraph childGraph;
                             auto childOutput = eastl::invoke(callable, childGraph, resolve(results)...);
-                            if (!childOutput.mDefinition || childOutput.mDefinition != childGraph.mDefinition)
-                            {
-                                throw std::invalid_argument(
-                                    "Nested TaskGraph builder must return a Task belonging to its child TaskGraph.");
-                            }
+                            GVM_REQUIRE(childOutput.binding().definition && childOutput.binding().definition == childGraph.mDefinition,
+                                "Nested TaskGraph builder must return a Task belonging to its child TaskGraph.");
                             return Private::makeTaskGraphOutput(eastl::move(childOutput));
                         }
                         else
                         {
                             auto childOutput = eastl::invoke(callable, resolve(results)...);
-                            if (!childOutput.mDefinition)
-                            {
-                                throw std::invalid_argument("Nested TaskGraph entry returned an unbound Task.");
-                            }
+                            GVM_REQUIRE(static_cast<bool>(childOutput.binding().definition),
+                                "Nested TaskGraph entry returned an unbound Task.");
                             return Private::makeTaskGraphOutput(eastl::move(childOutput));
                         }
                     }, inputs);
@@ -244,7 +240,10 @@ namespace GVM::Core
                     }, inputs);
                 };
             }
-            return Task<Result>(mDefinition, mDefinition->append(eastl::move(definition)));
+            Private::TaskBinding<Result> resultBinding;
+            resultBinding.definition = mDefinition;
+            resultBinding.index = mDefinition->append(eastl::move(definition));
+            return Task<Result>(eastl::move(resultBinding));
         }
 
     private:
@@ -254,22 +253,19 @@ namespace GVM::Core
         {
             if constexpr (Private::TaskArgument<Argument>::deferred)
             {
-                if (!argument.mDefinition || argument.mDefinition != mDefinition)
-                {
-                    throw std::invalid_argument("TaskGraph input belongs to a different graph or is unbound.");
-                }
-                definition.predecessors.push_back(argument.mIndex);
+                const auto &argBinding = argument.binding();
+                GVM_REQUIRE(argBinding.definition && argBinding.definition == mDefinition,
+                    "TaskGraph input belongs to a different graph or is unbound.");
+                definition.predecessors.push_back(argBinding.index);
             }
             else if constexpr (Private::TaskArgument<Argument>::deferredVector)
             {
                 for (const auto &element : argument)
                 {
-                    if (!element.mDefinition || element.mDefinition != mDefinition)
-                    {
-                        throw std::invalid_argument(
-                            "TaskGraph vector input element belongs to a different graph or is unbound.");
-                    }
-                    definition.predecessors.push_back(element.mIndex);
+                    const auto &elemBinding = element.binding();
+                    GVM_REQUIRE(elemBinding.definition && elemBinding.definition == mDefinition,
+                        "TaskGraph vector input element belongs to a different graph or is unbound.");
+                    definition.predecessors.push_back(elemBinding.index);
                 }
             }
         }
@@ -282,7 +278,8 @@ namespace GVM::Core
             {
                 using Value = typename Argument::Value;
                 static_assert(!eastl::is_void_v<Value>, "A void task is not a value argument.");
-                return [index = argument.mIndex, resolve = argument.mResolve](const Private::TaskResults &results) -> Value
+                const auto &argBinding = argument.binding();
+                return [index = argBinding.index, resolve = argBinding.resolve](const Private::TaskResults &results) -> Value
                 {
                     return resolve(results[index]);
                 };
@@ -290,16 +287,13 @@ namespace GVM::Core
             else if constexpr (Private::TaskArgument<Argument>::deferredVector)
             {
                 using Element = typename Private::TaskArgument<Argument>::Element;
-                struct ElementResolver
-                {
-                    uint32_t index = 0;
-                    eastl::function<Element(const eastl::any &)> resolve;
-                };
-                eastl::vector<ElementResolver> resolvers;
+                using Resolver = Private::TaskVectorElementResolver<Element>;
+                eastl::vector<Resolver> resolvers;
                 resolvers.reserve(argument.size());
                 for (const auto &element : argument)
                 {
-                    resolvers.push_back(ElementResolver{element.mIndex, element.mResolve});
+                    const auto &elemBinding = element.binding();
+                    resolvers.push_back(Resolver{elemBinding.index, elemBinding.resolve});
                 }
                 return [resolvers = eastl::move(resolvers)](const Private::TaskResults &results) -> eastl::vector<Element>
                 {

@@ -175,7 +175,6 @@ namespace
             {
                 expectProduct(pixels[caseIndex], caseIndex);
             }
-            device->freeTexture(target);
         }
     }
 
@@ -206,7 +205,5 @@ namespace
         dispatchAndRead(deviceProxy, buffers, records, observations);
         expectComputeResults(records, observations);
         drawAndRead(deviceProxy, buffers);
-        device->freeBuffer(buffers[1]);
-        device->freeBuffer(buffers[0]);
     }
 }

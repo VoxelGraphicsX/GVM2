@@ -1,11 +1,11 @@
 #pragma once
 
+#include <GVMRHI/GVMExport.hpp>
 #include <EASTL/shared_ptr.h>
 #include <EASTL/string.h>
 #include <EASTL/type_traits.h>
 #include <EASTL/any.h>
 #include <cstdint>
-#include <exception>
 #include <limits>
 
 namespace GVM::Core
@@ -25,53 +25,18 @@ namespace GVM::Core
     {
         class TaskExecutionState;
         /// Reads the lifecycle of a retained execution without waiting.
-        ExecutionStatus executionStatus(const eastl::shared_ptr<TaskExecutionState> &state);
+        GVM_CORE_API ExecutionStatus executionStatus(const eastl::shared_ptr<TaskExecutionState> &state);
         /// Reads a bounded diagnostic after failure or rejection, returning empty text otherwise.
-        eastl::string executionError(const eastl::shared_ptr<TaskExecutionState> &state);
+        GVM_CORE_API eastl::string executionError(const eastl::shared_ptr<TaskExecutionState> &state);
         /// Waits only at a host boundary; returns false when the timeout expires.
-        bool waitExecution(const eastl::shared_ptr<TaskExecutionState> &state, uint64_t timeoutNanoseconds);
+        GVM_CORE_API bool waitExecution(const eastl::shared_ptr<TaskExecutionState> &state, uint64_t timeoutNanoseconds);
         /// Requests cooperative cancellation of work that has not started.
-        void cancelExecution(const eastl::shared_ptr<TaskExecutionState> &state);
-        /// Copies a successful result without waiting, rethrowing an original task failure.
-        eastl::any executionResult(const eastl::shared_ptr<TaskExecutionState> &state);
-
-        /// Guards locked access to a completed execution's result and commits GPU ownership transfer only on non-throwing return.
-        class ExecutionResultClaim final
-        {
-        public:
-            /// Locks the execution state and validates terminal completion before accessing the stored result.
-            explicit ExecutionResultClaim(const eastl::shared_ptr<TaskExecutionState> &state);
-            /// Commits single-transfer GPU ownership only when no new exception is active during scope exit.
-            ~ExecutionResultClaim();
-            ExecutionResultClaim(const ExecutionResultClaim &) = delete;
-            ExecutionResultClaim &operator=(const ExecutionResultClaim &) = delete;
-
-            /// Returns the stored result value while the execution lock remains held.
-            eastl::any &value() const noexcept
-            {
-                return *mValue;
-            }
-            /// Reports whether retrieving this result transfers single-claim GPU resource ownership.
-            bool singleTransfer() const noexcept
-            {
-                return mSingleTransfer;
-            }
-            /// Marks that a move-only result is about to be moved out of the execution slot.
-            void noteMoveAttempt() noexcept
-            {
-                mMovedFrom = true;
-            }
-
-        private:
-            const TaskExecutionState *mState = nullptr;
-            eastl::any *mValue = nullptr;
-            int mUncaughtOnEntry = 0;
-            bool mSingleTransfer = false;
-            bool mMovedFrom = false;
-        };
+        GVM_CORE_API void cancelExecution(const eastl::shared_ptr<TaskExecutionState> &state);
+        /// Copies a successful result without waiting; fails fast if the execution did not succeed.
+        GVM_CORE_API eastl::any executionResult(const eastl::shared_ptr<TaskExecutionState> &state);
     }
 
-    /// Retains one execution; successful get returns owned CPU data or GPU allocations requiring explicit destruction.
+    /// Retains one execution; successful get returns owned CPU data or ref-counted GPU handles.
     template <class T>
     class Execution final
     {
@@ -102,45 +67,36 @@ namespace GVM::Core
         {
             Private::cancelExecution(mState);
         }
-        /// Returns a successful value; CPU results remain repeatable, while exported GPU allocations transfer ownership once and require explicit device destruction.
-        /// Unretrieved GPU outputs remain owned by this execution and are reclaimed on destruction.
+        /// Returns a copy of a successful result; safe to call repeatedly for both CPU values and RAII GPU handles.
         T get() const
         {
-            Private::ExecutionResultClaim claim(mState);
+            auto value = Private::executionResult(mState);
             if constexpr (!eastl::is_void_v<T>)
             {
-                if (claim.singleTransfer())
-                {
-                    if constexpr (eastl::is_nothrow_move_constructible_v<T>)
-                    {
-                        return eastl::any_cast<T>(eastl::move(claim.value()));
-                    }
-                    else if constexpr (eastl::is_copy_constructible_v<T>)
-                    {
-                        return T(eastl::any_cast<const T &>(claim.value()));
-                    }
-                    else
-                    {
-                        claim.noteMoveAttempt();
-                        return eastl::any_cast<T>(eastl::move(claim.value()));
-                    }
-                }
-                return T(eastl::any_cast<const T &>(claim.value()));
+                return mExtract(eastl::move(value));
             }
         }
-        /// Explicitly claims the execution result; recommended when retrieving exported GPU allocations with single-transfer ownership.
-        T take() const
+
+        /// Binds the typed host handle to runtime-owned opaque execution state (only constructible with Private::TaskExecutionState).
+        explicit Execution(eastl::shared_ptr<Private::TaskExecutionState> state)
+            : mState(eastl::move(state))
+            , mExtract(&extractInCreatorDso)
         {
-            return get();
         }
 
     private:
-        friend class TaskRuntime;
-        /// Binds the typed host handle to runtime-owned execution state.
-        explicit Execution(eastl::shared_ptr<Private::TaskExecutionState> state)
-            : mState(eastl::move(state))
+        using ExtractFn = T (*)(eastl::any &&);
+
+        /// Unpacks eastl::any inside the DSO that submitted the execution so hidden-visibility/DLL handler pointers always match.
+        static T extractInCreatorDso(eastl::any &&value)
         {
+            if constexpr (!eastl::is_void_v<T>)
+            {
+                return eastl::any_cast<T>(eastl::move(value));
+            }
         }
+
         eastl::shared_ptr<Private::TaskExecutionState> mState;
+        ExtractFn mExtract = &extractInCreatorDso;
     };
 }

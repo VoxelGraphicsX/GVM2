@@ -14,7 +14,7 @@ namespace GVM::Core
         bool indexBufferSet = false;
     };
 
-    class IComputeClass
+    class GVM_CORE_API IComputeClass
     {
     protected:
         GVM::RHI::ShaderModule computeShader;
@@ -44,7 +44,7 @@ namespace GVM::Core
         ComputePassTaskDescriptor dispatchWorkgroupsIndirect(GVM::RHI::BufferRange indirectBuffer);
     };
 
-    class IRenderClass
+    class GVM_CORE_API IRenderClass
     {
     protected:
         GVM::RHI::ShaderModule vertexShader;
@@ -80,8 +80,6 @@ namespace GVM::Core
         {
             return setBindGroup(slot, bindgroupPtr->mBindGroup);
         }
-        // Deprecated legacy RenderSet-only entry. Requires a bound RenderSet and may be removed at any time.
-        RenderPassTaskDescriptor run();
         RenderPassTaskDescriptor run(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance);
         RenderPassTaskDescriptor run(uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int baseVertex, uint32_t firstInstance);
         RenderPassTaskDescriptor run(GVM::RHI::BufferRange indirectBuffer, uint32_t indirectCommandCount, uint32_t stride);
@@ -95,7 +93,7 @@ namespace GVM::Core
         RenderPassTaskDescriptor setIndexBuffer(GVM::RHI::BufferRange buffer, GVM::RHI::IndexFormat format = GVM::RHI::IndexFormat::Uint32);
     };
 
-    class IPixelLocalRenderClass
+    class GVM_CORE_API IPixelLocalRenderClass
     {
     protected:
         GVM::RHI::ShaderModule fragmentShader;

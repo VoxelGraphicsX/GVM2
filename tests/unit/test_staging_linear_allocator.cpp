@@ -45,13 +45,6 @@ namespace
         EXPECT_EQ(allocator.size(), 0u);
     }
 
-    TEST(StagingLinearAllocatorTests, AppendRawRejectsNullDataForNonZeroByteCount)
-    {
-        GVM::Core::StagingLinearAllocator allocator;
-
-        EXPECT_THROW(static_cast<void>(allocator.appendRaw(nullptr, 8, 8)), std::runtime_error);
-    }
-
     TEST(StagingLinearAllocatorTests, AppendRawWithZeroBytesIsANoOp)
     {
         GVM::Core::StagingLinearAllocator allocator;

@@ -34,6 +34,18 @@ if(GVM_RHI_ENABLE_LOGGING AND NOT TARGET fmt::fmt)
             "FMT_DOC OFF"
             "FMT_INSTALL OFF"
     )
+    if(TARGET fmt)
+        set_target_properties(fmt PROPERTIES
+            POSITION_INDEPENDENT_CODE ON
+            CXX_VISIBILITY_PRESET hidden
+            VISIBILITY_INLINES_HIDDEN ON
+        )
+        get_target_property(_gvm_fmt_inc fmt INTERFACE_INCLUDE_DIRECTORIES)
+        if(_gvm_fmt_inc)
+            set_property(TARGET fmt APPEND PROPERTY INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_gvm_fmt_inc}")
+        endif()
+        unset(_gvm_fmt_inc)
+    endif()
 endif()
 
 if(GVM_RHI_ENABLE_LOGGING AND GVM_RHI_USE_SPDLOG_LOGGER)
@@ -42,6 +54,7 @@ if(GVM_RHI_ENABLE_LOGGING AND GVM_RHI_USE_SPDLOG_LOGGER)
         URL https://github.com/gabime/spdlog/archive/refs/tags/v1.15.3.tar.gz
         OPTIONS
             "SPDLOG_BUILD_SHARED OFF"
+            "SPDLOG_BUILD_PIC ON"
             "SPDLOG_BUILD_EXAMPLE OFF"
             "SPDLOG_BUILD_EXAMPLE_HO OFF"
             "SPDLOG_BUILD_TESTS OFF"
@@ -50,7 +63,15 @@ if(GVM_RHI_ENABLE_LOGGING AND GVM_RHI_USE_SPDLOG_LOGGER)
             "SPDLOG_BUILD_WARNINGS OFF"
             "SPDLOG_INSTALL OFF"
             "SPDLOG_FMT_EXTERNAL ON"
+            "SPDLOG_NO_EXCEPTIONS ON"
     )
+    if(TARGET spdlog)
+        set_target_properties(spdlog PROPERTIES
+            POSITION_INDEPENDENT_CODE ON
+            CXX_VISIBILITY_PRESET hidden
+            VISIBILITY_INLINES_HIDDEN ON
+        )
+    endif()
 endif()
 
 if(GVM_RHI_ENABLE_VULKAN)
@@ -93,6 +114,12 @@ if(GVM_RHI_ENABLE_VULKAN)
             "SPIRV_REFLECT_BUILD_TESTS OFF"
             "SPIRV_REFLECT_INSTALL OFF"
     )
+    if(TARGET volk)
+        set_target_properties(volk PROPERTIES C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+    endif()
+    if(TARGET spirv-reflect-static)
+        set_target_properties(spirv-reflect-static PROPERTIES C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+    endif()
 endif()
 
 if((GVM_BUILD_SAMPLES OR (GVM_BUILD_TESTS AND GVM_BUILD_TESTS_RENDER)) AND NOT ANDROID AND NOT OHOS)
@@ -165,4 +192,11 @@ if(GVM_ENABLE_UPSTREAM_MARL AND NOT TARGET marl::marl AND NOT TARGET marl)
     if(TARGET marl AND NOT TARGET marl::marl)
         add_library(marl::marl ALIAS marl)
     endif()
+endif()
+
+if(COMMAND gvm_apply_target_sanitizers)
+    foreach(_gvm_sanitized_dep IN ITEMS EASTL fmt spdlog gtest gtest_main volk spirv-reflect-static marl SDL2-static SDL2main)
+        gvm_apply_target_sanitizers("${_gvm_sanitized_dep}")
+    endforeach()
+    unset(_gvm_sanitized_dep)
 endif()

@@ -1,4 +1,5 @@
 #include "PassWeightProfiler.hpp"
+#include "../Public/RenderNode.hpp"
 #include <EASTL/algorithm.h>
 #include <EASTL/sort.h>
 #include <cmath>
@@ -6,41 +7,55 @@
 
 namespace GVM::Core::Private
 {
-    PassProfileSession::PassProfileSession(PassProfileSession &&other) noexcept
-        : mArenaIndex(std::exchange(other.mArenaIndex, UINT32_MAX))
-        , mPassWrites(eastl::move(other.mPassWrites))
-        , mQueueQuerySets(eastl::move(other.mQueueQuerySets))
-        , mQueueResolveBuffers(eastl::move(other.mQueueResolveBuffers))
-        , mQueueReadbackBuffers(eastl::move(other.mQueueReadbackBuffers))
-        , mQueueQueryCounts(other.mQueueQueryCounts)
-        , mQueueSamples(eastl::move(other.mQueueSamples))
+    namespace
     {
-        other.mQueueQueryCounts.fill(0u);
+        /** Holds one decoded GPU pass timestamp sample pending EWMA table insertion. */
+        struct PendingTimestampSample
+        {
+            uint64_t profileKey = 0u;
+            eastl::string_view label;
+            double durationNs = 0.0;
+        };
+
+        /** Reports whether pass on queueIndex is eligible for automatic PassWeightProfiler timestamp sampling. */
+        bool isSampleablePass(const GraphPass &pass, uint32_t queueIndex) noexcept
+        {
+            return pass.profileKey != 0u &&
+                !pass.hasExplicitTimestampWrites &&
+                (pass.kind == GraphPassKind::Compute || pass.kind == GraphPassKind::Render) &&
+                queueIndex < 3u;
+        }
+    } // namespace
+
+    PassProfileSession::PassProfileSession(PassProfileSession &&other) noexcept
+        : mState(other.releaseState())
+    {
     }
 
     PassProfileSession &PassProfileSession::operator=(PassProfileSession &&other) noexcept
     {
         if (this != &other)
         {
-            mArenaIndex = std::exchange(other.mArenaIndex, UINT32_MAX);
-            mPassWrites = eastl::move(other.mPassWrites);
-            mQueueQuerySets = eastl::move(other.mQueueQuerySets);
-            mQueueResolveBuffers = eastl::move(other.mQueueResolveBuffers);
-            mQueueReadbackBuffers = eastl::move(other.mQueueReadbackBuffers);
-            mQueueQueryCounts = other.mQueueQueryCounts;
-            mQueueSamples = eastl::move(other.mQueueSamples);
-            other.mQueueQueryCounts.fill(0u);
+            mState = other.releaseState();
         }
         return *this;
     }
 
+    PassProfileSession::State PassProfileSession::releaseState() noexcept
+    {
+        State released = eastl::move(mState);
+        mState.arenaIndex = UINT32_MAX;
+        mState.queueQueryCounts.fill(0u);
+        return released;
+    }
+
     const RHI::PassTimestampWrites *PassProfileSession::timestampWritesFor(uint32_t passIndex) const noexcept
     {
-        if (!active() || passIndex >= mPassWrites.size())
+        if (!active() || passIndex >= mState.passWrites.size())
         {
             return nullptr;
         }
-        const auto &writes = mPassWrites[passIndex];
+        const auto &writes = mState.passWrites[passIndex];
         return writes.querySet != nullptr ? &writes : nullptr;
     }
 
@@ -50,10 +65,10 @@ namespace GVM::Core::Private
         {
             return false;
         }
-        const uint32_t clampedEnd = eastl::min<uint32_t>(endPass, static_cast<uint32_t>(mPassWrites.size()));
+        const uint32_t clampedEnd = eastl::min<uint32_t>(endPass, static_cast<uint32_t>(mState.passWrites.size()));
         for (uint32_t p = beginPass; p < clampedEnd; ++p)
         {
-            if (mPassWrites[p].querySet != nullptr)
+            if (mState.passWrites[p].querySet != nullptr)
             {
                 return true;
             }
@@ -67,22 +82,22 @@ namespace GVM::Core::Private
         uint32_t endPass,
         RHI::CommandEncoder encoder) const
     {
-        if (!active() || queueIndex >= mQueueQueryCounts.size())
+        if (!active() || queueIndex >= mState.queueQueryCounts.size())
         {
             return;
         }
-        if (mQueueQuerySets[queueIndex] == nullptr ||
-            mQueueResolveBuffers[queueIndex].isNull() ||
-            mQueueReadbackBuffers[queueIndex].isNull())
+        if (mState.queueQuerySets[queueIndex] == nullptr ||
+            mState.queueResolveBuffers[queueIndex].isNull() ||
+            mState.queueReadbackBuffers[queueIndex].isNull())
         {
             return;
         }
-        const uint32_t clampedEnd = eastl::min<uint32_t>(endPass, static_cast<uint32_t>(mPassWrites.size()));
+        const uint32_t clampedEnd = eastl::min<uint32_t>(endPass, static_cast<uint32_t>(mState.passWrites.size()));
         uint32_t firstQuery = UINT32_MAX;
         uint32_t lastQueryExclusive = 0u;
         for (uint32_t p = beginPass; p < clampedEnd; ++p)
         {
-            const auto &writes = mPassWrites[p];
+            const auto &writes = mState.passWrites[p];
             if (writes.querySet == nullptr)
             {
                 continue;
@@ -97,20 +112,15 @@ namespace GVM::Core::Private
         const uint32_t queryCount = lastQueryExclusive - firstQuery;
         const uint64_t byteOffset = static_cast<uint64_t>(firstQuery) * sizeof(uint64_t);
         const uint64_t byteCount = static_cast<uint64_t>(queryCount) * sizeof(uint64_t);
-        const RHI::BufferRange resolveRange(mQueueResolveBuffers[queueIndex], byteOffset, byteCount);
-        const RHI::BufferRange readbackRange(mQueueReadbackBuffers[queueIndex], byteOffset, byteCount);
-        encoder->resolveQuerySet(mQueueQuerySets[queueIndex], firstQuery, queryCount, resolveRange);
-        auto blit = encoder->beginBlitPass({.label = "PassWeightProfilerReadback"});
-        try
+        const RHI::BufferRange resolveRange(mState.queueResolveBuffers[queueIndex], byteOffset, byteCount);
+        encoder->resolveQuerySet(mState.queueQuerySets[queueIndex], firstQuery, queryCount, resolveRange);
+        if (mState.queueResolveBuffers[queueIndex].get() != mState.queueReadbackBuffers[queueIndex].get())
         {
+            const RHI::BufferRange readbackRange(mState.queueReadbackBuffers[queueIndex], byteOffset, byteCount);
+            auto blit = encoder->beginBlitPass({.label = "PassWeightProfilerReadback"});
             blit->copyBufferToBuffer(resolveRange, readbackRange);
-        }
-        catch (...)
-        {
             blit->end();
-            throw;
         }
-        blit->end();
     }
 
     PassWeightProfiler::PassWeightProfiler(eastl::shared_ptr<GraphDevice> device, uint32_t queueHandoffThresholdNs)
@@ -197,53 +207,52 @@ namespace GVM::Core::Private
         {
             return false;
         }
-        try
-        {
-            auto *queue = mDevice->queue(queueIndex);
-            if (queue == nullptr)
-            {
-                qa.unusable = true;
-                return false;
-            }
-            const auto support = queue->getTimestampQuerySupport();
-            if (support.supported == RHI::False || support.passTimestampWritesSupported == RHI::False ||
-                !(support.tickPeriodNs > 0.0))
-            {
-                qa.unusable = true;
-                return false;
-            }
-            RHI::QuerySet querySet;
-            {
-                auto lock = mDevice->lockResources();
-                RHI::QuerySetDescriptor queryDesc = {};
-                queryDesc.label = "PassWeightProfiler.queries";
-                queryDesc.type = RHI::QueryType::Timestamp;
-                queryDesc.count = kMaxQueriesPerQueue;
-                querySet = mDevice->device().createQuerySet(queryDesc);
-            }
-            const uint64_t bufferBytes = static_cast<uint64_t>(kMaxQueriesPerQueue) * sizeof(uint64_t);
-            auto resolveAlloc = eastl::make_unique<GraphResourceAllocation>(mDevice, RHI::BufferDescriptor{
-                .label = "PassWeightProfiler.resolve",
-                .usage = RHI::BufferUsage::QueryResolve | RHI::BufferUsage::CopySrc,
-                .size = bufferBytes,
-            });
-            auto readbackAlloc = eastl::make_unique<GraphResourceAllocation>(mDevice, RHI::BufferDescriptor{
-                .label = "PassWeightProfiler.readback",
-                .usage = RHI::BufferUsage::MapRead | RHI::BufferUsage::CopyDst,
-                .size = bufferBytes,
-            });
-            qa.support = support;
-            qa.querySet = eastl::move(querySet);
-            qa.resolveBuffer = eastl::move(resolveAlloc);
-            qa.readbackBuffer = eastl::move(readbackAlloc);
-            qa.initialized = true;
-            return true;
-        }
-        catch (...)
+        auto *queue = mDevice->queue(queueIndex);
+        if (queue == nullptr)
         {
             qa.unusable = true;
             return false;
         }
+        const auto support = queue->getTimestampQuerySupport();
+        if (support.supported == RHI::False || support.passTimestampWritesSupported == RHI::False ||
+            !(support.tickPeriodNs > 0.0))
+        {
+            qa.unusable = true;
+            return false;
+        }
+        RHI::QuerySetDescriptor queryDesc = {};
+        queryDesc.label = "PassWeightProfiler.queries";
+        queryDesc.type = RHI::QueryType::Timestamp;
+        queryDesc.count = kMaxQueriesPerQueue;
+        RHI::QuerySet querySet = mDevice->device().createQuerySet(queryDesc);
+        const uint64_t bufferBytes = static_cast<uint64_t>(kMaxQueriesPerQueue) * sizeof(uint64_t);
+        if (mDevice->device().getMemoryProperties().unifiedMemory != RHI::False)
+        {
+            RHI::Buffer sharedBuf = mDevice->device().createBuffer(RHI::BufferDescriptor{
+                .label = "PassWeightProfiler.readback",
+                .usage = RHI::BufferUsage::QueryResolve | RHI::BufferUsage::MapRead,
+                .size = bufferBytes,
+            });
+            qa.resolveBuffer = sharedBuf;
+            qa.readbackBuffer = eastl::move(sharedBuf);
+        }
+        else
+        {
+            qa.resolveBuffer = mDevice->device().createBuffer(RHI::BufferDescriptor{
+                .label = "PassWeightProfiler.resolve",
+                .usage = RHI::BufferUsage::QueryResolve | RHI::BufferUsage::CopySrc,
+                .size = bufferBytes,
+            });
+            qa.readbackBuffer = mDevice->device().createBuffer(RHI::BufferDescriptor{
+                .label = "PassWeightProfiler.readback",
+                .usage = RHI::BufferUsage::MapRead | RHI::BufferUsage::CopyDst,
+                .size = bufferBytes,
+            });
+        }
+        qa.support = support;
+        qa.querySet = eastl::move(querySet);
+        qa.initialized = true;
+        return true;
     }
 
     void PassWeightProfiler::releaseArenaIndex(uint32_t arenaIndex) noexcept
@@ -267,11 +276,7 @@ namespace GVM::Core::Private
         bool hasCandidatePass = false;
         for (size_t i = 0; i < orderedPasses.size(); ++i)
         {
-            const auto &pass = orderedPasses[i];
-            if (pass.profileKey != 0u &&
-                !pass.hasExplicitTimestampWrites &&
-                (pass.kind == GraphPassKind::Compute || pass.kind == GraphPassKind::Render) &&
-                passQueues[i] < 3u)
+            if (isSampleablePass(orderedPasses[i], passQueues[i]))
             {
                 hasCandidatePass = true;
                 break;
@@ -293,73 +298,55 @@ namespace GVM::Core::Private
             mFreeArenas.pop_back();
         }
 
-        PassProfileSession session;
-        session.mArenaIndex = arenaIndex;
-        try
-        {
-            session.mPassWrites.resize(orderedPasses.size());
+        PassProfileSession::State state;
+        state.arenaIndex = arenaIndex;
+        state.passWrites.resize(orderedPasses.size());
 
-            bool anySampled = false;
-            for (size_t i = 0; i < orderedPasses.size(); ++i)
-            {
-                const auto &pass = orderedPasses[i];
-                const uint32_t q = passQueues[i];
-                if (pass.profileKey == 0u ||
-                    pass.hasExplicitTimestampWrites ||
-                    (pass.kind != GraphPassKind::Compute && pass.kind != GraphPassKind::Render) ||
-                    q >= 3u)
-                {
-                    continue;
-                }
-                if (session.mQueueQueryCounts[q] + 2u > kMaxQueriesPerQueue)
-                {
-                    continue;
-                }
-                if (!ensureQueueArenaInitialized(arenaIndex, q))
-                {
-                    continue;
-                }
-                const auto &qa = mArenas[arenaIndex].queues[q];
-                const uint32_t beginQuery = session.mQueueQueryCounts[q]++;
-                const uint32_t endQuery = session.mQueueQueryCounts[q]++;
-                session.mQueueQuerySets[q] = qa.querySet;
-                session.mQueueResolveBuffers[q] = qa.resolveBuffer->buffer();
-                session.mQueueReadbackBuffers[q] = qa.readbackBuffer->buffer();
-                session.mPassWrites[i] = RHI::PassTimestampWrites{
-                    .querySet = qa.querySet,
-                    .beginningOfPassWriteIndex = beginQuery,
-                    .endOfPassWriteIndex = endQuery,
-                };
-                session.mQueueSamples[q].push_back(PassProfileSession::SampledPassRef{
-                    .profileKey = pass.profileKey,
-                    .label = pass.profileLabel,
-                    .beginQuery = beginQuery,
-                    .endQuery = endQuery,
-                });
-                anySampled = true;
-            }
-
-            if (!anySampled)
-            {
-                cancelSession(eastl::move(session));
-                return {};
-            }
-            return session;
-        }
-        catch (...)
+        bool anySampled = false;
+        for (size_t i = 0; i < orderedPasses.size(); ++i)
         {
-            cancelSession(eastl::move(session));
-            throw;
+            const auto &pass = orderedPasses[i];
+            const uint32_t q = passQueues[i];
+            if (!isSampleablePass(pass, q) ||
+                state.queueQueryCounts[q] + 2u > kMaxQueriesPerQueue ||
+                !ensureQueueArenaInitialized(arenaIndex, q))
+            {
+                continue;
+            }
+            const auto &qa = mArenas[arenaIndex].queues[q];
+            const uint32_t beginQuery = state.queueQueryCounts[q]++;
+            const uint32_t endQuery = state.queueQueryCounts[q]++;
+            state.queueQuerySets[q] = qa.querySet;
+            state.queueResolveBuffers[q] = qa.resolveBuffer;
+            state.queueReadbackBuffers[q] = qa.readbackBuffer;
+            state.passWrites[i] = RHI::PassTimestampWrites{
+                .querySet = qa.querySet,
+                .beginningOfPassWriteIndex = beginQuery,
+                .endOfPassWriteIndex = endQuery,
+            };
+            state.queueSamples[q].push_back(PassProfileSession::SampledPassRef{
+                .profileKey = pass.profileKey,
+                .label = pass.profileLabel,
+                .beginQuery = beginQuery,
+                .endQuery = endQuery,
+            });
+            anySampled = true;
         }
+
+        if (!anySampled)
+        {
+            releaseArenaIndex(arenaIndex);
+            return {};
+        }
+        return PassProfileSession(eastl::move(state));
     }
 
-    void PassWeightProfiler::recordMeasurement(uint64_t profileKey, eastl::string_view label, double durationNs)
+    void PassWeightProfiler::recordMeasurementLocked(uint64_t profileKey, eastl::string_view label, double durationNs)
     {
         if (profileKey == 0u || !(durationNs >= 0.0) || durationNs > 10.0e9)
         {
             return;
         }
-        std::lock_guard lock(mTableMutex);
         auto &entry = mEntries[profileKey];
         if (entry.sampleCount == 0u)
         {
@@ -383,70 +370,82 @@ namespace GVM::Core::Private
         entry.learnedWeight = durationToWeight(entry.smoothedDurationNs, mQueueHandoffThresholdNs);
     }
 
+    void PassWeightProfiler::recordMeasurement(uint64_t profileKey, eastl::string_view label, double durationNs)
+    {
+        if (profileKey == 0u || !(durationNs >= 0.0) || durationNs > 10.0e9)
+        {
+            return;
+        }
+        std::lock_guard lock(mTableMutex);
+        recordMeasurementLocked(profileKey, label, durationNs);
+    }
+
     void PassWeightProfiler::harvestSession(PassProfileSession &&session) noexcept
     {
-        const uint32_t arenaIndex = std::exchange(session.mArenaIndex, UINT32_MAX);
+        auto state = session.releaseState();
+        const uint32_t arenaIndex = state.arenaIndex;
         if (arenaIndex >= kArenaPoolCapacity)
         {
             return;
         }
-        try
+        eastl::vector<PendingTimestampSample> pendingSamples;
+        std::array<uint64_t, kMaxQueriesPerQueue> rawTicks{};
+        for (uint32_t q = 0u; q < 3u; ++q)
         {
-            std::array<uint64_t, kMaxQueriesPerQueue> rawTicks{};
-            for (uint32_t q = 0u; q < 3u; ++q)
+            const uint32_t queryCount = state.queueQueryCounts[q];
+            if (queryCount == 0u)
             {
-                const uint32_t queryCount = session.mQueueQueryCounts[q];
-                if (queryCount == 0u)
+                continue;
+            }
+            const auto &qa = mArenas[arenaIndex].queues[q];
+            if (!qa.initialized || qa.readbackBuffer.isNull())
+            {
+                continue;
+            }
+            const uint64_t byteCount = static_cast<uint64_t>(queryCount) * sizeof(uint64_t);
+            readMappedBuffer(qa.readbackBuffer, 0u, rawTicks.data(), byteCount);
+            for (const auto &sample : state.queueSamples[q])
+            {
+                if (sample.beginQuery >= queryCount || sample.endQuery >= queryCount)
                 {
                     continue;
                 }
-                const auto &qa = mArenas[arenaIndex].queues[q];
-                if (!qa.initialized || qa.readbackBuffer == nullptr)
+                const uint64_t beginRaw = rawTicks[sample.beginQuery];
+                const uint64_t endRaw = rawTicks[sample.endQuery];
+                if (endRaw == beginRaw ||
+                    ((qa.support.validBits == 0u || qa.support.validBits >= 64u) && endRaw < beginRaw))
                 {
                     continue;
                 }
-                const uint64_t byteCount = static_cast<uint64_t>(queryCount) * sizeof(uint64_t);
-                qa.readbackBuffer->read(0u, rawTicks.data(), byteCount);
-                for (const auto &sample : session.mQueueSamples[q])
+                const double durationNs = RHI::calculateTimestampDurationNs(qa.support, beginRaw, endRaw);
+                if (!(durationNs > 0.0))
                 {
-                    if (sample.beginQuery >= queryCount || sample.endQuery >= queryCount)
-                    {
-                        continue;
-                    }
-                    const uint64_t beginRaw = rawTicks[sample.beginQuery];
-                    const uint64_t endRaw = rawTicks[sample.endQuery];
-                    if (endRaw == beginRaw)
-                    {
-                        // Drivers that emulate vkCmdWriteTimestamp2 at encoder stage boundaries (e.g. MoltenVK compute)
-                        // can collapse begin/end ticks to the same value; preserve static pass weights instead of learning 0 ns.
-                        continue;
-                    }
-                    if ((qa.support.validBits == 0u || qa.support.validBits >= 64u) && endRaw < beginRaw)
-                    {
-                        continue;
-                    }
-                    const double durationNs = RHI::calculateTimestampDurationNs(qa.support, beginRaw, endRaw);
-                    if (!(durationNs > 0.0))
-                    {
-                        continue;
-                    }
-                    recordMeasurement(sample.profileKey, sample.label, durationNs);
+                    continue;
                 }
+                pendingSamples.push_back(PendingTimestampSample{
+                    .profileKey = sample.profileKey,
+                    .label = eastl::string_view(sample.label.data(), sample.label.size()),
+                    .durationNs = durationNs,
+                });
             }
         }
-        catch (...)
+        if (!pendingSamples.empty())
         {
-            // Profiling is strictly advisory and never fails a completed graph execution.
+            std::lock_guard lock(mTableMutex);
+            for (const auto &pending : pendingSamples)
+            {
+                recordMeasurementLocked(pending.profileKey, pending.label, pending.durationNs);
+            }
         }
         releaseArenaIndex(arenaIndex);
     }
 
     void PassWeightProfiler::cancelSession(PassProfileSession &&session) noexcept
     {
-        const uint32_t arenaIndex = std::exchange(session.mArenaIndex, UINT32_MAX);
-        if (arenaIndex < kArenaPoolCapacity)
+        const auto state = session.releaseState();
+        if (state.arenaIndex < kArenaPoolCapacity)
         {
-            releaseArenaIndex(arenaIndex);
+            releaseArenaIndex(state.arenaIndex);
         }
     }
 

@@ -1,43 +1,77 @@
 #pragma once
 #include "MDefines.hpp"
 #include <GVMRHI/GVMRHI.hpp>
-#include <GVMRHI/Private/RenderPassRecorder.hpp>
+#include <EASTL/shared_ptr.h>
 #include <Metal/Metal.hpp>
-#include <vector>
+
 namespace GVM::RHI::Metal
 {
+    class MBindGroupLayout final : public BindGroupLayoutImpl
+    {
+    public:
+        MBindGroupLayout() = default;
+        ~MBindGroupLayout() override = default;
+        void init(MDevice *device, const BindGroupLayoutDescriptor &descriptor);
+        const BindGroupLayoutDescriptor &getDescriptor() const;
+        const eastl::vector<MTL::ResourceUsage> &getResourceUsages() const;
+        [[nodiscard]] ShaderStageFlags getVisibilityMask() const noexcept;
+
+    private:
+        MDevice *mDevice = nullptr;
+        BindGroupLayoutDescriptor mDescriptor;
+        eastl::vector<MTL::ResourceUsage> mResourceUsages;
+        ShaderStageFlags mVisibilityMask = ShaderStage::None;
+    };
+
+    class MPipelineLayout final : public PipelineLayoutImpl
+    {
+    public:
+        MPipelineLayout() = default;
+        void init(MDevice *device, const PipelineLayoutDescriptor &descriptor);
+        const PipelineLayoutDescriptor &getDescriptor() const;
+        MDevice &getDevice() const;
+
+    private:
+        MDevice *mDevice = nullptr;
+        PipelineLayoutDescriptor mDescriptor;
+    };
 
     class MBindGroup final : public BindGroupImpl
     {
     public:
-        struct ResourceUseInfo : public GVM::RHI::RefCountedObject
+        struct ResourceUseInfo final
         {
             eastl::vector<MTL::Resource *> resources;
-            MTL::ResourceUsage usage;
+            MTL::ResourceUsage usage = MTL::ResourceUsageRead;
+            bool initialized = false;
+
+            ResourceUseInfo() = default;
+            ResourceUseInfo(const ResourceUseInfo &) = delete;
+            ResourceUseInfo &operator=(const ResourceUseInfo &) = delete;
+            ResourceUseInfo(ResourceUseInfo &&other) noexcept;
+            ResourceUseInfo &operator=(ResourceUseInfo &&other) noexcept;
+            ~ResourceUseInfo();
         };
-        MBindGroup();
-        ~MBindGroup();
+
+        MBindGroup() = default;
+        ~MBindGroup() override = default;
         void init(MDevice *device, const BindGroupDescriptor &descriptor);
         MTL::Buffer *getNativeBuffer() const;
         const BindGroupDescriptor &getDescriptor() const;
-        /** Identifies the owning device when resolving compatibility Args entries. */
-        MDevice &getDevice() const { return *mDevice; }
-        /** Returns the render-stage texture uses of this group in backend-neutral form for render-pass validation. */
-        eastl::span<const Private::PassTextureUse> getRenderTextureUses() const { return mRenderTextureUses; }
-        /** Returns the texture subresource uses this group exposes to compute shaders. */
-        eastl::span<const Private::PassTextureUse> getComputeTextureUses() const { return mComputeTextureUses; }
-        /** Declares indirect resources in the pipeline stages actually bound for this render group. */
+        MDevice &getDevice() const;
+        [[nodiscard]] bool writesRenderBindless() const noexcept;
+        [[nodiscard]] bool writesComputeBindless() const noexcept;
         void trackUsage(MTL::RenderCommandEncoder *encoder, MTL::RenderStages stages);
         void trackUsage(MTL::ComputeCommandEncoder *encoder);
 
     private:
         MDevice *mDevice = nullptr;
         BindGroupDescriptor mDescriptor;
-        MTL::Buffer *mNativeBuffer = nullptr;
-        eastl::vector<Private::PassTextureUse> mRenderTextureUses;
-        eastl::vector<Private::PassTextureUse> mComputeTextureUses;
-        eastl::vector<MTL::Buffer *> mNestedArgumentBuffers;
-        eastl::vector<eastl::intrusive_ptr<ResourceUseInfo>> mAllResourceUseInfos;
+        NS::SharedPtr<MTL::Buffer> mNativeBuffer;
+        bool mWritesRenderBindless = false;
+        bool mWritesComputeBindless = false;
+        eastl::vector<NS::SharedPtr<MTL::Buffer>> mNestedArgumentBuffers;
+        eastl::vector<NS::SharedPtr<MTL::SamplerState>> mRetainedSamplers;
+        eastl::vector<ResourceUseInfo> mAllResourceUseInfos;
     };
-
 } // namespace GVM::RHI::Metal

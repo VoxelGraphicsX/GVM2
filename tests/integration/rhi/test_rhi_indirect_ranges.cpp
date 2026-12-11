@@ -96,7 +96,7 @@ fragment float4 rangeFragment(RangeVertex input [[stage_in]])
                 releaseBuffer(secondIndices);
                 if (!target.isNull())
                 {
-                    device->freeTexture(target);
+                    target.reset();
                 }
             }
             target.reset();
@@ -139,7 +139,7 @@ fragment float4 rangeFragment(RangeVertex input [[stage_in]])
         {
             if (!buffer.isNull())
             {
-                device->freeBuffer(buffer);
+                buffer.reset();
                 buffer.reset();
             }
         }
@@ -511,6 +511,6 @@ fragment float4 rangeFragment(RangeVertex input [[stage_in]])
             MTL::IndirectCommandTypeDrawIndexed, *static_cast<Metal::MDevice *>(device)->getMainQueueImpl()->getNativeQueue(), 0u, 2u);
         EXPECT_EQ(storage.commands->size(), 2u);
         EXPECT_EQ(storage.commandCapacity, 2u);
-        device->freeBuffer(source);
+        source.reset();
     }
 }

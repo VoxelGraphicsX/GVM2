@@ -9,135 +9,83 @@
 #include "VKBuffer.hpp"
 #include "VKCommandEncoder.hpp"
 #include "VKDevice.hpp"
+#include "VKDiagnostics.hpp"
 #include "VKEnumUtils.hpp"
-#include "VKLogging.hpp"
-#include "VKPixelLocalLayoutPolicy.hpp"
-#include "VKPipelineLayout.hpp"
 #include "VKRenderPipeline.hpp"
 #include "VKTaskDependencyResolver.hpp"
 #include "VKTexture.hpp"
-#include "VKTextureView.hpp"
 
 #include <EASTL/algorithm.h>
-#include <EASTL/type_traits.h>
-#include <EASTL/unordered_map.h>
-
 #include <EASTL/string.h>
+#include <EASTL/type_traits.h>
 
 namespace GVM::RHI::Vulkan
 {
     namespace
     {
         constexpr eastl::string_view RenderPassEncoderLogCategory = "gvmrhi.vulkan.render_pass_encoder";
-    } // namespace
-
-    namespace
-    {
-        [[nodiscard]]
-        bool areBufferRangesEquivalent(const BufferRange &lhs, const BufferRange &rhs)
-        {
-            return lhs.buffer == rhs.buffer && lhs.offset == rhs.offset && lhs.size == rhs.size;
-        }
 
         /** Converts a top-left GVM viewport into a Vulkan maintenance1 negative-height viewport so clip-space +Y points upward. */
-        [[nodiscard]]
-        vk::Viewport makeVulkanViewport(float x, float y, float width, float height, float minDepth, float maxDepth)
+        [[nodiscard]] vk::Viewport makeVulkanViewport(float x, float y, float width, float height, float minDepth, float maxDepth)
         {
             return vk::Viewport{x, y + height, width, -height, minDepth, maxDepth};
         }
 
-
-        void appendAttachmentDetail(eastl::string &text, const char *kind, uint32_t index, const VKTextureView &view, LoadOp loadOp, StoreOp storeOp)
-        {
-            const VKTexture &texture = *view.getTexture();
-            if (!text.empty())
-            {
-                text += ";";
-            }
-
-            text += kind;
-            text += eastl::to_string(index);
-            text += "{view_label=";
-            text += safeLogLabel(view.getLabelName());
-            text += ",texture_label=";
-            text += safeLogLabel(texture.getLabelName());
-            text += ",texture_ptr=";
-            text += eastl::to_string(reinterpret_cast<uintptr_t>(&texture));
-            text += ",image_ptr=";
-            text += eastl::to_string(reinterpret_cast<uintptr_t>(static_cast<VkImage>(texture.getNativeImage())));
-            text += ",image_view_ptr=";
-            text += eastl::to_string(reinterpret_cast<uintptr_t>(static_cast<VkImageView>(view.getNativeImageView())));
-            text += ",resolved_format=";
-            text += eastl::to_string(static_cast<uint32_t>(view.getResolvedFormat()));
-            text += ",aspect=";
-            text += eastl::to_string(static_cast<uint32_t>(view.getDescriptor().aspect));
-            text += ",base_mip=";
-            text += eastl::to_string(view.getDescriptor().baseMipLevel);
-            text += ",mip_count=";
-            text += eastl::to_string(view.getDescriptor().mipLevelCount);
-            text += ",base_layer=";
-            text += eastl::to_string(view.getDescriptor().baseArrayLayer);
-            text += ",layer_count=";
-            text += eastl::to_string(view.getDescriptor().arrayLayerCount);
-            text += ",extent=";
-            text += eastl::to_string(view.getWidth());
-            text += "x";
-            text += eastl::to_string(view.getHeight());
-            text += "x";
-            text += eastl::to_string(view.getLayerCount());
-            text += ",load_op=";
-            text += eastl::to_string(static_cast<uint32_t>(loadOp));
-            text += ",store_op=";
-            text += eastl::to_string(static_cast<uint32_t>(storeOp));
-            text += "}";
-        }
-
-        [[nodiscard]]
-        eastl::string buildAttachmentSummary(const RenderPassDescriptor &descriptor)
+#if GVM_LOGGING_ENABLED
+        /** Builds a concise diagnostic summary of a render pass's color and depth attachments. */
+        [[nodiscard]] eastl::string buildAttachmentSummary(const RenderPassDescriptor &descriptor)
         {
             eastl::string text;
-            for (uint32_t colorIndex = 0; colorIndex < descriptor.colorAttachments.size(); ++colorIndex)
+            auto append = [&](const char *kind, uint32_t index, const VKTextureView &view, LoadOp loadOp, StoreOp storeOp)
             {
-                if (descriptor.colorAttachments[colorIndex].view.isNull())
+                const VKTexture &texture = *view.getTexture();
+                if (!text.empty())
                 {
-                    continue;
+                    text += ";";
                 }
-                const auto &view = static_cast<const VKTextureView &>(*descriptor.colorAttachments[colorIndex].view.get());
-                appendAttachmentDetail(text, "color", colorIndex, view, descriptor.colorAttachments[colorIndex].loadOp, descriptor.colorAttachments[colorIndex].storeOp);
+                text += kind + eastl::to_string(index) + "{view=" + safeLogLabel(view.getLabelName()) +
+                    ",tex=" + safeLogLabel(texture.getLabelName()) +
+                    ",fmt=" + eastl::to_string(static_cast<uint32_t>(view.getResolvedFormat())) +
+                    ",ext=" + eastl::to_string(view.getWidth()) + "x" + eastl::to_string(view.getHeight()) + "x" + eastl::to_string(view.getLayerCount()) +
+                    ",load=" + eastl::to_string(static_cast<uint32_t>(loadOp)) +
+                    ",store=" + eastl::to_string(static_cast<uint32_t>(storeOp)) + "}";
+            };
+            for (uint32_t i = 0u; i < descriptor.colorAttachments.size(); ++i)
+            {
+                if (!descriptor.colorAttachments[i].view.isNull())
+                {
+                    append("color", i, static_cast<const VKTextureView &>(*descriptor.colorAttachments[i].view.get()),
+                        descriptor.colorAttachments[i].loadOp, descriptor.colorAttachments[i].storeOp);
+                }
             }
-
             if (!descriptor.depthStencilAttachment.view.isNull())
             {
-                const auto &view = static_cast<const VKTextureView &>(*descriptor.depthStencilAttachment.view.get());
-                appendAttachmentDetail(text, "depth", 0u, view, descriptor.depthStencilAttachment.depthLoadOp, descriptor.depthStencilAttachment.depthStoreOp);
+                append("depth", 0u, static_cast<const VKTextureView &>(*descriptor.depthStencilAttachment.view.get()),
+                    descriptor.depthStencilAttachment.depthLoadOp, descriptor.depthStencilAttachment.depthStoreOp);
             }
-
             return text.empty() ? eastl::string("<none>") : text;
         }
+#endif
 
-        void resolveAttachmentExtent(uint32_t attachmentWidth, uint32_t attachmentHeight, uint32_t attachmentLayers, AttachmentContext &context)
-        {
-            if (context.width == 0)
-            {
-                context.width = attachmentWidth;
-                context.height = attachmentHeight;
-                context.layers = attachmentLayers;
-            }
-        }
-
+        /** Resolves framebuffer views, clear values, pixel-local input mappings, and extent from a RenderPassDescriptor. */
         AttachmentContext resolveAttachments(const RenderPassDescriptor &descriptor)
         {
             AttachmentContext context = {};
-            context.imageViews.reserve(descriptor.colorAttachments.size() + (!descriptor.depthStencilAttachment.view.isNull() ? 1u : 0u));
+            const bool hasDepth = !descriptor.depthStencilAttachment.view.isNull();
+            context.imageViews.reserve(descriptor.colorAttachments.size() + (hasDepth ? 1u : 0u));
             context.clearValues.reserve(context.imageViews.capacity());
             size_t clearValueCount = 0u;
 
-            for (uint32_t colorIndex = 0; colorIndex < descriptor.colorAttachments.size(); ++colorIndex)
+            for (uint32_t colorIndex = 0u; colorIndex < descriptor.colorAttachments.size(); ++colorIndex)
             {
                 const RenderPassColorAttachment &attachment = descriptor.colorAttachments[colorIndex];
                 auto &view = static_cast<VKTextureView &>(*attachment.view.get());
-                resolveAttachmentExtent(view.getWidth(), view.getHeight(), view.getLayerCount(), context);
-
+                if (context.width == 0u)
+                {
+                    context.width = view.getWidth();
+                    context.height = view.getHeight();
+                    context.layers = view.getLayerCount();
+                }
                 context.imageViews.push_back(view.getNativeImageView());
                 if (attachment.pixelLocal)
                 {
@@ -145,22 +93,59 @@ namespace GVM::RHI::Vulkan
                     context.pixelLocalInputColorAttachmentIndices.push_back(colorIndex);
                 }
                 vk::ClearColorValue clearColor = {};
-                clearColor.float32[0] = static_cast<float>(attachment.clearValue.r);
-                clearColor.float32[1] = static_cast<float>(attachment.clearValue.g);
-                clearColor.float32[2] = static_cast<float>(attachment.clearValue.b);
-                clearColor.float32[3] = static_cast<float>(attachment.clearValue.a);
+                switch (view.getResolvedFormat())
+                {
+                case TextureFormat::R8Uint:
+                case TextureFormat::R16Uint:
+                case TextureFormat::RG8Uint:
+                case TextureFormat::R32Uint:
+                case TextureFormat::RG16Uint:
+                case TextureFormat::RGBA8Uint:
+                case TextureFormat::RGB10A2Uint:
+                case TextureFormat::RG32Uint:
+                case TextureFormat::RGBA16Uint:
+                case TextureFormat::RGBA32Uint:
+                    clearColor.uint32[0] = static_cast<uint32_t>(attachment.clearValue.r);
+                    clearColor.uint32[1] = static_cast<uint32_t>(attachment.clearValue.g);
+                    clearColor.uint32[2] = static_cast<uint32_t>(attachment.clearValue.b);
+                    clearColor.uint32[3] = static_cast<uint32_t>(attachment.clearValue.a);
+                    break;
+                case TextureFormat::R8Sint:
+                case TextureFormat::R16Sint:
+                case TextureFormat::RG8Sint:
+                case TextureFormat::R32Sint:
+                case TextureFormat::RG16Sint:
+                case TextureFormat::RGBA8Sint:
+                case TextureFormat::RG32Sint:
+                case TextureFormat::RGBA16Sint:
+                case TextureFormat::RGBA32Sint:
+                    clearColor.int32[0] = static_cast<int32_t>(attachment.clearValue.r);
+                    clearColor.int32[1] = static_cast<int32_t>(attachment.clearValue.g);
+                    clearColor.int32[2] = static_cast<int32_t>(attachment.clearValue.b);
+                    clearColor.int32[3] = static_cast<int32_t>(attachment.clearValue.a);
+                    break;
+                default:
+                    clearColor.float32[0] = static_cast<float>(attachment.clearValue.r);
+                    clearColor.float32[1] = static_cast<float>(attachment.clearValue.g);
+                    clearColor.float32[2] = static_cast<float>(attachment.clearValue.b);
+                    clearColor.float32[3] = static_cast<float>(attachment.clearValue.a);
+                    break;
+                }
                 context.clearValues.push_back(clearColor);
                 if (attachment.loadOp == LoadOp::Clear)
                 {
                     clearValueCount = context.clearValues.size();
                 }
             }
-
-            if (!descriptor.depthStencilAttachment.view.isNull())
+            if (hasDepth)
             {
                 auto &view = static_cast<VKTextureView &>(*descriptor.depthStencilAttachment.view.get());
-                resolveAttachmentExtent(view.getWidth(), view.getHeight(), view.getLayerCount(), context);
-
+                if (context.width == 0u)
+                {
+                    context.width = view.getWidth();
+                    context.height = view.getHeight();
+                    context.layers = view.getLayerCount();
+                }
                 context.imageViews.push_back(view.getNativeImageView());
                 context.clearValues.push_back(vk::ClearDepthStencilValue{descriptor.depthStencilAttachment.depthClearValue, 0u});
                 if (descriptor.depthStencilAttachment.depthLoadOp == LoadOp::Clear)
@@ -168,273 +153,189 @@ namespace GVM::RHI::Vulkan
                     clearValueCount = context.clearValues.size();
                 }
             }
-
             context.clearValues.resize(clearValueCount);
             return context;
         }
 
-        uint32_t resolveIndirectStride(uint32_t stride)
-        {
-            return stride == 0u ? sizeof(IndirectRenderCommand) : stride;
-        }
-
-        uint32_t resolveIndexedIndirectStride(uint32_t stride)
-        {
-            return stride == 0u ? sizeof(IndirectIndexedRenderCommand) : stride;
-        }
-
-        /// Reports whether an attachment view must be synchronized by the external task dependency resolver before render-pass begin.
-        bool shouldSynchronizeAttachmentBeforeRenderPass(const VKTextureView &view)
-        {
-            return view.getTexture()->getDescriptor().storageMode != TextureStorageMode::TransientAttachment;
-        }
-
-        void bindRenderPassDescriptorBindingIfNeeded(vk::CommandBuffer commandBuffer, const RenderPipeline &pipelineHandle, const PipelineLayout &pipelineLayoutHandle, vk::PipelineLayout nativePipelineLayout, uint32_t groupIndex, const DescriptorBindingState &desiredState, DescriptorBindingTable &nativeBoundDescriptorBindings)
+        /** Binds a graphics descriptor set for groupIndex when a pipeline and layout are active. */
+        void bindRenderPassDescriptorBindingIfNeeded(
+            vk::CommandBuffer commandBuffer,
+            const RenderPipeline &pipelineHandle,
+            const PipelineLayout &pipelineLayoutHandle,
+            vk::PipelineLayout nativePipelineLayout,
+            uint32_t groupIndex,
+            const DescriptorBindingState &desiredState,
+            DescriptorBindingTable &nativeBoundDescriptorBindings)
         {
             if (pipelineHandle == nullptr || pipelineLayoutHandle == nullptr)
             {
                 return;
             }
-
-            const auto &pipeline = static_cast<const VKRenderPipeline &>(*pipelineHandle);
-            const auto &pipelineLayout = static_cast<const VKPipelineLayout &>(*pipelineLayoutHandle);
-            if (!pipeline.usesPixelLocalInputAttachments())
-            {
-                bindDescriptorBindingStateIfNeeded(commandBuffer, vk::PipelineBindPoint::eGraphics, nativePipelineLayout, &pipelineLayout, groupIndex, desiredState, nativeBoundDescriptorBindings);
-                return;
-            }
-
-            if (!isDescriptorBindingStateCompatibleWithPipelineLayout(desiredState, pipelineLayout, groupIndex))
-            {
-                clearDescriptorBinding(nativeBoundDescriptorBindings, groupIndex);
-                return;
-            }
-
-            const DescriptorBindingState *bound = getDescriptorBinding(nativeBoundDescriptorBindings, groupIndex);
-            if (bound != nullptr && areDescriptorBindingStatesEquivalent(*bound, desiredState))
-            {
-                return;
-            }
-
-            if (desiredState.descriptorSetOverride)
-            {
-                bindDescriptorSet(commandBuffer, vk::PipelineBindPoint::eGraphics, nativePipelineLayout, desiredState.descriptorSet, groupIndex);
-            }
-            else
-            {
-                bindDescriptorSet(commandBuffer, vk::PipelineBindPoint::eGraphics, nativePipelineLayout, static_cast<const VKBindGroup &>(*desiredState.group), groupIndex);
-            }
-
-            setDescriptorBinding(nativeBoundDescriptorBindings, groupIndex, desiredState);
+            bindDescriptorBindingStateIfNeeded(
+                commandBuffer, vk::PipelineBindPoint::eGraphics, nativePipelineLayout,
+                static_cast<const VKPipelineLayout *>(pipelineLayoutHandle.get()),
+                groupIndex, desiredState, nativeBoundDescriptorBindings);
         }
 
-        /// Resolves the active pass access used to bind pixel-local input descriptors.
-        PixelLocalPassAttachmentAccess resolvePixelLocalAttachmentAccess(const RenderPassDescriptor &descriptor, uint32_t currentPixelLocalPassIndex)
-        {
-            return descriptor.pixelLocal.attachmentAccesses[currentPixelLocalPassIndex];
-        }
-
-        /// Resolves a shader input-attachment slot to the matching framebuffer attachment context index.
-        uint32_t resolvePixelLocalInputAttachmentContextIndex(const AttachmentContext &attachments, const PixelLocalPassAttachmentAccess &access, uint32_t inputAttachmentIndex)
+        /** Resolves a shader input-attachment slot to the matching framebuffer attachment context index. */
+        uint32_t resolvePixelLocalInputAttachmentContextIndex(
+            const AttachmentContext &attachments, const PixelLocalPassAttachmentAccess &access, uint32_t inputAttachmentIndex)
         {
             uint32_t compactInputIndex = 0u;
-            for (uint32_t attachmentContextIndex = 0u; attachmentContextIndex < attachments.pixelLocalInputColorAttachmentIndices.size(); ++attachmentContextIndex)
+            for (uint32_t i = 0u; i < attachments.pixelLocalInputColorAttachmentIndices.size(); ++i)
             {
-                const uint32_t colorAttachmentIndex = attachments.pixelLocalInputColorAttachmentIndices[attachmentContextIndex];
-                if (!GVM::RHI::Private::isPixelLocalColorAttachmentRead(access, colorAttachmentIndex))
+                if (!GVM::RHI::Private::isPixelLocalColorAttachmentRead(access, attachments.pixelLocalInputColorAttachmentIndices[i]))
                 {
                     continue;
                 }
-
                 if (compactInputIndex == inputAttachmentIndex)
                 {
-                    return attachmentContextIndex;
+                    return i;
                 }
                 ++compactInputIndex;
             }
-
-            throw std::logic_error("VKRenderPassEncoder pixelLocal input attachment index exceeds the current pixelLocal pass input range.");
+            GVM_FATAL("VKRenderPassEncoder pixelLocal input attachment index exceeds the current pixelLocal pass input range.");
         }
 
-        /// Resolves the descriptor image layout for a framebuffer attachment used by the current pixel-local pass.
-        vk::ImageLayout resolvePixelLocalInputDescriptorLayout(const AttachmentContext &attachments, uint32_t attachmentContextIndex)
-        {
-            if (attachmentContextIndex >= attachments.pixelLocalInputColorAttachmentIndices.size())
-            {
-                throw std::logic_error("VKRenderPassEncoder pixelLocal input attachment index does not map to a color attachment.");
-            }
-
-            return resolvePixelLocalColorInputLayout();
-        }
-
-        /// Reports whether a cached pixel-local descriptor set exactly matches the current pass inputs.
-        bool matchesPixelLocalInputDescriptorCacheEntry(const PixelLocalInputDescriptorCacheEntry &entry, vk::RenderPass renderPass, const RenderPipeline &pipelineHandle, const VKRenderPipeline &pipeline, const AttachmentContext &attachments, uint32_t currentPixelLocalPassIndex)
-        {
-            return entry.renderPass == renderPass && entry.descriptorSetLayout == pipeline.getPixelLocalInputDescriptorSetLayout() && entry.pixelLocalPassIndex == currentPixelLocalPassIndex && entry.pipeline == pipelineHandle && entry.framebufferImageViews == attachments.imageViews;
-        }
-
-        /// Finds a cached pixel-local input descriptor set for the current render pass and pipeline.
-        vk::DescriptorSet findCachedPixelLocalInputDescriptorSet(const eastl::vector<PixelLocalInputDescriptorCacheEntry> &cache, vk::RenderPass renderPass, const RenderPipeline &pipelineHandle, const VKRenderPipeline &pipeline, const AttachmentContext &attachments, uint32_t currentPixelLocalPassIndex)
-        {
-            for (const PixelLocalInputDescriptorCacheEntry &entry : cache)
-            {
-                if (matchesPixelLocalInputDescriptorCacheEntry(entry, renderPass, pipelineHandle, pipeline, attachments, currentPixelLocalPassIndex))
-                {
-                    return entry.descriptorSet;
-                }
-            }
-            return nullptr;
-        }
-
-        /// Adds a pixel-local input descriptor set to the per-encoder transient descriptor cache.
-        void appendPixelLocalInputDescriptorCacheEntry(eastl::vector<PixelLocalInputDescriptorCacheEntry> &cache, vk::RenderPass renderPass, const RenderPipeline &pipelineHandle, const VKRenderPipeline &pipeline, const AttachmentContext &attachments, uint32_t currentPixelLocalPassIndex, vk::DescriptorSet descriptorSet)
-        {
-            PixelLocalInputDescriptorCacheEntry entry;
-            entry.renderPass = renderPass;
-            entry.descriptorSetLayout = pipeline.getPixelLocalInputDescriptorSetLayout();
-            entry.pixelLocalPassIndex = currentPixelLocalPassIndex;
-            entry.pipeline = pipelineHandle;
-            entry.framebufferImageViews = attachments.imageViews;
-            entry.descriptorSet = descriptorSet;
-            cache.push_back(eastl::move(entry));
-        }
-
-        /// Binds transient Vulkan input-attachment descriptors required by a pixel-local pipeline.
-        void bindPixelLocalInputDescriptors(VKDevice &device, VKCommandEncoder &commandEncoder, vk::CommandBuffer commandBuffer, vk::RenderPass renderPass, vk::PipelineLayout nativePipelineLayout, const RenderPipeline &pipelineHandle, const VKRenderPipeline &pipeline, const AttachmentContext &attachments, const RenderPassDescriptor &descriptor, uint32_t currentPixelLocalPassIndex, eastl::vector<PixelLocalInputDescriptorCacheEntry> &descriptorCache)
+        /** Binds transient Vulkan input-attachment descriptors required by a pixel-local pipeline. */
+        void bindPixelLocalInputDescriptors(
+            VKDevice &device,
+            VKCommandEncoder &commandEncoder,
+            vk::CommandBuffer commandBuffer,
+            vk::RenderPass renderPass,
+            vk::PipelineLayout nativePipelineLayout,
+            const RenderPipeline &pipelineHandle,
+            const VKRenderPipeline &pipeline,
+            const AttachmentContext &attachments,
+            const RenderPassDescriptor &descriptor,
+            uint32_t currentPixelLocalPassIndex,
+            eastl::vector<PixelLocalInputDescriptorCacheEntry> &descriptorCache)
         {
             if (!pipeline.usesPixelLocalInputAttachments())
             {
                 return;
             }
-
-            const eastl::vector<VKRenderPipeline::PixelLocalInputBinding> &inputBindings = pipeline.getPixelLocalInputBindings();
-            const vk::DescriptorSet cachedDescriptorSet = findCachedPixelLocalInputDescriptorSet(descriptorCache, renderPass, pipelineHandle, pipeline, attachments, currentPixelLocalPassIndex);
-            if (cachedDescriptorSet != vk::DescriptorSet{})
+            for (const PixelLocalInputDescriptorCacheEntry &entry : descriptorCache)
             {
-                bindDescriptorSet(commandBuffer, vk::PipelineBindPoint::eGraphics, nativePipelineLayout, cachedDescriptorSet, pipeline.getPixelLocalInputDescriptorSetIndex());
-                return;
+                if (entry.renderPass == renderPass &&
+                    entry.descriptorSetLayout == pipeline.getPixelLocalInputDescriptorSetLayout() &&
+                    entry.pixelLocalPassIndex == currentPixelLocalPassIndex &&
+                    entry.pipeline == pipelineHandle &&
+                    entry.framebufferImageViews == attachments.imageViews)
+                {
+                    bindDescriptorSet(commandBuffer, vk::PipelineBindPoint::eGraphics, nativePipelineLayout,
+                        entry.descriptorSet, pipeline.getPixelLocalInputDescriptorSetIndex());
+                    return;
+                }
             }
 
-            const VKTransientDescriptorAllocator::AllocationResult allocation = commandEncoder.getTransientDescriptorAllocator().allocate(pipeline.getPixelLocalInputDescriptorSetLayout(), pipeline.getPixelLocalInputDescriptorPoolSizes());
-            const PixelLocalPassAttachmentAccess access = resolvePixelLocalAttachmentAccess(descriptor, currentPixelLocalPassIndex);
+            const auto &inputBindings = pipeline.getPixelLocalInputBindings();
+            const auto allocation = commandEncoder.getTransientDescriptorAllocator().allocate(
+                pipeline.getPixelLocalInputDescriptorSetLayout(), pipeline.getPixelLocalInputDescriptorPoolSizes());
+            const PixelLocalPassAttachmentAccess &access = descriptor.pixelLocal.attachmentAccesses[currentPixelLocalPassIndex];
 
-            eastl::vector<vk::DescriptorImageInfo> imageInfos;
-            imageInfos.resize(inputBindings.size());
+            eastl::vector<vk::DescriptorImageInfo> imageInfos(inputBindings.size());
             eastl::vector<vk::WriteDescriptorSet> writes;
             writes.reserve(inputBindings.size());
-
-            for (uint32_t index = 0; index < inputBindings.size(); ++index)
+            for (uint32_t index = 0u; index < inputBindings.size(); ++index)
             {
-                const VKRenderPipeline::PixelLocalInputBinding &binding = inputBindings[index];
                 const uint32_t attachmentContextIndex = resolvePixelLocalInputAttachmentContextIndex(
-                    attachments,
-                    access,
-                    binding.inputAttachmentIndex);
-
+                    attachments, access, inputBindings[index].inputAttachmentIndex);
                 imageInfos[index] = vk::DescriptorImageInfo{
-                    nullptr,
-                    attachments.pixelLocalInputImageViews[attachmentContextIndex],
-                    resolvePixelLocalInputDescriptorLayout(attachments, attachmentContextIndex),
-                };
+                    nullptr, attachments.pixelLocalInputImageViews[attachmentContextIndex], resolvePixelLocalColorInputLayout()};
                 vk::WriteDescriptorSet write = {};
                 write.dstSet = allocation.descriptorSet;
-                write.dstBinding = binding.binding;
+                write.dstBinding = inputBindings[index].binding;
                 write.descriptorCount = 1u;
                 write.descriptorType = vk::DescriptorType::eInputAttachment;
                 write.setImageInfo(imageInfos[index]);
                 writes.push_back(write);
             }
-
             device.getNativeDevice().updateDescriptorSets(writes, {});
-            bindDescriptorSet(commandBuffer, vk::PipelineBindPoint::eGraphics, nativePipelineLayout, allocation.descriptorSet, pipeline.getPixelLocalInputDescriptorSetIndex());
-            appendPixelLocalInputDescriptorCacheEntry(descriptorCache, renderPass, pipelineHandle, pipeline, attachments, currentPixelLocalPassIndex, allocation.descriptorSet);
+            bindDescriptorSet(commandBuffer, vk::PipelineBindPoint::eGraphics, nativePipelineLayout,
+                allocation.descriptorSet, pipeline.getPixelLocalInputDescriptorSetIndex());
+            descriptorCache.push_back({
+                renderPass, pipeline.getPixelLocalInputDescriptorSetLayout(), currentPixelLocalPassIndex,
+                pipelineHandle, attachments.imageViews, allocation.descriptorSet});
         }
 
-        [[nodiscard]]
-        RenderPassSetup prepareRenderPassSetup(VKDevice &device, VKCommandEncoder &commandEncoder, vk::CommandBuffer commandBuffer, VKTaskDependencyResolver &stateTracker, const RenderPassDescriptor &descriptor)
+        /** Synchronizes non-transient render pass attachments and resolves cached VkRenderPass + VkFramebuffer. */
+        [[nodiscard]] RenderPassSetup prepareRenderPassSetup(
+            VKDevice &device,
+            VKCommandEncoder &commandEncoder,
+            vk::CommandBuffer commandBuffer,
+            VKTaskDependencyResolver &stateTracker,
+            const RenderPassDescriptor &descriptor)
         {
             RenderPassSetup setup = {};
             setup.attachments = resolveAttachments(descriptor);
-            for (size_t colorIndex = 0; colorIndex < descriptor.colorAttachments.size(); ++colorIndex)
+            auto syncAttachment = [&](VKTextureView &view, vk::ImageLayout layout, vk::PipelineStageFlags2 stages, vk::AccessFlags2 access)
             {
-                auto &view = static_cast<VKTextureView &>(*descriptor.colorAttachments[colorIndex].view.get());
-                if (!shouldSynchronizeAttachmentBeforeRenderPass(view))
+                if (view.getTexture()->getDescriptor().storageMode == TextureStorageMode::TransientAttachment)
                 {
-                    continue;
+                    return;
                 }
-                stateTracker.synchronizeTextureSubresources(commandBuffer, *view.getTexture(), vk::ImageLayout::eColorAttachmentOptimal, vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite, view.getDescriptor().aspect, view.getDescriptor().baseMipLevel, view.getDescriptor().mipLevelCount, view.getDescriptor().baseArrayLayer, view.getDescriptor().arrayLayerCount);
+                const auto &vd = view.getDescriptor();
+                stateTracker.synchronizeTextureSubresources(commandBuffer, *view.getTexture(), layout, stages, access,
+                    vd.aspect, vd.baseMipLevel, vd.mipLevelCount, vd.baseArrayLayer, vd.arrayLayerCount);
+            };
+            for (const auto &attachment : descriptor.colorAttachments)
+            {
+                syncAttachment(static_cast<VKTextureView &>(*attachment.view.get()),
+                    vk::ImageLayout::eColorAttachmentOptimal, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                    vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite);
             }
-
             if (!descriptor.depthStencilAttachment.view.isNull())
             {
-                auto &view = static_cast<VKTextureView &>(*descriptor.depthStencilAttachment.view.get());
-                if (shouldSynchronizeAttachmentBeforeRenderPass(view))
-                {
-                    stateTracker.synchronizeTextureSubresources(
-                        commandBuffer, *view.getTexture(), vk::ImageLayout::eDepthStencilAttachmentOptimal, vk::PipelineStageFlagBits2::eEarlyFragmentTests | vk::PipelineStageFlagBits2::eLateFragmentTests, vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eDepthStencilAttachmentWrite, view.getDescriptor().aspect, view.getDescriptor().baseMipLevel, view.getDescriptor().mipLevelCount, view.getDescriptor().baseArrayLayer, view.getDescriptor().arrayLayerCount);
-                }
+                syncAttachment(static_cast<VKTextureView &>(*descriptor.depthStencilAttachment.view.get()),
+                    vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                    vk::PipelineStageFlagBits2::eEarlyFragmentTests | vk::PipelineStageFlagBits2::eLateFragmentTests,
+                    vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eDepthStencilAttachmentWrite);
             }
-
             setup.renderPass = device.getRenderPassFramebufferCache().getOrCreateRenderPass(descriptor);
-            setup.framebuffer = device.getRenderPassFramebufferCache().getOrCreateFramebuffer(setup.renderPass, setup.attachments.imageViews, setup.attachments.width, setup.attachments.height, setup.attachments.layers);
+            setup.framebuffer = device.getRenderPassFramebufferCache().getOrCreateFramebuffer(
+                setup.renderPass, setup.attachments.imageViews, setup.attachments.width, setup.attachments.height, setup.attachments.layers);
             commandEncoder.retainNativeResource(eastl::static_pointer_cast<void>(setup.framebuffer.owner));
             return setup;
         }
 
+        /** Sets full-attachment default viewport and scissor on the command buffer. */
+        void setFullAttachmentViewportAndScissor(vk::CommandBuffer commandBuffer, const AttachmentContext &attachments)
+        {
+            commandBuffer.setViewport(0u, makeVulkanViewport(0.0f, 0.0f, static_cast<float>(attachments.width), static_cast<float>(attachments.height), 0.0f, 1.0f));
+            commandBuffer.setScissor(0u, vk::Rect2D{vk::Offset2D{0, 0}, vk::Extent2D{attachments.width, attachments.height}});
+        }
     } // namespace
 
-    void VKRenderPassEncoder::init(VKDevice *device, CommandEncoder commandEncoder, const RenderPassDescriptor &descriptor)
+    VKRenderPassEncoder::~VKRenderPassEncoder()
     {
-        if (device == nullptr || commandEncoder == nullptr)
-        {
-            throw std::invalid_argument("VKRenderPassEncoder::init requires a valid device and command encoder.");
-        }
+        GVM_REQUIRE(mCommandEncoder == nullptr || mEnded, "VKRenderPassEncoder destroyed without calling end().");
+    }
 
+    void VKRenderPassEncoder::init(VKDevice *device, VKCommandEncoder *commandEncoder, const RenderPassDescriptor &descriptor)
+    {
+        GVM_REQUIRE(device != nullptr && commandEncoder != nullptr,
+            "VKRenderPassEncoder::init requires a valid device and command encoder.");
         mDevice = device;
-        mRecordingOwner = commandEncoder;
-        mCommandEncoder = static_cast<VKCommandEncoder *>(commandEncoder.get());
+        mCommandEncoder = commandEncoder;
         mDescriptor = descriptor;
         mLabelName = descriptor.label;
-
-        eastl::vector<Private::RenderPassAttachmentExtent> attachments;
-        attachments.reserve(descriptor.colorAttachments.size() + 1u);
-        for (const auto &attachment : descriptor.colorAttachments)
-        {
-            auto *view = static_cast<VKTextureView *>(attachment.view.get());
-            attachments.push_back({
-                view != nullptr ? static_cast<const TextureImpl *>(view->getTexture()) : nullptr,
-                view != nullptr ? view->getWidth() : 0u,
-                view != nullptr ? view->getHeight() : 0u,
-                view != nullptr ? view->getLayerCount() : 0u,
-            });
-        }
-        if (!descriptor.depthStencilAttachment.view.isNull())
-        {
-            auto *view = static_cast<VKTextureView *>(descriptor.depthStencilAttachment.view.get());
-            attachments.push_back({view->getTexture(), view->getWidth(), view->getHeight(), view->getLayerCount()});
-        }
-        Private::RenderPassRecorderLimits limits = {};
-        limits.maxBindGroups = VKMaxBindGroupCount;
-        limits.maxVertexBuffers = device->getCapabilities().getPhysicalDeviceProperties().limits.maxVertexInputBindings;
-        limits.maxDrawIndirectCount = device->getCapabilities().getPhysicalDeviceProperties().limits.maxDrawIndirectCount;
-        limits.maxIndirectCountDrawCount = device->getCapabilities().getPhysicalDeviceProperties().limits.maxDrawIndirectCount;
-        limits.multiDrawIndirect = device->getCapabilities().getEnabledShaderFeatures().multiDrawIndirect != 0u;
-        limits.drawIndirectCount = device->getCapabilities().supportsDrawIndirectCount();
-        mRecorder.init(descriptor, attachments, limits);
+        mRecorder.init(descriptor);
 
         mCommandEncoder->writePassTimestamp(descriptor.timestampWrites, true, vk::PipelineStageFlagBits2::eTopOfPipe);
-        // Retain attachments before the user can retire them between end and submit.
+        auto retainView = [&](const TextureView &view)
+        {
+            if (!view.isNull())
+            {
+                mCommandEncoder->retainTextureView(view);
+                mCommandEncoder->retainTexture(Texture(static_cast<VKTextureView *>(view.get())->getTexture()));
+            }
+        };
         for (const auto &attachment : descriptor.colorAttachments)
         {
-            if (!attachment.view.isNull())
-            {
-                mCommandEncoder->retainTexture(static_cast<VKTextureView *>(attachment.view.get())->getTexture()->getHandle());
-            }
+            retainView(attachment.view);
         }
-        if (!descriptor.depthStencilAttachment.view.isNull())
-        {
-            mCommandEncoder->retainTexture(static_cast<VKTextureView *>(descriptor.depthStencilAttachment.view.get())->getTexture()->getHandle());
-        }
+        retainView(descriptor.depthStencilAttachment.view);
     }
 
     void VKRenderPassEncoder::setScissorRect(uint32_t x, uint32_t y, uint32_t width, uint32_t height)
@@ -452,15 +353,11 @@ namespace GVM::RHI::Vulkan
     void VKRenderPassEncoder::drawFullscreenTexture(Texture source, const RenderToSwapchainDescriptor &descriptor)
     {
         ensureOpen("VKRenderPassEncoder::drawFullscreenTexture");
-        mRecorder.addFullscreenTextureSource(source);
+        GVM_REQUIRE(!source.isNull() && !mDescriptor.colorAttachments.empty() && !mDescriptor.colorAttachments[0].view.isNull(),
+            "VKRenderPassEncoder::drawFullscreenTexture requires a source texture and color attachment 0.");
         auto *targetView = static_cast<VKTextureView *>(mDescriptor.colorAttachments[0].view.get());
-
         setViewport(0.0f, 0.0f, static_cast<float>(targetView->getWidth()), static_cast<float>(targetView->getHeight()), 0.0f, 1.0f);
-        setScissorRect(0, 0, targetView->getWidth(), targetView->getHeight());
-        // RenderToSwapchain is a fixed fullscreen sample path. Queue an
-        // explicit sampled-texture transition so the source image is legalized
-        // before the render pass begins, then let bind-group preparation handle
-        // descriptor binding as usual.
+        setScissorRect(0u, 0u, targetView->getWidth(), targetView->getHeight());
         enqueueExplicitSampledTexture(source);
         mCommandEncoder->retainTexture(source);
         mDevice->getFullscreenTextureExecutor().encode(*this, source, targetView->getResolvedFormat(), descriptor);
@@ -469,22 +366,9 @@ namespace GVM::RHI::Vulkan
     void VKRenderPassEncoder::setPipeline(RenderPipeline pipeline)
     {
         ensureOpen("VKRenderPassEncoder::setPipeline");
-        Private::RenderPassPipelineFacts facts = {};
-        if (pipeline != nullptr)
-        {
-            auto *impl = static_cast<VKRenderPipeline *>(pipeline.get());
-            facts.descriptor = &impl->getDescriptor();
-            facts.layout = impl->getPipelineLayoutHandle();
-            auto *pipelineLayout = static_cast<VKPipelineLayout *>(impl->getPipelineLayoutHandle().get());
-            facts.layoutDescriptor = pipelineLayout != nullptr ? &pipelineLayout->getDescriptor() : nullptr;
-            for (const auto &binding : impl->getPixelLocalInputBindings())
-            {
-                facts.pixelLocalInputAttachmentCount = eastl::max(facts.pixelLocalInputAttachmentCount, binding.inputAttachmentIndex + 1u);
-            }
-            facts.supportsDrawPixels = true;
-        }
-        mRecorder.setPipeline(pipeline, facts);
+        GVM_REQUIRE(pipeline != nullptr, "VKRenderPassEncoder::setPipeline requires a valid render pipeline.");
         auto *selected = static_cast<VKRenderPipeline *>(pipeline.get());
+        mRecorder.setPipeline(pipeline, &selected->getDescriptor());
         if (mRecordingPipeline != selected)
         {
             mCurrentArguments = nullptr;
@@ -496,31 +380,25 @@ namespace GVM::RHI::Vulkan
     void VKRenderPassEncoder::setArguments(Arguments arguments)
     {
         ensureOpen("VKRenderPassEncoder::setArguments");
-        auto *snapshot = dynamic_cast<VKArguments *>(arguments.get());
-        if (snapshot == nullptr || &snapshot->getDevice() != mDevice)
-        {
-            throw std::invalid_argument("Render Args snapshot does not belong to the selected pipeline layout.");
-        }
-        mRecorder.checkArguments(snapshot->getLayout());
+        auto *snapshot = static_cast<VKArguments *>(arguments.get());
+        GVM_REQUIRE(snapshot != nullptr && &snapshot->getDevice() == mDevice &&
+            mRecordingPipeline != nullptr && snapshot->getLayout() == mRecordingPipeline->getPipelineLayoutHandle(),
+            "Render Args snapshot does not belong to the selected pipeline layout.");
         const auto allocation = mCommandEncoder->allocateArguments(eastl::move(arguments));
         const uint32_t payload = static_cast<uint32_t>(mArgumentAllocations.size());
-        mRecorder.setArguments(snapshot->getRenderTextureUses(), payload);
+        mRecorder.setArguments(payload);
         mArgumentAllocations.push_back(allocation);
         const auto &bufferUses = snapshot->getBufferUses();
         mPendingBufferPreparations.insert(mPendingBufferPreparations.end(), bufferUses.begin(), bufferUses.end());
         mCurrentArguments = snapshot;
-
     }
 
     void VKRenderPassEncoder::setBindGroup(BindGroup group, uint32_t groupIndex)
     {
         ensureOpen("VKRenderPassEncoder::setBindGroup");
-        if (group == nullptr)
-        {
-            throw std::invalid_argument("VKRenderPassEncoder::setBindGroup requires a valid bind group.");
-        }
-        auto *vkGroup = static_cast<VKBindGroup *>(group.get());
-        mRecorder.setBindGroup(group, groupIndex, vkGroup->getLayoutHandle(), vkGroup->getRenderTextureUses());
+        GVM_REQUIRE(group != nullptr && groupIndex < VKMaxBindGroupCount,
+            "VKRenderPassEncoder::setBindGroup requires a valid bind group and index.");
+        mRecorder.setBindGroup(group, groupIndex);
         mCommandEncoder->retainBindGroup(group);
         enqueueBindGroupPreparation(group);
     }
@@ -530,14 +408,15 @@ namespace GVM::RHI::Vulkan
         ensureOpen("VKRenderPassEncoder::setVertexBuffer");
         mRecorder.setVertexBuffer(buffer, slot);
         mCommandEncoder->retainBuffer(buffer.buffer);
-        mPendingBufferPreparations.push_back({static_cast<VKBuffer *>(buffer.buffer.get()), buffer.offset, buffer.size, vk::PipelineStageFlagBits2::eVertexInput, vk::AccessFlagBits2::eVertexAttributeRead});
+        mPendingBufferPreparations.push_back({
+            static_cast<VKBuffer *>(buffer.buffer.get()), buffer.offset, buffer.size,
+            vk::PipelineStageFlagBits2::eVertexInput, vk::AccessFlagBits2::eVertexAttributeRead});
     }
 
     void VKRenderPassEncoder::setIndexBuffer(BufferRange buffer, IndexFormat format)
     {
         ensureOpen("VKRenderPassEncoder::setIndexBuffer");
-        const uint32_t alignment = Private::RenderPassRecorder::getIndexFormatSize(format);
-        auto &source = resolveBufferRange(*mDevice, buffer, BufferUsage::Index, alignment);
+        auto &source = resolveBufferRange(*mDevice, buffer, BufferUsage::Index, Private::RenderPassRecorder::getIndexFormatSize(format));
         mRecorder.setIndexBuffer(buffer, format, 0u);
         mPendingBufferPreparations.push_back({&source, buffer.offset, buffer.size,
             vk::PipelineStageFlagBits2::eIndexInput, vk::AccessFlagBits2::eIndexRead});
@@ -558,43 +437,27 @@ namespace GVM::RHI::Vulkan
         enqueueArgumentTextures();
     }
 
-    void VKRenderPassEncoder::drawIndirect(BufferRange indirectBuffer, uint32_t indirectCommandCount, uint32_t stride)
+    void VKRenderPassEncoder::drawIndirectImpl(const char *apiName, BufferRange indirectBuffer, uint32_t indirectCommandCount, uint32_t stride, bool indexed)
     {
-        ensureOpen("VKRenderPassEncoder::drawIndirect");
+        ensureOpen(apiName);
         if (indirectCommandCount == 0u)
         {
             return;
         }
         auto &source = resolveBufferRange(*mDevice, indirectBuffer, BufferUsage::Indirect, 4u);
-        mRecorder.drawIndirect(indirectBuffer, indirectCommandCount, stride, false, 0u);
+        mRecorder.drawIndirect(indirectBuffer, indirectCommandCount, stride, indexed, 0u);
         mPendingBufferPreparations.push_back({&source, indirectBuffer.offset, indirectBuffer.size,
             vk::PipelineStageFlagBits2::eDrawIndirect, vk::AccessFlagBits2::eIndirectCommandRead});
         enqueueArgumentTextures();
         mCommandEncoder->retainBuffer(indirectBuffer.buffer);
     }
 
-    void VKRenderPassEncoder::drawIndexedIndirect(BufferRange indirectBuffer, uint32_t indirectCommandCount, uint32_t stride)
+    void VKRenderPassEncoder::drawIndirectCountImpl(const char *apiName, BufferRange indirectBuffer, BufferRange countBuffer, uint32_t maxDrawCount, uint32_t stride, bool indexed)
     {
-        ensureOpen("VKRenderPassEncoder::drawIndexedIndirect");
-        if (indirectCommandCount == 0u)
-        {
-            return;
-        }
-        auto &source = resolveBufferRange(*mDevice, indirectBuffer, BufferUsage::Indirect, 4u);
-        mRecorder.drawIndirect(indirectBuffer, indirectCommandCount, stride, true, 0u);
-        mPendingBufferPreparations.push_back({&source, indirectBuffer.offset, indirectBuffer.size,
-            vk::PipelineStageFlagBits2::eDrawIndirect, vk::AccessFlagBits2::eIndirectCommandRead});
-        enqueueArgumentTextures();
-        mCommandEncoder->retainBuffer(indirectBuffer.buffer);
-    }
-
-    /** Records explicit GPU-counted inputs independently of shader arguments. */
-    void VKRenderPassEncoder::drawIndirectCount(BufferRange indirectBuffer, BufferRange countBuffer, uint32_t maxDrawCount, uint32_t stride)
-    {
-        ensureOpen("VKRenderPassEncoder::drawIndirectCount");
+        ensureOpen(apiName);
         auto &source = resolveBufferRange(*mDevice, indirectBuffer, BufferUsage::Indirect, 4u);
         auto &counter = resolveBufferRange(*mDevice, countBuffer, BufferUsage::Indirect, 4u);
-        if (!mRecorder.drawIndirectCount(indirectBuffer, countBuffer, maxDrawCount, stride, false, 0u))
+        if (!mRecorder.drawIndirectCount(indirectBuffer, countBuffer, maxDrawCount, stride, indexed, 0u))
         {
             return;
         }
@@ -610,27 +473,10 @@ namespace GVM::RHI::Vulkan
         }
     }
 
-    /** Records explicit GPU-counted inputs independently of shader arguments. */
-    void VKRenderPassEncoder::drawIndexedIndirectCount(BufferRange indirectBuffer, BufferRange countBuffer, uint32_t maxDrawCount, uint32_t stride)
-    {
-        ensureOpen("VKRenderPassEncoder::drawIndexedIndirectCount");
-        auto &source = resolveBufferRange(*mDevice, indirectBuffer, BufferUsage::Indirect, 4u);
-        auto &counter = resolveBufferRange(*mDevice, countBuffer, BufferUsage::Indirect, 4u);
-        if (!mRecorder.drawIndirectCount(indirectBuffer, countBuffer, maxDrawCount, stride, true, 0u))
-        {
-            return;
-        }
-        mPendingBufferPreparations.push_back({&source, indirectBuffer.offset, indirectBuffer.size,
-            vk::PipelineStageFlagBits2::eDrawIndirect, vk::AccessFlagBits2::eIndirectCommandRead});
-        mPendingBufferPreparations.push_back({&counter, countBuffer.offset, sizeof(uint32_t),
-            vk::PipelineStageFlagBits2::eDrawIndirect, vk::AccessFlagBits2::eIndirectCommandRead});
-        enqueueArgumentTextures();
-        mCommandEncoder->retainBuffer(indirectBuffer.buffer);
-        if (indirectBuffer.buffer != countBuffer.buffer)
-        {
-            mCommandEncoder->retainBuffer(countBuffer.buffer);
-        }
-    }
+    void VKRenderPassEncoder::drawIndirect(BufferRange buf, uint32_t count, uint32_t stride) { drawIndirectImpl("VKRenderPassEncoder::drawIndirect", buf, count, stride, false); }
+    void VKRenderPassEncoder::drawIndexedIndirect(BufferRange buf, uint32_t count, uint32_t stride) { drawIndirectImpl("VKRenderPassEncoder::drawIndexedIndirect", buf, count, stride, true); }
+    void VKRenderPassEncoder::drawIndirectCount(BufferRange buf, BufferRange cnt, uint32_t maxCount, uint32_t stride) { drawIndirectCountImpl("VKRenderPassEncoder::drawIndirectCount", buf, cnt, maxCount, stride, false); }
+    void VKRenderPassEncoder::drawIndexedIndirectCount(BufferRange buf, BufferRange cnt, uint32_t maxCount, uint32_t stride) { drawIndirectCountImpl("VKRenderPassEncoder::drawIndexedIndirectCount", buf, cnt, maxCount, stride, true); }
 
     void VKRenderPassEncoder::drawPixels()
     {
@@ -642,183 +488,160 @@ namespace GVM::RHI::Vulkan
     void VKRenderPassEncoder::nextPixelLocalPass()
     {
         ensureOpen("VKRenderPassEncoder::nextPixelLocalPass");
+        mRecordingPipeline = nullptr;
+        mCurrentArguments = nullptr;
         mRecorder.nextPixelLocalPass();
     }
 
     void VKRenderPassEncoder::end()
     {
-        if (mEnded)
-        {
-            throw std::logic_error("VKRenderPassEncoder::end called after end().");
-        }
         ensureOpen("VKRenderPassEncoder::end");
         mDescriptor.pixelLocal.attachmentAccesses = mRecorder.end();
-
-        mCommandEncoder->appendPass(RenderPassEncoder(this));
-        mCommandEncoder->writePassTimestamp(mDescriptor.timestampWrites, false, vk::PipelineStageFlagBits2::eBottomOfPipe);
+        mCommandEncoder->validateEndPassTimestamp(mDescriptor.timestampWrites);
+        const PassTimestampWrites endTimestampWrites = mDescriptor.timestampWrites;
+        replayRenderPass();
+        mCommandEncoder->writePassTimestamp(endTimestampWrites, false, vk::PipelineStageFlagBits2::eBottomOfPipe);
         mCommandEncoder->notifyPassEnded();
         mEnded = true;
-        mRecordingOwner = nullptr;
     }
 
-    void VKRenderPassEncoder::encode(VKCommandEncoder &commandEncoder)
+    void VKRenderPassEncoder::replayRenderPass()
     {
-        vk::CommandBuffer commandBuffer = commandEncoder.getNativeCommandBuffer();
-        auto &stateTracker = commandEncoder.getTaskDependencyResolver();
-        const RenderPassSetup renderPassSetup = prepareRenderPassSetup(*mDevice, commandEncoder, commandBuffer, stateTracker, mDescriptor);
+        vk::CommandBuffer commandBuffer = mCommandEncoder->getNativeCommandBuffer();
+        const RenderPassSetup renderPassSetup = prepareRenderPassSetup(
+            *mDevice, *mCommandEncoder, commandBuffer, mCommandEncoder->getTaskDependencyResolver(), mDescriptor);
 
         ReplayState state = {};
         VKRenderPassReplayDiagnostics diagnostics = {};
         diagnostics.begin(mDevice->getLogger());
         eastl::vector<PixelLocalInputDescriptorCacheEntry> pixelLocalInputDescriptorCache;
-        ReplayContext context = {commandBuffer, &commandEncoder, &renderPassSetup, &state, &pixelLocalInputDescriptorCache, &diagnostics};
+        ReplayContext context = {commandBuffer, mCommandEncoder, &renderPassSetup, &state, &pixelLocalInputDescriptorCache, &diagnostics};
         beginReplay(context);
 
         for (const Private::RenderCommand &command : mRecorder.getCommands())
         {
-            eastl::visit(
-                [&](const auto &typedCommand) {
-                    using T = eastl::decay_t<decltype(typedCommand)>;
-                    if constexpr (eastl::is_same_v<T, Private::RenderSetScissorRect>)
-                    {
-                        replaySetScissorRect(context, typedCommand);
-                    }
-                    else if constexpr (eastl::is_same_v<T, Private::RenderSetViewport>)
-                    {
-                        replaySetViewport(context, typedCommand);
-                    }
-                    else if constexpr (eastl::is_same_v<T, Private::RenderSetPipeline>)
-                    {
-                        replaySetPipeline(context, typedCommand);
-                    }
-                    else if constexpr (eastl::is_same_v<T, Private::RenderSetArguments>)
-                    {
-                        replaySetArguments(context, typedCommand);
-                    }
-                    else if constexpr (eastl::is_same_v<T, Private::RenderSetBindGroup>)
-                    {
-                        replaySetBindGroup(context, typedCommand);
-                    }
-                    else if constexpr (eastl::is_same_v<T, Private::RenderSetVertexBuffer>)
-                    {
-                        replaySetVertexBuffer(context, typedCommand);
-                    }
-                    else if constexpr (eastl::is_same_v<T, Private::RenderSetIndexBuffer>)
-                    {
-                        replaySetIndexBuffer(context, typedCommand);
-                    }
-                    else if constexpr (eastl::is_same_v<T, Private::RenderDraw>)
-                    {
-                        diagnostics.recordDraw();
-                        commandBuffer.draw(typedCommand.vertexCount, typedCommand.instanceCount, typedCommand.firstVertex, typedCommand.firstInstance);
-                    }
-                    else if constexpr (eastl::is_same_v<T, Private::RenderDrawIndexed>)
-                    {
-                        diagnostics.recordDrawIndexed();
-                        commandBuffer.drawIndexed(typedCommand.indexCount, typedCommand.instanceCount, typedCommand.firstIndex, typedCommand.baseVertex, typedCommand.firstInstance);
-                    }
-                    else if constexpr (eastl::is_same_v<T, Private::RenderDrawIndirect>)
-                    {
-                        replayDrawIndirect(context, typedCommand);
-                    }
-                    else if constexpr (eastl::is_same_v<T, Private::RenderDrawPixels>)
-                    {
-                        replayDrawPixels(context, typedCommand);
-                    }
-                    else if constexpr (eastl::is_same_v<T, Private::RenderNextPixelLocalPass>)
-                    {
-                        replayNextPixelLocalPass(context, typedCommand);
-                    }
-                },
-                command);
+            eastl::visit([&](const auto &cmd)
+            {
+                using T = eastl::decay_t<decltype(cmd)>;
+                if constexpr (eastl::is_same_v<T, Private::RenderSetScissorRect>)
+                {
+                    commandBuffer.setScissor(0u, vk::Rect2D{vk::Offset2D{static_cast<int32_t>(cmd.x), static_cast<int32_t>(cmd.y)}, vk::Extent2D{cmd.width, cmd.height}});
+                }
+                else if constexpr (eastl::is_same_v<T, Private::RenderSetViewport>)
+                {
+                    commandBuffer.setViewport(0u, makeVulkanViewport(cmd.x, cmd.y, cmd.width, cmd.height, cmd.minDepth, cmd.maxDepth));
+                }
+                else if constexpr (eastl::is_same_v<T, Private::RenderSetPipeline>)
+                {
+                    replaySetPipeline(context, cmd);
+                }
+                else if constexpr (eastl::is_same_v<T, Private::RenderSetArguments>)
+                {
+                    replaySetArguments(context, cmd);
+                }
+                else if constexpr (eastl::is_same_v<T, Private::RenderSetBindGroup>)
+                {
+                    replaySetBindGroup(context, cmd);
+                }
+                else if constexpr (eastl::is_same_v<T, Private::RenderSetVertexBuffer>)
+                {
+                    const vk::DeviceSize offset = cmd.buffer.offset;
+                    commandBuffer.bindVertexBuffers(cmd.slot, static_cast<VKBuffer *>(cmd.buffer.buffer.get())->getNativeBuffer(), offset);
+                }
+                else if constexpr (eastl::is_same_v<T, Private::RenderSetIndexBuffer>)
+                {
+                    commandBuffer.bindIndexBuffer(static_cast<VKBuffer *>(cmd.buffer.buffer.get())->getNativeBuffer(), cmd.buffer.offset, translateIndexFormat(cmd.format));
+                }
+                else if constexpr (eastl::is_same_v<T, Private::RenderDraw>)
+                {
+                    diagnostics.recordDraw();
+                    commandBuffer.draw(cmd.vertexCount, cmd.instanceCount, cmd.firstVertex, cmd.firstInstance);
+                }
+                else if constexpr (eastl::is_same_v<T, Private::RenderDrawIndexed>)
+                {
+                    diagnostics.recordDrawIndexed();
+                    commandBuffer.drawIndexed(cmd.indexCount, cmd.instanceCount, cmd.firstIndex, cmd.baseVertex, cmd.firstInstance);
+                }
+                else if constexpr (eastl::is_same_v<T, Private::RenderDrawIndirect>)
+                {
+                    replayDrawIndirect(context, cmd);
+                }
+                else if constexpr (eastl::is_same_v<T, Private::RenderDrawPixels>)
+                {
+                    replayDrawPixels(context, cmd);
+                }
+                else if constexpr (eastl::is_same_v<T, Private::RenderNextPixelLocalPass>)
+                {
+                    replayNextPixelLocalPass(context, cmd);
+                }
+            }, command);
         }
 
         endReplay(context);
+        mRecorder.clear();
+        mArgumentAllocations.clear();
+        mPendingBindGroupPreparations.clear();
+        mPendingBufferPreparations.clear();
+        mPendingArgumentTextures.clear();
+        mArgumentTextureIndices.clear();
+        mExplicitSampledTextures.clear();
+        mDescriptor = {};
+        mRecordingPipeline = nullptr;
+        mCurrentArguments = nullptr;
     }
 
     void VKRenderPassEncoder::beginReplay(ReplayContext &context)
     {
         vk::CommandBuffer commandBuffer = context.commandBuffer;
-        const char *passLabel = mLabelName.empty() ? "RenderPass" : mLabelName.c_str();
         if (mDevice->getInstance()->supportsDebugUtils())
         {
             VkDebugUtilsLabelEXT label = {};
             label.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
-            label.pLabelName = passLabel;
+            label.pLabelName = mLabelName.empty() ? "RenderPass" : mLabelName.c_str();
             vkCmdBeginDebugUtilsLabelEXT(static_cast<VkCommandBuffer>(commandBuffer), &label);
         }
-        auto &state = *context.state;
         const RenderPassSetup &setup = *context.setup;
-        VKCommandEncoder &commandEncoder = *context.commandEncoder;
-        auto &stateTracker = commandEncoder.getTaskDependencyResolver();
+        auto &stateTracker = context.commandEncoder->getTaskDependencyResolver();
 
         for (const auto &[_, sampledTextureHandle] : mExplicitSampledTextures)
         {
-            if (sampledTextureHandle.isNull())
+            if (!sampledTextureHandle.isNull())
             {
-                continue;
+                stateTracker.synchronizeTextureSubresources(commandBuffer, *static_cast<VKTexture *>(sampledTextureHandle.get()),
+                    vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead);
             }
-            auto *sampledTexture = static_cast<VKTexture *>(sampledTextureHandle.get());
-            stateTracker.synchronizeTextureSubresources(commandBuffer, *sampledTexture, vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead);
         }
-
+        eastl::vector<const VKBindGroup *> bindGroupsToPrepare;
+        bindGroupsToPrepare.reserve(mPendingBindGroupPreparations.size());
+        for (const auto &[bindGroup, _] : mPendingBindGroupPreparations)
         {
-            eastl::vector<const VKBindGroup *> bindGroupsToPrepare;
-            bindGroupsToPrepare.reserve(mPendingBindGroupPreparations.size());
-            for (const auto &[bindGroup, _] : mPendingBindGroupPreparations)
+            if (bindGroup != nullptr)
             {
-                if (bindGroup == nullptr)
-                {
-                    continue;
-                }
                 bindGroupsToPrepare.push_back(bindGroup);
             }
-
-            prepareBindGroupBindings(commandBuffer, stateTracker, bindGroupsToPrepare, vk::PipelineStageFlagBits2::eAllGraphics,
-                nullptr, mPendingArgumentTextures, mPendingBufferPreparations);
         }
+        prepareBindGroupBindings(commandBuffer, stateTracker, bindGroupsToPrepare, vk::PipelineStageFlagBits2::eAllGraphics,
+            nullptr, mPendingArgumentTextures, mPendingBufferPreparations);
 
-        GVMLogTrace(mDevice,
-                    RenderPassEncoderLogCategory,
-                    "event=render_pass_record_begin command_encoder_ptr={} command_buffer_ptr={} pass_label={} render_pass_ptr={} framebuffer_ptr={} framebuffer_owner_ptr={} color_attachment_count={} has_depth_attachment={} attachments={}",
-                    static_cast<void *>(&commandEncoder),
-                    reinterpret_cast<void *>(static_cast<VkCommandBuffer>(commandBuffer)),
-                    safeLogLabel(mLabelName),
-                    reinterpret_cast<void *>(static_cast<VkRenderPass>(setup.renderPass)),
-                    reinterpret_cast<void *>(static_cast<VkFramebuffer>(setup.framebuffer.framebuffer)),
-                    static_cast<void *>(setup.framebuffer.owner.get()),
-                    mDescriptor.colorAttachments.size(),
-                    !mDescriptor.depthStencilAttachment.view.isNull(),
-                    buildAttachmentSummary(mDescriptor));
+#if GVM_LOGGING_ENABLED
+        GVMLogTrace(mDevice, RenderPassEncoderLogCategory,
+            "event=render_pass_record_begin command_encoder_ptr={} command_buffer_ptr={} pass_label={} render_pass_ptr={} framebuffer_ptr={} framebuffer_owner_ptr={} color_attachment_count={} has_depth_attachment={} attachments={}",
+            static_cast<void *>(context.commandEncoder), reinterpret_cast<void *>(static_cast<VkCommandBuffer>(commandBuffer)),
+            safeLogLabel(mLabelName), reinterpret_cast<void *>(static_cast<VkRenderPass>(setup.renderPass)),
+            reinterpret_cast<void *>(static_cast<VkFramebuffer>(setup.framebuffer.framebuffer)),
+            static_cast<void *>(setup.framebuffer.owner.get()), mDescriptor.colorAttachments.size(),
+            !mDescriptor.depthStencilAttachment.view.isNull(), buildAttachmentSummary(mDescriptor));
+#endif
 
         vk::RenderPassBeginInfo beginInfo = {};
         beginInfo.renderPass = setup.renderPass;
         beginInfo.framebuffer = setup.framebuffer.framebuffer;
-        beginInfo.renderArea.offset = vk::Offset2D{0, 0};
         beginInfo.renderArea.extent = vk::Extent2D{setup.attachments.width, setup.attachments.height};
         beginInfo.clearValueCount = static_cast<uint32_t>(setup.attachments.clearValues.size());
         beginInfo.pClearValues = setup.attachments.clearValues.data();
 
         commandBuffer.beginRenderPass(beginInfo, vk::SubpassContents::eInline);
-        commandBuffer.setViewport(0, makeVulkanViewport(0.0f, 0.0f, static_cast<float>(setup.attachments.width), static_cast<float>(setup.attachments.height), 0.0f, 1.0f));
-        commandBuffer.setScissor(0, vk::Rect2D{vk::Offset2D{0, 0}, vk::Extent2D{setup.attachments.width, setup.attachments.height}});
-
-        state.hasViewport = true;
-        state.viewport = Private::RenderSetViewport{
-            0.0f,
-            0.0f,
-            static_cast<float>(setup.attachments.width),
-            static_cast<float>(setup.attachments.height),
-            0.0f,
-            1.0f,
-        };
-        state.hasScissor = true;
-        state.scissor = Private::RenderSetScissorRect{
-            0u,
-            0u,
-            setup.attachments.width,
-            setup.attachments.height,
-        };
+        setFullAttachmentViewportAndScissor(commandBuffer, setup.attachments);
     }
 
     void VKRenderPassEncoder::endReplay(ReplayContext &context)
@@ -828,29 +651,24 @@ namespace GVM::RHI::Vulkan
         {
             vkCmdEndDebugUtilsLabelEXT(static_cast<VkCommandBuffer>(context.commandBuffer));
         }
-        context.diagnostics->emitEndOfReplayLog(
-            mDevice,
-            static_cast<void *>(context.commandEncoder),
-            context.commandBuffer,
-            mLabelName,
-            context.setup->renderPass,
-            context.setup->framebuffer.framebuffer);
-        context.commandEncoder->notePassSummary();
+        context.diagnostics->emitEndOfReplayLog(mDevice, static_cast<void *>(context.commandEncoder),
+            context.commandBuffer, mLabelName, context.setup->renderPass, context.setup->framebuffer.framebuffer);
     }
 
     void VKRenderPassEncoder::enqueueBindGroupPreparation(BindGroup group)
     {
-        if (group == nullptr)
+        if (group != nullptr)
         {
-            return;
+            mPendingBindGroupPreparations[static_cast<VKBindGroup *>(group.get())] = group;
         }
-
-        auto *bindGroup = static_cast<VKBindGroup *>(group.get());
-        mPendingBindGroupPreparations[bindGroup] = group;
     }
 
     void VKRenderPassEncoder::enqueueArgumentTextures()
     {
+        const bool declaresArgs = mRecordingPipeline != nullptr &&
+            mRecordingPipeline->getPipelineLayoutHandle() != nullptr &&
+            static_cast<const VKPipelineLayout *>(mRecordingPipeline->getPipelineLayoutHandle().get())->getDescriptor().arguments.byteSize != 0u;
+        Private::requireArgumentSnapshot(declaresArgs, mCurrentArguments != nullptr);
         if (mCurrentArguments == nullptr)
         {
             return;
@@ -864,7 +682,7 @@ namespace GVM::RHI::Vulkan
                 auto &pending = mPendingArgumentTextures[index];
                 if (pending.view == use.view && pending.layout == use.layout)
                 {
-                    pending.stages |= use.stages;
+                    mergeTextureSyncRequest(pending, use);
                     merged = true;
                     break;
                 }
@@ -879,270 +697,134 @@ namespace GVM::RHI::Vulkan
 
     void VKRenderPassEncoder::enqueueExplicitSampledTexture(Texture texture)
     {
-        if (texture.isNull())
+        if (!texture.isNull())
         {
-            return;
+            mExplicitSampledTextures[static_cast<VKTexture *>(texture.get())] = texture;
         }
-
-        auto *vkTexture = static_cast<VKTexture *>(texture.get());
-        mExplicitSampledTextures[vkTexture] = texture;
     }
 
     void VKRenderPassEncoder::ensureOpen(const char *apiName) const
     {
-        if (mEnded || mDevice == nullptr || mCommandEncoder == nullptr)
-        {
-            throw std::runtime_error((eastl::string(apiName) + " was called on an ended Vulkan render pass encoder.").c_str());
-        }
+        (void)apiName;
+        GVM_REQUIRE(!mEnded && mDevice != nullptr && mCommandEncoder != nullptr,
+            "Vulkan render pass API was called on an ended pass encoder.");
     }
 
-    void VKRenderPassEncoder::replaySetScissorRect(ReplayContext &context, const Private::RenderSetScissorRect &typedCommand)
-    {
-        vk::CommandBuffer commandBuffer = context.commandBuffer;
-        auto &state = *context.state;
-        if (state.hasScissor && state.scissor.x == typedCommand.x && state.scissor.y == typedCommand.y && state.scissor.width == typedCommand.width && state.scissor.height == typedCommand.height)
-        {
-            return;
-        }
-
-        commandBuffer.setScissor(0, vk::Rect2D{vk::Offset2D{static_cast<int32_t>(typedCommand.x), static_cast<int32_t>(typedCommand.y)}, vk::Extent2D{typedCommand.width, typedCommand.height}});
-        state.scissor = Private::RenderSetScissorRect{
-            typedCommand.x,
-            typedCommand.y,
-            typedCommand.width,
-            typedCommand.height,
-        };
-        state.hasScissor = true;
-    }
-
-    void VKRenderPassEncoder::replaySetViewport(ReplayContext &context, const Private::RenderSetViewport &typedCommand)
-    {
-        vk::CommandBuffer commandBuffer = context.commandBuffer;
-        auto &state = *context.state;
-        if (state.hasViewport && state.viewport.x == typedCommand.x && state.viewport.y == typedCommand.y && state.viewport.width == typedCommand.width && state.viewport.height == typedCommand.height && state.viewport.minDepth == typedCommand.minDepth && state.viewport.maxDepth == typedCommand.maxDepth)
-        {
-            return;
-        }
-
-        commandBuffer.setViewport(0, makeVulkanViewport(typedCommand.x, typedCommand.y, typedCommand.width, typedCommand.height, typedCommand.minDepth, typedCommand.maxDepth));
-        state.viewport = Private::RenderSetViewport{
-            typedCommand.x,
-            typedCommand.y,
-            typedCommand.width,
-            typedCommand.height,
-            typedCommand.minDepth,
-            typedCommand.maxDepth,
-        };
-        state.hasViewport = true;
-    }
-
-    void VKRenderPassEncoder::replaySetPipeline(ReplayContext &context, const Private::RenderSetPipeline &typedCommand)
+    void VKRenderPassEncoder::replaySetPipeline(ReplayContext &context, const Private::RenderSetPipeline &cmd)
     {
         vk::CommandBuffer commandBuffer = context.commandBuffer;
         auto &state = *context.state;
         const RenderPassSetup &setup = *context.setup;
-        if (state.pipeline == typedCommand.pipeline)
+        if (state.pipeline == cmd.pipeline)
         {
             return;
         }
-
-        auto &pipeline = static_cast<VKRenderPipeline &>(*typedCommand.pipeline);
+        auto &pipeline = static_cast<VKRenderPipeline &>(*cmd.pipeline);
         const vk::PipelineLayout previousPipelineLayout = state.nativePipelineLayout;
-        state.pipeline = typedCommand.pipeline;
+        state.pipeline = cmd.pipeline;
         state.pipelineLayout = pipeline.getPipelineLayoutHandle();
         state.nativePipelineLayout = pipeline.getNativePipelineLayout();
         context.diagnostics->recordPipelineSwitch(pipeline.getLabelName());
-        commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.getNativePipelineForRenderPassSubpass(setup.renderPass, state.currentPixelLocalPassIndex));
-        bindPixelLocalInputDescriptors(*mDevice, *context.commandEncoder, commandBuffer, setup.renderPass, state.nativePipelineLayout, typedCommand.pipeline, pipeline, setup.attachments, mDescriptor, state.currentPixelLocalPassIndex, *context.pixelLocalInputDescriptorCache);
+        commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics,
+            pipeline.getNativePipelineForRenderPassSubpass(setup.renderPass, state.currentPixelLocalPassIndex));
+        bindPixelLocalInputDescriptors(*mDevice, *context.commandEncoder, commandBuffer, setup.renderPass,
+            state.nativePipelineLayout, cmd.pipeline, pipeline, setup.attachments, mDescriptor,
+            state.currentPixelLocalPassIndex, *context.pixelLocalInputDescriptorCache);
 
         if (previousPipelineLayout != state.nativePipelineLayout)
         {
             state.nativeBoundDescriptorBindings.boundMask = 0u;
-            for (uint32_t groupIndex = 0; groupIndex < VKMaxBindGroupCount; ++groupIndex)
+            for (uint32_t groupIndex = 0u; groupIndex < VKMaxBindGroupCount; ++groupIndex)
             {
-                const DescriptorBindingState *desiredState = getDescriptorBinding(state.descriptorBindings, groupIndex);
-                if (desiredState != nullptr)
+                if (const DescriptorBindingState *desiredState = getDescriptorBinding(state.descriptorBindings, groupIndex))
                 {
-                    bindRenderPassDescriptorBindingIfNeeded(commandBuffer, state.pipeline, state.pipelineLayout, state.nativePipelineLayout, groupIndex, *desiredState, state.nativeBoundDescriptorBindings);
+                    bindRenderPassDescriptorBindingIfNeeded(commandBuffer, state.pipeline, state.pipelineLayout,
+                        state.nativePipelineLayout, groupIndex, *desiredState, state.nativeBoundDescriptorBindings);
                 }
             }
         }
     }
 
-    void VKRenderPassEncoder::replaySetArguments(ReplayContext &context, const Private::RenderSetArguments &typedCommand)
+    void VKRenderPassEncoder::replaySetArguments(ReplayContext &context, const Private::RenderSetArguments &cmd)
     {
-        vk::CommandBuffer commandBuffer = context.commandBuffer;
         auto &state = *context.state;
-        const VKArgumentAllocation &allocation = mArgumentAllocations[typedCommand.payload];
-        const auto table = allocation.arguments->getResourceTable();
-        if (table)
+        const VKArgumentAllocation &allocation = mArgumentAllocations[cmd.payload];
+        if (const auto table = allocation.arguments->getResourceTable())
         {
             const DescriptorBindingState desired{nullptr, nullptr, table, true};
-            bindCompatibleDescriptorBindingStateIfNeeded(commandBuffer, vk::PipelineBindPoint::eGraphics,
-                state.nativePipelineLayout, 0, desired, state.nativeBoundDescriptorBindings);
+            bindCompatibleDescriptorBindingStateIfNeeded(context.commandBuffer, vk::PipelineBindPoint::eGraphics,
+                state.nativePipelineLayout, 0u, desired, state.nativeBoundDescriptorBindings);
         }
-        if (allocation.address != 0)
+        if (allocation.address != 0u)
         {
-            commandBuffer.pushConstants(state.nativePipelineLayout, ArgumentShaderStages, 0, 8, &allocation.address);
+            context.commandBuffer.pushConstants(state.nativePipelineLayout, ArgumentShaderStages, 0u, 8u, &allocation.address);
         }
     }
 
-    void VKRenderPassEncoder::replaySetBindGroup(ReplayContext &context, const Private::RenderSetBindGroup &typedCommand)
+    void VKRenderPassEncoder::replaySetBindGroup(ReplayContext &context, const Private::RenderSetBindGroup &cmd)
     {
-        vk::CommandBuffer commandBuffer = context.commandBuffer;
         auto &state = *context.state;
-        DescriptorBindingState desiredState = DescriptorBindingState{
-            .group = typedCommand.group,
-            .layout = nullptr,
-            .descriptorSet = vk::DescriptorSet{},
-            .descriptorSetOverride = false,
-        };
-
-        const DescriptorBindingState *existing = getDescriptorBinding(state.descriptorBindings, typedCommand.index);
+        const DescriptorBindingState desiredState = {cmd.group, nullptr, vk::DescriptorSet{}, false};
+        const DescriptorBindingState *existing = getDescriptorBinding(state.descriptorBindings, cmd.index);
         if (existing != nullptr && areDescriptorBindingStatesEquivalent(*existing, desiredState))
         {
             if (state.pipeline != nullptr)
             {
-                bindRenderPassDescriptorBindingIfNeeded(commandBuffer, state.pipeline, state.pipelineLayout, state.nativePipelineLayout, typedCommand.index, desiredState, state.nativeBoundDescriptorBindings);
+                bindRenderPassDescriptorBindingIfNeeded(context.commandBuffer, state.pipeline, state.pipelineLayout,
+                    state.nativePipelineLayout, cmd.index, desiredState, state.nativeBoundDescriptorBindings);
             }
             return;
         }
-
-        setDescriptorBinding(state.descriptorBindings, typedCommand.index, desiredState);
-        context.diagnostics->recordBindGroupSet(typedCommand.group != nullptr ? static_cast<const VKBindGroup &>(*typedCommand.group).getLabelName() : eastl::string{});
-        bindRenderPassDescriptorBindingIfNeeded(commandBuffer, state.pipeline, state.pipelineLayout, state.nativePipelineLayout, typedCommand.index, desiredState, state.nativeBoundDescriptorBindings);
+        setDescriptorBinding(state.descriptorBindings, cmd.index, desiredState);
+        context.diagnostics->recordBindGroupSet(cmd.group != nullptr ? static_cast<const VKBindGroup &>(*cmd.group).getLabelName() : eastl::string{});
+        bindRenderPassDescriptorBindingIfNeeded(context.commandBuffer, state.pipeline, state.pipelineLayout,
+            state.nativePipelineLayout, cmd.index, desiredState, state.nativeBoundDescriptorBindings);
     }
 
-    void VKRenderPassEncoder::replaySetVertexBuffer(ReplayContext &context, const Private::RenderSetVertexBuffer &typedCommand)
+    void VKRenderPassEncoder::replayDrawIndirect(ReplayContext &context, const Private::RenderDrawIndirect &cmd)
     {
-        vk::CommandBuffer commandBuffer = context.commandBuffer;
-        auto &state = *context.state;
-        const auto boundIt = state.nativeBoundVertexBuffers.find(typedCommand.slot);
-        if (boundIt != state.nativeBoundVertexBuffers.end() && areBufferRangesEquivalent(boundIt->second, typedCommand.buffer))
+        context.diagnostics->recordDrawIndirect(cmd.indexed);
+        const vk::Buffer cmdBuf = static_cast<VKBuffer *>(cmd.commands.buffer.get())->getNativeBuffer();
+        if (!cmd.counter.buffer.isNull())
         {
-            return;
-        }
-
-        auto *buffer = static_cast<VKBuffer *>(typedCommand.buffer.buffer.get());
-        const vk::DeviceSize offset = typedCommand.buffer.offset;
-        commandBuffer.bindVertexBuffers(typedCommand.slot, buffer->getNativeBuffer(), offset);
-        state.nativeBoundVertexBuffers[typedCommand.slot] = typedCommand.buffer;
-    }
-
-    void VKRenderPassEncoder::replaySetIndexBuffer(ReplayContext &context, const Private::RenderSetIndexBuffer &typedCommand)
-    {
-        vk::CommandBuffer commandBuffer = context.commandBuffer;
-        auto &state = *context.state;
-        if (state.hasNativeIndexBuffer && state.nativeIndexFormat == typedCommand.format && areBufferRangesEquivalent(state.nativeIndexBuffer, typedCommand.buffer))
-        {
-            return;
-        }
-
-        auto *buffer = static_cast<VKBuffer *>(typedCommand.buffer.buffer.get());
-        commandBuffer.bindIndexBuffer(buffer->getNativeBuffer(), typedCommand.buffer.offset, translateIndexFormat(typedCommand.format));
-        state.nativeIndexBuffer = typedCommand.buffer;
-        state.nativeIndexFormat = typedCommand.format;
-        state.hasNativeIndexBuffer = true;
-    }
-
-    void VKRenderPassEncoder::replayDrawIndirect(ReplayContext &context, const Private::RenderDrawIndirect &typedCommand)
-    {
-        vk::CommandBuffer commandBuffer = context.commandBuffer;
-        context.diagnostics->recordDrawIndirect(typedCommand.indexed);
-        auto *buffer = static_cast<VKBuffer *>(typedCommand.commands.buffer.get());
-        if (!typedCommand.counter.buffer.isNull())
-        {
-            auto *counter = static_cast<VKBuffer *>(typedCommand.counter.buffer.get());
-            if (typedCommand.indexed)
+            const vk::Buffer countBuf = static_cast<VKBuffer *>(cmd.counter.buffer.get())->getNativeBuffer();
+            if (cmd.indexed)
             {
-                commandBuffer.drawIndexedIndirectCount(buffer->getNativeBuffer(), typedCommand.commands.offset,
-                    counter->getNativeBuffer(), typedCommand.counter.offset,
-                    typedCommand.maxCount, typedCommand.stride);
+                context.commandBuffer.drawIndexedIndirectCount(cmdBuf, cmd.commands.offset, countBuf, cmd.counter.offset, cmd.maxCount, cmd.stride);
             }
             else
             {
-                commandBuffer.drawIndirectCount(buffer->getNativeBuffer(), typedCommand.commands.offset,
-                    counter->getNativeBuffer(), typedCommand.counter.offset,
-                    typedCommand.maxCount, typedCommand.stride);
+                context.commandBuffer.drawIndirectCount(cmdBuf, cmd.commands.offset, countBuf, cmd.counter.offset, cmd.maxCount, cmd.stride);
             }
         }
-        else if (typedCommand.indexed)
+        else if (cmd.indexed)
         {
-            commandBuffer.drawIndexedIndirect(buffer->getNativeBuffer(), typedCommand.commands.offset, typedCommand.maxCount, resolveIndexedIndirectStride(typedCommand.stride));
+            const uint32_t stride = cmd.stride == 0u ? static_cast<uint32_t>(sizeof(IndirectIndexedRenderCommand)) : cmd.stride;
+            context.commandBuffer.drawIndexedIndirect(cmdBuf, cmd.commands.offset, cmd.maxCount, stride);
         }
         else
         {
-            commandBuffer.drawIndirect(buffer->getNativeBuffer(), typedCommand.commands.offset, typedCommand.maxCount, resolveIndirectStride(typedCommand.stride));
+            const uint32_t stride = cmd.stride == 0u ? static_cast<uint32_t>(sizeof(IndirectRenderCommand)) : cmd.stride;
+            context.commandBuffer.drawIndirect(cmdBuf, cmd.commands.offset, cmd.maxCount, stride);
         }
     }
 
-    void VKRenderPassEncoder::replayDrawPixels(ReplayContext &context, const Private::RenderDrawPixels &typedCommand)
+    void VKRenderPassEncoder::replayDrawPixels(ReplayContext &context, const Private::RenderDrawPixels &)
     {
-        (void)typedCommand;
-        vk::CommandBuffer commandBuffer = context.commandBuffer;
-        auto &state = *context.state;
-        const RenderPassSetup &setup = *context.setup;
-        const Private::RenderSetViewport pixelViewport = Private::RenderSetViewport{
-            0.0f,
-            0.0f,
-            static_cast<float>(setup.attachments.width),
-            static_cast<float>(setup.attachments.height),
-            0.0f,
-            1.0f,
-        };
-        if (!state.hasViewport || state.viewport.x != pixelViewport.x || state.viewport.y != pixelViewport.y || state.viewport.width != pixelViewport.width || state.viewport.height != pixelViewport.height || state.viewport.minDepth != pixelViewport.minDepth || state.viewport.maxDepth != pixelViewport.maxDepth)
-        {
-            commandBuffer.setViewport(0, makeVulkanViewport(pixelViewport.x, pixelViewport.y, pixelViewport.width, pixelViewport.height, pixelViewport.minDepth, pixelViewport.maxDepth));
-            state.viewport = pixelViewport;
-            state.hasViewport = true;
-        }
-
-        const Private::RenderSetScissorRect pixelScissor = Private::RenderSetScissorRect{
-            0u,
-            0u,
-            setup.attachments.width,
-            setup.attachments.height,
-        };
-        if (!state.hasScissor || state.scissor.x != pixelScissor.x || state.scissor.y != pixelScissor.y || state.scissor.width != pixelScissor.width || state.scissor.height != pixelScissor.height)
-        {
-            commandBuffer.setScissor(0, vk::Rect2D{vk::Offset2D{0, 0}, vk::Extent2D{pixelScissor.width, pixelScissor.height}});
-            state.scissor = pixelScissor;
-            state.hasScissor = true;
-        }
-
+        setFullAttachmentViewportAndScissor(context.commandBuffer, context.setup->attachments);
         context.diagnostics->recordDraw();
-        commandBuffer.draw(3u, 1u, 0u, 0u);
+        context.commandBuffer.draw(3u, 1u, 0u, 0u);
     }
 
-    void VKRenderPassEncoder::replayNextPixelLocalPass(ReplayContext &context, const Private::RenderNextPixelLocalPass &typedCommand)
+    void VKRenderPassEncoder::replayNextPixelLocalPass(ReplayContext &context, const Private::RenderNextPixelLocalPass &)
     {
-        (void)typedCommand;
-        vk::CommandBuffer commandBuffer = context.commandBuffer;
         auto &state = *context.state;
-        const RenderPassSetup &setup = *context.setup;
-        commandBuffer.nextSubpass(vk::SubpassContents::eInline);
+        context.commandBuffer.nextSubpass(vk::SubpassContents::eInline);
         ++state.currentPixelLocalPassIndex;
-        commandBuffer.setViewport(0, makeVulkanViewport(0.0f, 0.0f, static_cast<float>(setup.attachments.width), static_cast<float>(setup.attachments.height), 0.0f, 1.0f));
-        commandBuffer.setScissor(0, vk::Rect2D{vk::Offset2D{0, 0}, vk::Extent2D{setup.attachments.width, setup.attachments.height}});
         state.pipeline = nullptr;
         state.pipelineLayout = nullptr;
         state.nativePipelineLayout = nullptr;
         state.nativeBoundDescriptorBindings.boundMask = 0u;
-        state.viewport = Private::RenderSetViewport{
-            0.0f,
-            0.0f,
-            static_cast<float>(setup.attachments.width),
-            static_cast<float>(setup.attachments.height),
-            0.0f,
-            1.0f,
-        };
-        state.scissor = Private::RenderSetScissorRect{
-            0u,
-            0u,
-            setup.attachments.width,
-            setup.attachments.height,
-        };
-        state.hasViewport = true;
-        state.hasScissor = true;
+        setFullAttachmentViewportAndScissor(context.commandBuffer, context.setup->attachments);
     }
 } // namespace GVM::RHI::Vulkan

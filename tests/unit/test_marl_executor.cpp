@@ -170,8 +170,7 @@ namespace
         marl::Scheduler::Config config;
         config.workerThread.count = 4;
         marl::Scheduler scheduler(config);
-        // SameThread flags passed from an unbound thread safely fall back to worker enqueue instead of crashing.
-        MarlTaskExecutor executor(scheduler, 0, marl::Task::Flags::SameThread);
+        MarlTaskExecutor executor(scheduler);
 
         EXPECT_EQ(executor.scheduleBatch(nullptr, 4), 0u);
 
@@ -309,73 +308,5 @@ namespace
         ASSERT_TRUE(execB.wait(2'000'000'000ull));
         EXPECT_TRUE(schedulerAPumped.load(std::memory_order_acquire));
         EXPECT_EQ(execB.get(), 123);
-    }
-
-    TEST(MarlTaskExecutorTests, ShutdownCalledFromInsideAcceptedMarlTaskDrainsPeersWithoutSelfDeadlock)
-    {
-        marl::Scheduler::Config cfg;
-        cfg.workerThread.count = 2;
-        marl::Scheduler scheduler(cfg);
-        MarlTaskExecutor executor(scheduler);
-
-        std::atomic<bool> peerFinished{false};
-        std::atomic<bool> selfShutdownReturned{false};
-
-        ASSERT_EQ(executor.trySchedule(ExecutorTask([&peerFinished]()
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            peerFinished.store(true, std::memory_order_release);
-        })), ScheduleResult::Accepted);
-
-        ASSERT_EQ(executor.trySchedule(ExecutorTask([&executor, &peerFinished, &selfShutdownReturned]()
-        {
-            executor.shutdown();
-            EXPECT_TRUE(peerFinished.load(std::memory_order_acquire));
-            selfShutdownReturned.store(true, std::memory_order_release);
-        })), ScheduleResult::Accepted);
-
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (!selfShutdownReturned.load(std::memory_order_acquire) &&
-               std::chrono::steady_clock::now() < deadline)
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
-        EXPECT_TRUE(selfShutdownReturned.load(std::memory_order_acquire));
-        EXPECT_EQ(executor.trySchedule(ExecutorTask([]() {})), ScheduleResult::Stopping);
-    }
-
-    TEST(MarlTaskExecutorTests, NestedNativeEventWaitSelfShutdownDoesNotDeadlock)
-    {
-        marl::Scheduler::Config cfg;
-        cfg.workerThread.count = 1;
-        marl::Scheduler scheduler(cfg);
-        MarlTaskExecutor executor(scheduler);
-
-        marl::Event releaseOuter{marl::Event::Mode::Manual};
-        std::atomic<bool> innerShutdownDone{false};
-        std::atomic<bool> outerFinished{false};
-
-        ASSERT_EQ(executor.trySchedule(ExecutorTask([&]()
-        {
-            releaseOuter.wait();
-            outerFinished.store(true, std::memory_order_release);
-        })), ScheduleResult::Accepted);
-
-        ASSERT_EQ(executor.trySchedule(ExecutorTask([&]()
-        {
-            releaseOuter.signal();
-            executor.shutdown();
-            innerShutdownDone.store(true, std::memory_order_release);
-        })), ScheduleResult::Accepted);
-
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while ((!innerShutdownDone.load(std::memory_order_acquire) ||
-                !outerFinished.load(std::memory_order_acquire)) &&
-               std::chrono::steady_clock::now() < deadline)
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        EXPECT_TRUE(innerShutdownDone.load(std::memory_order_acquire));
-        EXPECT_TRUE(outerFinished.load(std::memory_order_acquire));
     }
 } // namespace

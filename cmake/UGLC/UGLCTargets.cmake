@@ -11,8 +11,6 @@ include("${CMAKE_CURRENT_LIST_DIR}/UGLCBootstrapLLVM.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/UGLCDependencies.cmake")
 
 option(UGLC_STRICT_BUILD "Promote UGLC warnings to errors." OFF)
-option(UGLC_ENABLE_LEGACY "Build the optional Legacy AST shader pipeline and DXC compiler." OFF)
-message(STATUS "UGLC Legacy shader pipeline: ${UGLC_ENABLE_LEGACY}")
 
 include("${CMAKE_CURRENT_LIST_DIR}/UGLCSources.cmake")
 
@@ -103,6 +101,8 @@ if(GVM_BUILD_UGLC)
     endif()
 
     string(REGEX MATCH "^[0-9]+" _uglc_llvm_major "${LLVM_PACKAGE_VERSION}")
+    set(GVM_UGLC_LLVM_ROOT "${LOCAL_LLVM_DIR}" CACHE PATH "Resolved LLVM root directory used to build UGLC." FORCE)
+    set(GVM_UGLC_LLVM_MAJOR "${_uglc_llvm_major}" CACHE STRING "Major Clang/LLVM version used by UGLC." FORCE)
     set(GVM_UGLC_RESOURCE_DIR "${LOCAL_LLVM_DIR}/lib/clang/${_uglc_llvm_major}" CACHE PATH "Clang resource directory passed to UGLC invocations." FORCE)
     if(NOT EXISTS "${GVM_UGLC_RESOURCE_DIR}/include")
         message(FATAL_ERROR "UGLC Clang resource directory is invalid: ${GVM_UGLC_RESOURCE_DIR}")
@@ -141,30 +141,35 @@ if(GVM_BUILD_UGLC)
         )
 
         set(UGLC_LIBRARY_LIST "${UGLC_LLVM_CLANG_CPP_LIBRARY}")
-        if(APPLE)
-            find_library(UGLC_PLATFORM_LIBCXX
-                NAMES c++ libc++
-                REQUIRED
-            )
-            find_library(UGLC_PLATFORM_LIBCXXABI
-                NAMES c++abi libc++abi
-                REQUIRED
-            )
-            list(APPEND UGLC_LIBRARY_LIST "${UGLC_PLATFORM_LIBCXX}" "${UGLC_PLATFORM_LIBCXXABI}")
-        else()
-            find_library(UGLC_LLVM_LIBCXX
-                NAMES c++ libc++
+        set(_uglc_llvm_runtime_dir "")
+        if(NOT APPLE)
+            find_library(UGLC_LLVM_SHARED_LIBRARY
+                NAMES LLVM LLVM-${_uglc_llvm_major}
                 PATHS "${LOCAL_LLVM_DIR}/lib"
-                REQUIRED
                 NO_DEFAULT_PATH
             )
-            find_library(UGLC_LLVM_LIBCXXABI
-                NAMES c++abi libc++abi
-                PATHS "${LOCAL_LLVM_DIR}/lib"
-                REQUIRED
-                NO_DEFAULT_PATH
+            if(UGLC_LLVM_SHARED_LIBRARY)
+                list(APPEND UGLC_LIBRARY_LIST "${UGLC_LLVM_SHARED_LIBRARY}")
+            endif()
+            file(GLOB _uglc_bundled_libcxx
+                "${LOCAL_LLVM_DIR}/lib/libc++.so*"
+                "${LOCAL_LLVM_DIR}/lib/*/libc++.so*"
             )
-            list(APPEND UGLC_LIBRARY_LIST "${UGLC_LLVM_LIBCXX}" "${UGLC_LLVM_LIBCXXABI}")
+            if(_uglc_bundled_libcxx)
+                list(GET _uglc_bundled_libcxx 0 _uglc_bundled_libcxx_first)
+                get_filename_component(_uglc_llvm_runtime_dir "${_uglc_bundled_libcxx_first}" DIRECTORY)
+                unset(_uglc_bundled_libcxx_first)
+                if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+                    message(FATAL_ERROR
+                        "Prebuilt Linux LLVM bundle at '${LOCAL_LLVM_DIR}' links against libc++, "
+                        "which is ABI-incompatible with GCC/libstdc++. Configure with Clang and -stdlib=libc++ "
+                        "(e.g. -DCMAKE_C_COMPILER=${LOCAL_LLVM_DIR}/bin/clang "
+                        "-DCMAKE_CXX_COMPILER=${LOCAL_LLVM_DIR}/bin/clang++ "
+                        "-DCMAKE_CXX_FLAGS=-stdlib=libc++)."
+                    )
+                endif()
+            endif()
+            unset(_uglc_bundled_libcxx)
         endif()
     endif()
 
@@ -186,12 +191,15 @@ if(GVM_BUILD_UGLC)
     target_include_directories(UGLC PRIVATE "${GVM_UGLC_SOURCE_DIR}")
     target_include_directories(UGLC SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
     file(TO_CMAKE_PATH "${GVM_METAL_COMPILER}" _uglc_metal_compiler_path)
+    if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
+        set(_uglc_metal_compiler_path "")
+    endif()
     target_compile_definitions(UGLC PRIVATE
         ${LLVM_DEFINITIONS}
-        UGLC_ENABLE_LEGACY=$<BOOL:${UGLC_ENABLE_LEGACY}>
-        UGLC_ENABLE_SHADER_LINE_DIRECTIVES=$<BOOL:${UGLC_ENABLE_SHADER_LINE_DIRECTIVES}>
+        JSON_NOEXCEPTION=1
         UGLC_DEFAULT_METAL_COMPILER="${_uglc_metal_compiler_path}"
-        CXXOPTS_NO_RTTI=1
+        UGLC_VERSION_STRING="${PROJECT_VERSION}"
+        UGLC_ABI_VERSION=${GVM_UGLC_ABI_VERSION}
     )
 
     if(MSVC)
@@ -201,31 +209,40 @@ if(GVM_BUILD_UGLC)
             target_compile_options(UGLC PRIVATE /WX)
         endif()
     else()
-        target_compile_options(UGLC PRIVATE -fno-rtti -Wall -Wextra -Wpedantic)
+        target_compile_options(UGLC PRIVATE -fno-rtti -fno-exceptions -Wall -Wextra -Wpedantic)
         if(UGLC_STRICT_BUILD)
             target_compile_options(UGLC PRIVATE -Werror)
         endif()
     endif()
 
-    target_link_directories(UGLC PRIVATE ${LLVM_LIBRARY_DIRS})
+    if(NOT APPLE)
+        target_link_directories(UGLC PRIVATE ${LLVM_LIBRARY_DIRS})
+    endif()
+    set_target_properties(UGLC PROPERTIES EXPORT_NAME UGLC)
+    if(APPLE)
+        set_target_properties(UGLC PROPERTIES
+            BUILD_RPATH "${LOCAL_LLVM_DIR}/lib"
+            INSTALL_RPATH "@loader_path/../${CMAKE_INSTALL_LIBDIR}"
+        )
+    elseif(UNIX AND NOT ANDROID AND NOT OHOS)
+        set(_uglc_linux_build_rpath "${LOCAL_LLVM_DIR}/lib")
+        if(NOT _uglc_llvm_runtime_dir STREQUAL "" AND NOT _uglc_llvm_runtime_dir STREQUAL "${LOCAL_LLVM_DIR}/lib")
+            list(APPEND _uglc_linux_build_rpath "${_uglc_llvm_runtime_dir}")
+        endif()
+        set_target_properties(UGLC PROPERTIES
+            BUILD_RPATH "${_uglc_linux_build_rpath}"
+            INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}"
+        )
+        unset(_uglc_linux_build_rpath)
+    endif()
+    unset(_uglc_llvm_runtime_dir)
     target_link_libraries(UGLC PRIVATE
         ${UGLC_LIBRARY_LIST}
-        ${UGLC_CXXOPTS_TARGET}
-        ${UGLC_DXC_TARGET}
         ${UGLC_NLOHMANN_JSON_TARGET}
         ${UGLC_SPIRV_HEADERS_TARGET}
         ${UGLC_SPIRV_TOOLS_TARGET}
         ${UGLC_SPIRV_TOOLS_OPT_TARGET}
     )
-
-    if(UGLC_DXC_BUILD_TARGET)
-        add_dependencies(UGLC ${UGLC_DXC_BUILD_TARGET})
-    endif()
-
-    if(UGLC_DXC_RUNTIME_DIR AND NOT WIN32)
-        set_property(TARGET UGLC APPEND PROPERTY BUILD_RPATH "${UGLC_DXC_RUNTIME_DIR}")
-        set_property(TARGET UGLC APPEND PROPERTY INSTALL_RPATH "${UGLC_DXC_RUNTIME_DIR}")
-    endif()
 
     set(GVM_UGLC_COMPILER UGLC CACHE STRING "UGLC compiler target or executable path used by GVM DSL codegen." FORCE)
     if(MSVC)

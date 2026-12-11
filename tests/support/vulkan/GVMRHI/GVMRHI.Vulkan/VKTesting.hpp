@@ -73,10 +73,11 @@ namespace GVM::RHI::Vulkan::Testing
 
     uint64_t getQueueUserSubmitCount(Queue queue);
     uint64_t getQueueBackendSubmitCount(Queue queue);
-    uint64_t getQueuePresentInternalSubmitCount(Queue queue);
     size_t getFramebufferCacheSize(Device device);
     size_t getRenderPassCacheSize(Device device);
     size_t getPipelineCompatibleRenderPassCacheSize(Device device);
+    /** Returns the cumulative DeviceObjectCache creation count on a Vulkan device. */
+    uint64_t getObjectCacheCreationCount(Device device);
     size_t getNativePipelineCacheSize(RenderPipeline pipeline);
     /** Counts actual driver pipelines rather than render-pass aliases. Requires a Vulkan pipeline. */
     size_t getNativePipelineCount(RenderPipeline pipeline);
@@ -85,5 +86,4 @@ namespace GVM::RHI::Vulkan::Testing
     void collectReleasedResources(Device device);
     /** Overrides the shared Args descriptor table slot capacities; must run before the device's table exists. */
     void setArgumentTableCapacityForTesting(Device device, uint32_t sampledImages, uint32_t storageImages, uint32_t samplers);
-    bool isTextureInSteadyStateLayout(Texture texture);
 } // namespace GVM::RHI::Vulkan::Testing

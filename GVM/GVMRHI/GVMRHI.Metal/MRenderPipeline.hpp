@@ -1,16 +1,34 @@
 #pragma once
 #include "MDefines.hpp"
+#include <EASTL/shared_ptr.h>
+#include <EASTL/unordered_map.h>
 #include <EASTL/unordered_set.h>
 #include <GVMRHI/GVMRHI.hpp>
 #include <Metal/Metal.hpp>
+#include <mutex>
+
 namespace GVM::RHI::Metal
 {
+    class MShaderModule final : public ShaderModuleImpl
+    {
+    public:
+        MShaderModule() = default;
+        ~MShaderModule() override = default;
+        void init(MDevice *device, const ShaderModuleDescriptor &descriptor);
+        MTL::Function *makeLibrary(const eastl::string &functionName);
+
+    private:
+        MDevice *mDevice = nullptr;
+        NS::SharedPtr<MTL::Library> mNativeLibrary;
+        eastl::unordered_map<eastl::string, NS::SharedPtr<MTL::Function>> mFunctions;
+        std::mutex mFunctionsMutex;
+    };
 
     class MRenderPipeline final : public RenderPipelineImpl
     {
     public:
-        MRenderPipeline();
-        ~MRenderPipeline();
+        MRenderPipeline() = default;
+        ~MRenderPipeline() override = default;
         void init(MDevice *device, const RenderPipelineDescriptor &descriptor);
         MTL::RenderPipelineState *getNativePipelineState() const;
         MTL::DepthStencilState *getNativeDepthState() const;
@@ -24,16 +42,14 @@ namespace GVM::RHI::Metal
         float getDepthBiasClamp() const;
         bool usesVertexArgumentBuffer(uint32_t index) const;
         bool usesFragmentArgumentBuffer(uint32_t index) const;
-        /// Reports whether this pipeline executes pixel-local drawPixels through a normal fragment framebuffer-fetch pipeline.
         bool isPixelLocalFramebufferFetchPipeline() const;
-        /// Returns the RHI descriptor used to create this Metal pipeline.
         const RenderPipelineDescriptor &getDescriptor() const;
 
     private:
         MDevice *mDevice = nullptr;
         RenderPipelineDescriptor mDescriptor;
-        MTL::RenderPipelineState *mNativePipelineState = nullptr;
-        MTL::DepthStencilState *mNativeDepthStencilState = nullptr;
+        NS::SharedPtr<MTL::RenderPipelineState> mNativePipelineState;
+        NS::SharedPtr<MTL::DepthStencilState> mNativeDepthStencilState;
         MTL::CullMode mCullMode = MTL::CullModeNone;
         MTL::PrimitiveType mPrimitiveType = MTL::PrimitiveType::PrimitiveTypeTriangle;
         MTL::Winding mFrontFaceWinding = MTL::Winding::WindingCounterClockwise;
@@ -47,5 +63,4 @@ namespace GVM::RHI::Metal
         ShaderModule mInjectedFullscreenVertexShader = nullptr;
         bool mIsPixelLocalFramebufferFetchPipeline = false;
     };
-
 } // namespace GVM::RHI::Metal

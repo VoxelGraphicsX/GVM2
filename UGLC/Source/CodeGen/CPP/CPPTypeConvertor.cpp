@@ -1,391 +1,204 @@
 #include "CPPTypeConvertor.hpp"
 
-#include <stdexcept>
+#include <algorithm>
+#include <array>
+#include <string_view>
 
 namespace UGLC::CodeGen::CPP
 {
+    namespace
+    {
+        struct ExactTypeMapping
+        {
+            std::string_view uglName;
+            std::string_view cppName;
+        };
+
+        template <size_t N>
+        bool containsName(std::string_view value, const std::array<std::string_view, N> &names)
+        {
+            return std::find(names.begin(), names.end(), value) != names.end();
+        }
+
+        constexpr std::array<std::string_view, 27> kCoreDirectNames = {
+            "UGL::TaskGraph", "UGL::TaskRuntime", "UGL::IRenderNode", "UGL::RenderNode",
+            "UGL::ReadbackNode", "UGL::ReadbackTextureNode", "UGL::TextureReadbackDescriptor",
+            "UGL::Task", "UGL::Execution", "UGL::ExecutionStatus",
+            "UGL::ColorAttachment", "UGL::DepthStencilAttachment",
+            "UGL::PixelLocalColorAttachment", "UGL::PixelLocalDepthAttachment",
+            "UGL::PixelLocalPassTaskDescriptor", "UGL::PixelLocalNextPassDescriptor",
+            "UGL::PixelLocalAccess", "UGL::PixelLocalStorage",
+            "UGL::PixelLocalLoad", "UGL::PixelLocalStore",
+            "UGL::RenderSetView", "UGL::RenderSetUpdate", "UGL::UObject", "UGL::SPTR",
+            "UGL::RenderPassTaskDescriptor", "UGL::ComputePassTaskDescriptor", "UGL::BlitPassTaskDescriptor"
+        };
+
+        constexpr std::array<std::string_view, 34> kRhiDirectNames = {
+            "UGL::DeviceImpl", "UGL::Swapchain", "UGL::SwapchainQueryResult",
+            "UGL::SwapchainNextTextureQueryStatus", "UGL::RenderToSwapchainDescriptor",
+            "UGL::GpuTimestampFrameProfiler", "UGL::GpuTimestampFrameProfiler::Scope",
+            "UGL::GpuPassCounterFrameProfiler", "UGL::GpuPassCounterFrameProfiler::Scope",
+            "UGL::PassCounterQuerySupport", "UGL::PassCounterStageUtilizationRawResult",
+            "UGL::PassCounterStatisticRawResult", "UGL::PassCounterRangeResult",
+            "UGL::LoadOp", "UGL::StoreOp", "UGL::Buffer", "UGL::BufferRange",
+            "UGL::Texture", "UGL::TextureView", "UGL::Sampler",
+            "UGL::AddressMode", "UGL::FilterMode", "UGL::MipmapFilterMode",
+            "UGL::CompareFunction", "UGL::SamplerDescriptor", "UGL::TextureViewDescriptor",
+            "UGL::CullMode", "UGL::PrimitiveTopology", "UGL::IndexFormat",
+            "UGL::BlendFactor", "UGL::BlendOperation", "UGL::BlendComponent",
+            "UGL::BlendState", "UGL::RenderPipelineDescriptor"
+        };
+
+        constexpr std::array<ExactTypeMapping, 12> kExactMappings = {{
+            {"UGL::Device", "GVM::Core::DeviceProxy"},
+            {"UGL::Queue", "GVM::Core::QueueProxy"},
+            {"UGL::RenderClass", "eastl::intrusive_ptr"},
+            {"UGL::ComputeClass", "eastl::intrusive_ptr"},
+            {"UGL::BindGroup", "eastl::intrusive_ptr"},
+            {"UGL::RenderSet", "eastl::intrusive_ptr"},
+            {"UGL::StructuredBuffer", "GVM::RHI::BufferRange"},
+            {"UGL::RWStructuredBuffer", "GVM::RHI::BufferRange"},
+            {"UGL::UniformBuffer", "GVM::RHI::BufferRange"},
+            {"UGL::BufferComponent", "eastl::intrusive_ptr<GVM::Core::BufferComponent>"},
+            {"UGL::TextureComponent", "eastl::intrusive_ptr<GVM::Core::TextureComponent>"},
+            {"_Bool", "bool"}
+        }};
+
+        constexpr std::array<std::string_view, 6> kShaderTextureNames = {
+            "UGL::Texture2D", "UGL::RWTexture2D", "UGL::Texture2DArray",
+            "UGL::RWTexture2DArray", "UGL::Texture3D", "UGL::RWTexture3D"
+        };
+
+        constexpr std::array<std::string_view, 21> kIgnoreTemplateParamNames = {
+            "UGL::StructuredBuffer", "UGL::RWStructuredBuffer", "UGL::UniformBuffer",
+            "UGL::Buffer", "UGL::Texture", "UGL::TextureView", "UGL::BufferRange",
+            "UGL::Texture2D", "UGL::RWTexture2D", "UGL::Texture2DArray", "UGL::RWTexture2DArray",
+            "UGL::Texture3D", "UGL::RWTexture3D",
+            "UGL::ColorAttachment", "UGL::DepthStencilAttachment",
+            "UGL::PixelLocalColorAttachment", "UGL::PixelLocalDepthAttachment",
+            "UGL::BufferComponent", "UGL::TextureComponent", "UGL::Atomic", "UGL::GpuReadback"
+        };
+    } // namespace
 
     std::string CPPTypeConvertor::convertType(const std::string &canonicalName, const std::vector<std::string> &templateArgs) const
     {
-
-        std::string result = canonicalName;
-        if (canonicalName == "UGL::TaskGraph" || canonicalName == "UGL::TaskRuntime" ||
-            canonicalName == "UGL::IRenderNode" || canonicalName == "UGL::RenderNode" ||
-            canonicalName == "UGL::ReadbackNode" || canonicalName == "UGL::ReadbackTextureNode" ||
-            canonicalName == "UGL::TextureReadbackDescriptor" ||
-            canonicalName == "UGL::Task" || canonicalName == "UGL::Execution" || canonicalName == "UGL::ExecutionStatus")
+        if (containsName(canonicalName, kCoreDirectNames))
         {
-            result = "GVM::Core::" + canonicalName.substr(5);
+            return "GVM::Core::" + canonicalName.substr(5);
         }
-        else if (canonicalName == "UGL::Device")
+        if (containsName(canonicalName, kRhiDirectNames) || canonicalName.starts_with("UGL::TextureFormat::"))
         {
-            result = "GVM::Core::DeviceProxy";
+            return "GVM::RHI::" + canonicalName.substr(5);
         }
-        else if (canonicalName == "UGL::DeviceImpl")
+        for (const auto &entry : kExactMappings)
         {
-            result = "GVM::RHI::DeviceImpl";
-        }
-        else if (canonicalName == "UGL::Swapchain")
-        {
-            result = "GVM::RHI::Swapchain";
-        }
-        else if (canonicalName == "UGL::RenderClass" || canonicalName == "UGL::ComputeClass")
-        {
-            result = "eastl::intrusive_ptr";
-        }
-        else if (canonicalName == "UGL::SwapchainQueryResult")
-        {
-            result = "GVM::RHI::SwapchainQueryResult";
-        }
-        else if (canonicalName == "UGL::SwapchainNextTextureQueryStatus")
-        {
-            result = "GVM::RHI::SwapchainNextTextureQueryStatus";
-        }
-        else if (canonicalName == "UGL::RenderToSwapchainDescriptor")
-        {
-            result = "GVM::RHI::RenderToSwapchainDescriptor";
-        }
-        else if (canonicalName == "UGL::GpuTimestampFrameProfiler")
-        {
-            result = "GVM::RHI::GpuTimestampFrameProfiler";
-        }
-        else if (canonicalName == "UGL::GpuTimestampFrameProfiler::Scope")
-        {
-            result = "GVM::RHI::GpuTimestampFrameProfiler::Scope";
-        }
-        else if (canonicalName == "UGL::GpuPassCounterFrameProfiler")
-        {
-            result = "GVM::RHI::GpuPassCounterFrameProfiler";
-        }
-        else if (canonicalName == "UGL::GpuPassCounterFrameProfiler::Scope")
-        {
-            result = "GVM::RHI::GpuPassCounterFrameProfiler::Scope";
-        }
-        else if (canonicalName == "UGL::PassCounterQuerySupport")
-        {
-            result = "GVM::RHI::PassCounterQuerySupport";
-        }
-        else if (canonicalName == "UGL::PassCounterStageUtilizationRawResult")
-        {
-            result = "GVM::RHI::PassCounterStageUtilizationRawResult";
-        }
-        else if (canonicalName == "UGL::PassCounterStatisticRawResult")
-        {
-            result = "GVM::RHI::PassCounterStatisticRawResult";
-        }
-        else if (canonicalName == "UGL::PassCounterRangeResult")
-        {
-            result = "GVM::RHI::PassCounterRangeResult";
-        }
-        else if (canonicalName == "UGL::LoadOp")
-        {
-            result = "GVM::RHI::LoadOp";
-        }
-        else if (canonicalName == "UGL::StoreOp")
-        {
-            result = "GVM::RHI::StoreOp";
-        }
-        else if (canonicalName == "UGL::StructuredBuffer" || canonicalName == "UGL::RWStructuredBuffer" || canonicalName == "UGL::UniformBuffer")
-        {
-            result = "GVM::RHI::BufferRange";
-        }
-        else if (canonicalName == "UGL::StorageBuffer")
-        {
-            throw std::runtime_error("UGL::StorageBuffer<T> has been removed. Use UGL::StructuredBuffer<T> for read-only bindings or UGL::RWStructuredBuffer<T> for read-write bindings.");
-        }
-        else if (canonicalName == "UGL::Texture2D" || canonicalName == "UGL::RWTexture2D" || canonicalName == "UGL::Texture2DArray" || canonicalName == "UGL::RWTexture2DArray" || canonicalName == "UGL::Texture3D" || canonicalName == "UGL::RWTexture3D")
-        {
-            result = mArgumentResources ? "GVM::RHI::TextureView" : "GVM::RHI::Texture";
-        }
-        else if (canonicalName == "UGL::ColorAttachment")
-        {
-            result = "GVM::Core::ColorAttachment";
-        }
-        else if (canonicalName == "UGL::DepthStencilAttachment")
-        {
-            result = "GVM::Core::DepthStencilAttachment";
-        }
-        else if (canonicalName == "UGL::PixelLocalColorAttachment")
-        {
-            result = "GVM::Core::PixelLocalColorAttachment";
-        }
-        else if (canonicalName == "UGL::PixelLocalDepthAttachment")
-        {
-            result = "GVM::Core::PixelLocalDepthAttachment";
-        }
-        else if (canonicalName == "UGL::PixelLocalPassTaskDescriptor")
-        {
-            result = "GVM::Core::PixelLocalPassTaskDescriptor";
-        }
-        else if (canonicalName == "UGL::PixelLocalNextPassDescriptor")
-        {
-            result = "GVM::Core::PixelLocalNextPassDescriptor";
-        }
-        else if (canonicalName == "UGL::PixelLocalAccess")
-        {
-            result = "GVM::Core::PixelLocalAccess";
-        }
-        else if (canonicalName == "UGL::PixelLocalStorage")
-        {
-            result = "GVM::Core::PixelLocalStorage";
-        }
-        else if (canonicalName == "UGL::PixelLocalLoad")
-        {
-            result = "GVM::Core::PixelLocalLoad";
-        }
-        else if (canonicalName == "UGL::PixelLocalStore")
-        {
-            result = "GVM::Core::PixelLocalStore";
-        }
-        else if (canonicalName == "UGL::Buffer")
-        {
-            result = "GVM::RHI::Buffer";
-        }
-        else if (canonicalName == "UGL::BufferRange")
-        {
-            result = "GVM::RHI::BufferRange";
-        }
-        else if (canonicalName == "UGL::Texture")
-        {
-            result = "GVM::RHI::Texture";
-        }
-        else if (canonicalName == "UGL::TextureView")
-        {
-            result = "GVM::RHI::TextureView";
-        }
-        else if (canonicalName == "UGL::Sampler")
-        {
-            result = "GVM::RHI::Sampler";
-        }
-        else if (canonicalName == "UGL::BindGroup")
-        {
-            result = "eastl::intrusive_ptr";
-        }
-        else if (canonicalName == "UGL::AddressMode")
-        {
-            result = "GVM::RHI::AddressMode";
-        }
-        else if (canonicalName == "UGL::FilterMode")
-        {
-            result = "GVM::RHI::FilterMode";
-        }
-        else if (canonicalName == "UGL::MipmapFilterMode")
-        {
-            result = "GVM::RHI::MipmapFilterMode";
-        }
-        else if (canonicalName == "UGL::CompareFunction")
-        {
-            result = "GVM::RHI::CompareFunction";
-        }
-        else if (canonicalName == "UGL::SamplerDescriptor")
-        {
-            result = "GVM::RHI::SamplerDescriptor";
-        }
-        else if (canonicalName.starts_with("UGL::Matrix") && templateArgs.size() == 3)
-        {
-            if (templateArgs.at(0) == "GVM::Core::Math::ShaderHalf")
+            if (canonicalName == entry.uglName)
             {
-                result = "glm::mat<" + templateArgs.at(1) + ", " + templateArgs.at(2) + ", GVM::Core::Math::ShaderHalf, glm::packed_highp>";
-            }
-            else
-            {
-                result = templateArgs.at(0) + templateArgs.at(1) + "x" + templateArgs.at(2);
+                return std::string(entry.cppName);
             }
         }
-        else if (canonicalName == "UGL::RenderSet")
+        if (containsName(canonicalName, kShaderTextureNames))
         {
-            result = "eastl::intrusive_ptr";
+            return mViewHandles ? "GVM::RHI::TextureView" : "GVM::RHI::Texture";
         }
-        else if (canonicalName == "UGL::BufferComponent")
+        if (canonicalName.starts_with("UGL::Matrix") && templateArgs.size() == 3)
         {
-            result = "eastl::intrusive_ptr<GVM::Core::BufferComponent>";
-        }
-        else if (canonicalName == "UGL::TextureComponent")
-        {
-            result = "eastl::intrusive_ptr<GVM::Core::TextureComponent>";
-        }
-        /* else if (canonicalName == "UGL::Texture2DArray" || canonicalName == "UGL::RWTexture2DArray")
-        {
-            result = "eastl::array<" + templateArgs[1] + ">";
-        } */
-        else if (canonicalName == "_Bool")
-        {
-            result = "bool";
-        }
-        else if (canonicalName == ("UGL::UObject"))
-        {
-            result = "GVM::Core::UObject";
-        }
-        else if (canonicalName == "UGL::SPTR")
-        {
-            result = "GVM::Core::SPTR";
-        }
-        else if (canonicalName == "UGL::TextureViewDescriptor")
-        {
-            result = "GVM::RHI::TextureViewDescriptor";
-        }
-        else if (canonicalName == "UGL::Queue")
-        {
-            result = "GVM::Core::QueueProxy";
-        }
-        else if (canonicalName == "UGL::GpuReadback")
-        {
-            result = "GVM::Core::GpuReadback<" + (templateArgs.empty() ? std::string("uint8_t") : templateArgs.front()) + ">";
-        }
-        else if (canonicalName == "UGL::Atomic")
-        {
-            result = templateArgs.front();
-        }
-        else if (canonicalName == "UGL::CullMode")
-        {
-            result = "GVM::RHI::CullMode";
-        }
-        else if (canonicalName == "UGL::PrimitiveTopology")
-        {
-            result = "GVM::RHI::PrimitiveTopology";
-        }
-        else if (canonicalName == "UGL::IndexFormat")
-        {
-            result = "GVM::RHI::IndexFormat";
-        }
-        else if (canonicalName == "UGL::BlendFactor")
-        {
-            result = "GVM::RHI::BlendFactor";
-        }
-        else if (canonicalName == "UGL::BlendOperation")
-        {
-            result = "GVM::RHI::BlendOperation";
-        }
-        else if (canonicalName == "UGL::BlendComponent")
-        {
-            result = "GVM::RHI::BlendComponent";
-        }
-        else if (canonicalName == "UGL::BlendState")
-        {
-            result = "GVM::RHI::BlendState";
-        }
-        else if (canonicalName == "UGL::RenderPipelineDescriptor")
-        {
-            result = "GVM::RHI::RenderPipelineDescriptor";
-        }
-        else if (canonicalName == "UGL::RenderPassTaskDescriptor" || canonicalName == "UGL::ComputePassTaskDescriptor" || canonicalName == "UGL::BlitPassTaskDescriptor")
-        {
-            result = "GVM::Core::" + canonicalName.substr(5);
-        }
-        else if (canonicalName.starts_with("UGL::TextureFormat::"))
-        {
-            result = "GVM::RHI::" + canonicalName.substr(5);
-        }
-        else if (canonicalName.starts_with("UGL::half") || canonicalName.starts_with("UGL::float") || canonicalName.starts_with("UGL::double") || canonicalName.starts_with("UGL::uint") || canonicalName.starts_with("UGL::int"))
-        {
-            if (canonicalName.starts_with("UGL::half"))
+            if (templateArgs[0] == "GVM::Core::Math::ShaderHalf")
             {
-                const std::string dimensions = canonicalName.substr(9);
-                if (dimensions.empty() || dimensions == "1" || dimensions == "_t")
-                {
-                    result = "GVM::Core::Math::ShaderHalf";
-                }
-                else if (dimensions.size() == 1 && dimensions[0] >= '2' && dimensions[0] <= '4')
-                {
-                    result = "glm::vec<" + dimensions + ", GVM::Core::Math::ShaderHalf, glm::packed_highp>";
-                }
-                else if (dimensions.size() == 3 && dimensions[1] == 'x')
-                {
-                    result = "glm::mat<" + dimensions.substr(0, 1) + ", " + dimensions.substr(2, 1) + ", GVM::Core::Math::ShaderHalf, glm::packed_highp>";
-                }
-                else
-                {
-                    throw std::runtime_error("Unsupported host half type: " + canonicalName);
-                }
+                return "glm::mat<" + templateArgs[1] + ", " + templateArgs[2] + ", GVM::Core::Math::ShaderHalf, glm::packed_highp>";
             }
-            else
+            return templateArgs[0] + templateArgs[1] + "x" + templateArgs[2];
+        }
+        if (canonicalName == "UGL::GpuReadback")
+        {
+            return "GVM::Core::GpuReadback<" + (templateArgs.empty() ? std::string("uint8_t") : templateArgs.front()) + ">";
+        }
+        if (canonicalName == "UGL::Atomic")
+        {
+            return templateArgs.empty() ? canonicalName : templateArgs.front();
+        }
+        if (canonicalName.starts_with("UGL::half"))
+        {
+            const std::string dimensions = canonicalName.substr(9);
+            if (dimensions.empty() || dimensions == "1" || dimensions == "_t")
             {
-                result = canonicalName.substr(5);
+                return "GVM::Core::Math::ShaderHalf";
             }
+            if (dimensions.size() == 1 && dimensions[0] >= '2' && dimensions[0] <= '4')
+            {
+                return "glm::vec<" + dimensions + ", GVM::Core::Math::ShaderHalf, glm::packed_highp>";
+            }
+            if (dimensions.size() == 3 && dimensions[1] == 'x')
+            {
+                return "glm::mat<" + dimensions.substr(0, 1) + ", " + dimensions.substr(2, 1) + ", GVM::Core::Math::ShaderHalf, glm::packed_highp>";
+            }
+            return canonicalName;
+        }
+        if (canonicalName.starts_with("UGL::float") || canonicalName.starts_with("UGL::double") ||
+            canonicalName.starts_with("UGL::uint") || canonicalName.starts_with("UGL::int"))
+        {
+            return canonicalName.substr(5);
         }
 
-
-        return result;
+        return canonicalName;
     }
 
     bool CPPTypeConvertor::checkShouldIgnoreTemplateParams(const std::string &canonicalName) const
     {
-        if (canonicalName == "UGL::StructuredBuffer" || canonicalName == "UGL::RWStructuredBuffer" || canonicalName == "UGL::UniformBuffer" || canonicalName == "UGL::StorageBuffer")
-        {
-            return true;
-        }
-        else if (canonicalName == "UGL::Buffer")
-        {
-            return true;
-        }
-        else if (canonicalName == "UGL::Texture")
-        {
-            return true;
-        }
-        else if (canonicalName == "UGL::TextureView")
-        {
-            return true;
-        }
-        else if (canonicalName == "UGL::BufferRange")
-        {
-            return true;
-        }
-        else if (canonicalName == "UGL::Texture2D" || canonicalName == "UGL::RWTexture2D")
-        {
-            return true;
-        }
-        else if (canonicalName == "UGL::ColorAttachment")
-        {
-            return true;
-        }
-        else if (canonicalName == "UGL::DepthStencilAttachment")
-        {
-            return true;
-        }
-        else if (canonicalName == "UGL::PixelLocalColorAttachment")
-        {
-            return true;
-        }
-        else if (canonicalName == "UGL::PixelLocalDepthAttachment")
-        {
-            return true;
-        }
-        else if (canonicalName == "UGL::BufferComponent")
-        {
-            return true;
-        }
-        else if (canonicalName == "UGL::TextureComponent")
-        {
-            return true;
-        }
-        else if (canonicalName == "UGL::Texture2DArray" || canonicalName == "UGL::RWTexture2DArray")
-        {
-            return true;
-        }
-        else if (canonicalName == "UGL::Texture3D" || canonicalName == "UGL::RWTexture3D")
-        {
-            return true;
-        }
-        else if (canonicalName.starts_with("UGL::Matrix"))
-        {
-            return true;
-        }
-        else if (canonicalName == "UGL::Atomic")
-        {
-            return true;
-        }
-        return false;
+        return canonicalName.starts_with("UGL::Matrix") || containsName(canonicalName, kIgnoreTemplateParamNames);
     }
 
     bool CPPTypeConvertor::checkShouldIgnoreUsingDecl(const std::string &canonicalName) const
     {
-        if (canonicalName.starts_with("UGL::TextureFormat::"))
-        {
-            return true;
-        }
-
-        return false;
+        return canonicalName.starts_with("UGL::TextureFormat::");
     }
 
-
+    std::optional<std::string> resolveHostVertexFormatExpr(const std::string &canonicalName, std::string &errorOut)
+    {
+        std::string normalized = canonicalName;
+        if (normalized == "unsigned int")
+        {
+            normalized = "UGL::uint";
+        }
+        else if (!normalized.starts_with("UGL::"))
+        {
+            normalized = "UGL::" + normalized;
+        }
+        if (normalized.size() > 5u && normalized.back() == '1')
+        {
+            normalized.pop_back();
+        }
+        static constexpr std::array<ExactTypeMapping, 14> kVertexFormats = {{
+            {"UGL::half2", "GVM::RHI::VertexFormat::Float16x2"},
+            {"UGL::half4", "GVM::RHI::VertexFormat::Float16x4"},
+            {"UGL::float", "GVM::RHI::VertexFormat::Float32"},
+            {"UGL::float2", "GVM::RHI::VertexFormat::Float32x2"},
+            {"UGL::float3", "GVM::RHI::VertexFormat::Float32x3"},
+            {"UGL::float4", "GVM::RHI::VertexFormat::Float32x4"},
+            {"UGL::int", "GVM::RHI::VertexFormat::Sint32"},
+            {"UGL::int2", "GVM::RHI::VertexFormat::Sint32x2"},
+            {"UGL::int3", "GVM::RHI::VertexFormat::Sint32x3"},
+            {"UGL::int4", "GVM::RHI::VertexFormat::Sint32x4"},
+            {"UGL::uint", "GVM::RHI::VertexFormat::Uint32"},
+            {"UGL::uint2", "GVM::RHI::VertexFormat::Uint32x2"},
+            {"UGL::uint3", "GVM::RHI::VertexFormat::Uint32x3"},
+            {"UGL::uint4", "GVM::RHI::VertexFormat::Uint32x4"},
+        }};
+        for (const auto &entry : kVertexFormats)
+        {
+            if (normalized == entry.uglName)
+            {
+                return std::string(entry.cppName);
+            }
+        }
+        if (normalized == "UGL::half" || normalized == "UGL::half3")
+        {
+            errorOut = "Unsupported vertex format type: " + canonicalName + " (GVM::RHI::VertexFormat does not provide a 16-bit scalar/x3 vertex format)";
+        }
+        else
+        {
+            errorOut = "Unsupported vertex format type: " + canonicalName;
+        }
+        return std::nullopt;
+    }
 } // namespace UGLC::CodeGen::CPP

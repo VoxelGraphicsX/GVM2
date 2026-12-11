@@ -33,11 +33,11 @@ namespace
         return GVM::Tests::readTextFile(GVM::Tests::requireEnvPath("GVM_TEST_DSL_GENERATED_DIR") / relativePath);
     }
 
-    /** Returns true when the generated host header keeps the experimental HLSL payload empty. */
+    /** Returns true when the generated host header omits legacy HLSL payloads. */
     bool generatedHeaderHasEmptyHLSLPayload()
     {
         const std::string generatedHeader = readGeneratedDebugArtifact("generate_result.hpp");
-        return generatedHeader.find("eastl::string{},") != std::string::npos;
+        return generatedHeader.find("hlslSource") == std::string::npos;
     }
 
     /** Owns a headless device for WVM-inspired UGLIR regression tests. */
@@ -284,9 +284,9 @@ namespace
         EXPECT_EQ(output[121], 4u);
 
 
-        device->freeBuffer(outputBuffer);
-        device->freeBuffer(valuesBBuffer);
-        device->freeBuffer(valuesABuffer);
+        outputBuffer.reset();
+        valuesBBuffer.reset();
+        valuesABuffer.reset();
     }
 
     TEST_F(RhiUGLIRWVMRegressionTest, PreservesBooleanAggregateFields)
@@ -319,8 +319,8 @@ namespace
         EXPECT_EQ(output[1], 1u);
         EXPECT_EQ(output[2], 1u);
         EXPECT_EQ(output[3], 0u);
-        device->freeBuffer(outputBuffer);
-        device->freeBuffer(inputBuffer);
+        outputBuffer.reset();
+        inputBuffer.reset();
     }
 
     TEST_F(RhiUGLIRWVMRegressionTest, RendersExplicitTextureSamplingAndDerivatives)
@@ -431,8 +431,8 @@ namespace
         EXPECT_TRUE(hasNonBlackPixel);
         EXPECT_TRUE(hasDifferentColor);
 
-        device->freeTexture(renderTarget);
-        device->freeTexture(sourceTexture);
-        device->freeSampler(sampler);
+        renderTarget.reset();
+        sourceTexture.reset();
+        sampler.reset();
     }
 } // namespace

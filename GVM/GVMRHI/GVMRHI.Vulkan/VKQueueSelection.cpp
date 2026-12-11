@@ -1,16 +1,13 @@
 #include "VKQueueSelection.hpp"
 #include <EASTL/vector.h>
-#include <stdexcept>
 
 namespace GVM::RHI::Vulkan
 {
     eastl::array<VKQueueSelection, MaxDeviceQueues> selectDeviceQueues(
         eastl::span<const vk::QueueFamilyProperties> families, uint32_t graphicsFamily)
     {
-        if (graphicsFamily >= families.size() || families[graphicsFamily].queueCount == 0)
-        {
-            throw std::invalid_argument("Device queue selection requires an available graphics queue family.");
-        }
+        GVM_REQUIRE(graphicsFamily < families.size() && families[graphicsFamily].queueCount != 0u,
+            "Device queue selection requires an available graphics queue family.");
         eastl::array<VKQueueSelection, MaxDeviceQueues> selections{};
         eastl::vector<uint32_t> used(families.size(), 0);
         selections[0] = {graphicsFamily, used[graphicsFamily]++};

@@ -1,16 +1,62 @@
 #include "TaskExecutionState.hpp"
 #include "TaskRuntimeState.hpp"
 #include "GpuGraphExecution.hpp"
-#include "GraphResourceAllocation.hpp"
 #include "../Public/RenderNode.hpp"
 
 #include <EASTL/algorithm.h>
-#include <chrono>
-#include <limits>
-#include <stdexcept>
+#include <GVMRHI/GVMAssert.hpp>
 
 namespace GVM::Core::Private
 {
+    namespace
+    {
+        /// Bounds the stack-allocated batch of ready CPU tasks claimed per dispatch loop iteration (retained tuning baseline).
+        constexpr size_t kDispatchBatchLimit = 32u;
+
+        bool isFragmentOpaque(const RenderNodeFragment &fragment) noexcept
+        {
+            for (const auto &pass : fragment.passes)
+            {
+                if (!pass.resources.complete)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void eraseCoveredAccesses(eastl::vector<PassResourceAccess> &list, const PassResourceAccess &cover)
+        {
+            list.erase(
+                eastl::remove_if(list.begin(), list.end(), [&cover](const PassResourceAccess &item)
+                {
+                    return cover.coversRange(item);
+                }),
+                list.end());
+        }
+
+        /** Releases the heap allocation backing container by swapping it with an empty instance. */
+        template <class Container>
+        void releaseContainerMemory(Container &container) noexcept
+        {
+            Container().swap(container);
+        }
+
+        /** Erases the first element in container whose member field matches targetId. */
+        template <class Container, class MemberPtr>
+        void eraseFirstById(Container &container, MemberPtr idMember, uint64_t targetId) noexcept
+        {
+            for (auto it = container.begin(); it != container.end(); ++it)
+            {
+                if ((*it).*idMember == targetId)
+                {
+                    container.erase(it);
+                    return;
+                }
+            }
+        }
+    }
+
     TaskExecutionState::TaskExecutionState(eastl::shared_ptr<TaskRuntimeState> runtime)
         : mRuntime(eastl::move(runtime)), mBudget(eastl::make_shared<ExecutionBudget>()), mOwnsRuntimeAdmission(true)
     {
@@ -39,21 +85,14 @@ namespace GVM::Core::Private
             std::lock_guard lock(mMutex);
             mInFlight = 1;
         }
-        try
+        ExecutorTask task([self = shared_from_this(), builder = eastl::move(builder)]() mutable
         {
-            ExecutorTask task([self = shared_from_this(), builder = eastl::move(builder)]() mutable
-            {
-                self->prepare(eastl::move(builder));
-            });
-            const auto accepted = mRuntime->schedule(eastl::move(task));
-            if (accepted != ScheduleResult::Accepted)
-            {
-                scheduleFailed(Preparation, accepted);
-            }
-        }
-        catch (...)
+            self->prepare(eastl::move(builder));
+        });
+        const auto accepted = mRuntime->schedule(eastl::move(task));
+        if (accepted != ScheduleResult::Accepted)
         {
-            finish(Preparation, {}, std::current_exception());
+            scheduleFailed(Preparation, accepted);
         }
     }
 
@@ -74,35 +113,8 @@ namespace GVM::Core::Private
 
     eastl::string TaskExecutionState::error() const
     {
-        std::exception_ptr failure;
-        const char *diagnostic;
-        {
-            std::lock_guard lock(mMutex);
-            failure = mFailure;
-            diagnostic = mDiagnostic;
-        }
-        if (failure)
-        {
-            try
-            {
-                std::rethrow_exception(failure);
-            }
-            catch (const std::exception &error)
-            {
-                const char *message = error.what();
-                size_t length = 0;
-                while (length < 4096 && message[length] != '\0')
-                {
-                    ++length;
-                }
-                return eastl::string(message, length);
-            }
-            catch (...)
-            {
-                return "Task raised a non-standard exception.";
-            }
-        }
-        return diagnostic;
+        std::lock_guard lock(mMutex);
+        return mDiagnostic;
     }
 
     bool TaskExecutionState::wait(uint64_t timeoutNanoseconds) const
@@ -118,6 +130,40 @@ namespace GVM::Core::Private
             return static_cast<const TaskExecutionState *>(ctx)->mTerminalPublished;
         };
         return runtime->waitCondition(lock, mCompleted, timeoutNanoseconds, completed, this);
+    }
+
+    void TaskExecutionState::collectActiveHandlesLocked(
+        eastl::vector<eastl::shared_ptr<GpuGraphExecution>> &outGpus,
+        eastl::vector<eastl::shared_ptr<TaskExecutionState>> &outChildren) const
+    {
+        for (const auto &group : mActiveGpuLaunchGroups)
+        {
+            if (group.execution)
+            {
+                outGpus.push_back(group.execution);
+            }
+        }
+        for (const auto &child : mActiveChildExecutions)
+        {
+            if (child.execution)
+            {
+                outChildren.push_back(child.execution);
+            }
+        }
+    }
+
+    void TaskExecutionState::cancelActiveHandles(
+        const eastl::vector<eastl::shared_ptr<GpuGraphExecution>> &gpus,
+        eastl::vector<eastl::shared_ptr<TaskExecutionState>> children) noexcept
+    {
+        for (const auto &gpu : gpus)
+        {
+            gpu->cancel();
+        }
+        if (!children.empty())
+        {
+            cancelSubgraphTrees(eastl::move(children));
+        }
     }
 
     void TaskExecutionState::cancelSingleNode(
@@ -136,20 +182,7 @@ namespace GVM::Core::Private
             mStopStatus = ExecutionStatus::Cancelled;
             mDiagnostic = "Task execution was cancelled.";
         }
-        for (const auto &group : mActiveGpuLaunchGroups)
-        {
-            if (group.execution)
-            {
-                outGpus.push_back(group.execution);
-            }
-        }
-        for (const auto &child : mActiveChildExecutions)
-        {
-            if (child.execution)
-            {
-                outChildren.push_back(child.execution);
-            }
-        }
+        collectActiveHandlesLocked(outGpus, outChildren);
         outTerminal = finishLocked();
     }
 
@@ -188,116 +221,35 @@ namespace GVM::Core::Private
         eastl::vector<eastl::shared_ptr<GpuGraphExecution>> activeGpus;
         eastl::vector<eastl::shared_ptr<TaskExecutionState>> activeChildren;
         cancelSingleNode(activeGpus, activeChildren, terminal);
-        for (const auto &gpu : activeGpus)
-        {
-            gpu->cancel();
-        }
-        if (!activeChildren.empty())
-        {
-            cancelSubgraphTrees(eastl::move(activeChildren));
-        }
+        cancelActiveHandles(activeGpus, eastl::move(activeChildren));
         if (terminal)
         {
             notifyTerminal();
         }
     }
 
-    eastl::any *TaskExecutionState::beginResultClaim(bool &outSingleTransfer) const
-    {
-        mMutex.lock();
-        bool locked = true;
-        try
-        {
-            if (!mTerminalPublished)
-            {
-                throw std::logic_error("Execution::get requires a terminal successful execution.");
-            }
-            if (mFailure)
-            {
-                const auto failure = mFailure;
-                locked = false;
-                mMutex.unlock();
-                std::rethrow_exception(failure);
-            }
-            if (mStatus != ExecutionStatus::Succeeded)
-            {
-                throw std::runtime_error(mDiagnostic);
-            }
-            if (mHasExportedResources && mExportedResourcesClaimed)
-            {
-                throw std::logic_error("Exported GPU allocations have already been claimed from this Execution.");
-            }
-            outSingleTransfer = mHasExportedResources;
-            return &mFinalResult;
-        }
-        catch (...)
-        {
-            if (locked)
-            {
-                mMutex.unlock();
-            }
-            throw;
-        }
-    }
-
-    void TaskExecutionState::endResultClaim(bool commitSingleTransfer, bool movedFrom) const noexcept
-    {
-        if (mHasExportedResources)
-        {
-            if (commitSingleTransfer)
-            {
-                mExportedResourcesClaimed = true;
-                for (const auto &allocation : mAllocations)
-                {
-                    allocation->releaseOwnership();
-                }
-                mAllocations.clear();
-            }
-            else if (movedFrom)
-            {
-                mExportedResourcesClaimed = true;
-            }
-        }
-        mMutex.unlock();
-    }
-
     eastl::any TaskExecutionState::result() const
     {
-        bool singleTransfer = false;
-        eastl::any *stored = beginResultClaim(singleTransfer);
-        try
-        {
-            eastl::any copy = singleTransfer ? eastl::move(*stored) : *stored;
-            endResultClaim(true, singleTransfer);
-            return copy;
-        }
-        catch (...)
-        {
-            endResultClaim(false, singleTransfer);
-            throw;
-        }
+        std::lock_guard lock(mMutex);
+        GVM_REQUIRE(mTerminalPublished && mStatus == ExecutionStatus::Succeeded,
+            (mDiagnostic != nullptr && mDiagnostic[0] != '\0')
+                ? mDiagnostic
+                : "Execution::get requires a terminal successful execution.");
+        return mFinalResult;
     }
 
     void TaskExecutionState::initializePlan(const TaskGraphOutput &output)
     {
-        if (!output.definition)
-        {
-            throw std::invalid_argument("Graph entry returned an unbound Task.");
-        }
+        GVM_REQUIRE(static_cast<bool>(output.definition), "Graph entry returned an unbound Task.");
         const uint32_t maxTasks = mRuntime->maximumTasks();
         auto tasks = output.definition->snapshot(maxTasks);
-        if (tasks.empty() || output.index >= tasks.size())
-        {
-            throw std::invalid_argument("Graph entry returned an invalid producer index.");
-        }
+        GVM_REQUIRE(!tasks.empty() && output.index < tasks.size(), "Graph entry returned an invalid producer index.");
         const uint32_t addCount = static_cast<uint32_t>(tasks.size());
         uint32_t currentTasks = mBudget->taskCount.load(std::memory_order_relaxed);
         for (;;)
         {
-            if (addCount > maxTasks || currentTasks > maxTasks - addCount)
-            {
-                throw std::length_error("TaskGraph exceeds the runtime task budget.");
-            }
+            GVM_REQUIRE(addCount <= maxTasks && currentTasks <= maxTasks - addCount,
+                "TaskGraph exceeds the runtime task budget.");
             if (mBudget->taskCount.compare_exchange_weak(
                     currentTasks, currentTasks + addCount, std::memory_order_relaxed))
             {
@@ -314,13 +266,8 @@ namespace GVM::Core::Private
         eastl::vector<eastl::function<eastl::any()>> resolvers(tasks.size());
         eastl::vector<bool> gpuValuesReady(tasks.size(), false);
         uint32_t readyGpuBuilds = 0;
-        bool hasGpuNodes = false;
         for (uint32_t index = 0; index < tasks.size(); ++index)
         {
-            if (tasks[index].buildsSubgraph)
-            {
-                hasGpuNodes = true;
-            }
             pending[index] = static_cast<uint32_t>(tasks[index].predecessors.size());
             if (pending[index] == 0)
             {
@@ -336,36 +283,11 @@ namespace GVM::Core::Private
             }
         }
 
-        constexpr size_t kMaxBitsetReachabilityTasks = 8192u;
-        size_t reachabilityWords = 0;
-        eastl::vector<uint64_t> descendantBits;
-        if (hasGpuNodes && tasks.size() <= kMaxBitsetReachabilityTasks)
-        {
-            reachabilityWords = (tasks.size() + 63u) / 64u;
-            descendantBits.assign(tasks.size() * reachabilityWords, 0ull);
-            for (size_t rev = tasks.size(); rev > 0; --rev)
-            {
-                const size_t node = rev - 1u;
-                uint64_t *dstRow = descendantBits.data() + node * reachabilityWords;
-                for (uint32_t succ : successors[node])
-                {
-                    dstRow[succ >> 6u] |= (1ull << (succ & 63u));
-                    const uint64_t *succRow = descendantBits.data() + static_cast<size_t>(succ) * reachabilityWords;
-                    for (size_t w = 0; w < reachabilityWords; ++w)
-                    {
-                        dstRow[w] |= succRow[w];
-                    }
-                }
-            }
-        }
-
         {
             std::lock_guard lock(mMutex);
             mStatus = ExecutionStatus::Running;
             mTasks = eastl::move(tasks);
             mSuccessors = eastl::move(successors);
-            mDescendantBits = eastl::move(descendantBits);
-            mReachabilityWords = reachabilityWords;
             mPending = eastl::move(pending);
             mReady = eastl::move(ready);
             mResults = eastl::move(results);
@@ -373,7 +295,6 @@ namespace GVM::Core::Private
             mGpuValuesReady = eastl::move(gpuValuesReady);
             mOutput = output.index;
             mResolveOutput = output.resolve;
-            mOutputResources = output.resources;
             mReadyGpuBuilds = readyGpuBuilds;
             mRemaining = static_cast<uint32_t>(mTasks.size());
             mPrepared = true;
@@ -403,14 +324,6 @@ namespace GVM::Core::Private
     {
         if (!mQueuedInCpuSlotWaiters)
         {
-            if (mBudget->cpuSlotWaiterHead >= 64u &&
-                mBudget->cpuSlotWaiterHead * 2u >= mBudget->cpuSlotWaiters.size())
-            {
-                mBudget->cpuSlotWaiters.erase(
-                    mBudget->cpuSlotWaiters.begin(),
-                    mBudget->cpuSlotWaiters.begin() + mBudget->cpuSlotWaiterHead);
-                mBudget->cpuSlotWaiterHead = 0u;
-            }
             mBudget->cpuSlotWaiters.push_back(shared_from_this());
             mQueuedInCpuSlotWaiters = true;
         }
@@ -441,7 +354,7 @@ namespace GVM::Core::Private
             eastl::shared_ptr<TaskExecutionState> nextState;
             {
                 std::lock_guard budgetLock(mBudget->coordinatorMutex);
-                while (mBudget->cpuSlotWaiterHead < mBudget->cpuSlotWaiters.size())
+                while (!mBudget->cpuSlotWaiters.empty())
                 {
                     if (mBudget->inFlightTasks.load(std::memory_order_seq_cst) >= maxInFlight)
                     {
@@ -451,7 +364,8 @@ namespace GVM::Core::Private
                             return;
                         }
                     }
-                    auto state = mBudget->cpuSlotWaiters[mBudget->cpuSlotWaiterHead++].lock();
+                    auto state = mBudget->cpuSlotWaiters.front().lock();
+                    mBudget->cpuSlotWaiters.pop_front();
                     if (state)
                     {
                         state->mQueuedInCpuSlotWaiters = false;
@@ -459,19 +373,14 @@ namespace GVM::Core::Private
                         break;
                     }
                 }
-                if (!nextState)
+                if (mBudget->cpuSlotWaiters.empty())
                 {
-                    mBudget->cpuSlotWaiters.clear();
-                    mBudget->cpuSlotWaiterHead = 0u;
-                    mBudget->hasCpuSlotWaiters.store(false, std::memory_order_seq_cst);
-                    return;
-                }
-                if (mBudget->cpuSlotWaiterHead >= mBudget->cpuSlotWaiters.size())
-                {
-                    mBudget->cpuSlotWaiters.clear();
-                    mBudget->cpuSlotWaiterHead = 0u;
                     mBudget->hasCpuSlotWaiters.store(false, std::memory_order_seq_cst);
                 }
+            }
+            if (!nextState)
+            {
+                return;
             }
             nextState->dispatchReady();
         }
@@ -518,14 +427,7 @@ namespace GVM::Core::Private
         bool shouldWake = false;
         {
             std::lock_guard budgetLock(mBudget->coordinatorMutex);
-            for (auto it = mBudget->activeGpuGroups.begin(); it != mBudget->activeGpuGroups.end(); ++it)
-            {
-                if (it->globalId == globalId)
-                {
-                    mBudget->activeGpuGroups.erase(it);
-                    break;
-                }
-            }
+            eraseFirstById(mBudget->activeGpuGroups, &SharedActiveGpuGroup::globalId, globalId);
             shouldWake = !mBudget->gpuHazardWaiters.empty();
         }
         if (shouldWake)
@@ -536,61 +438,7 @@ namespace GVM::Core::Private
 
     void TaskExecutionState::startChild() noexcept
     {
-        bool retriedPendingGpu = false;
-        for (;;)
-        {
-            dispatchReady();
-            bool retryDispatch = false;
-            bool terminal = false;
-            {
-                std::lock_guard lock(mMutex);
-                if (terminalLocked())
-                {
-                    return;
-                }
-                if (mInFlight == 0 && mActiveGpuLaunchGroups.empty() && mActiveChildExecutions.empty())
-                {
-                    if (mStopStatus == ExecutionStatus::Pending && mReadyCursor < mReady.size())
-                    {
-                        if (!mDispatching && mBudget->inFlightTasks.load(std::memory_order_acquire) < mRuntime->maximumInFlight())
-                        {
-                            retryDispatch = true;
-                        }
-                    }
-                    else if (mStopStatus == ExecutionStatus::Pending && !mPendingGpuFragments.empty())
-                    {
-                        bool sharedGpuActive = false;
-                        {
-                            std::lock_guard budgetLock(mBudget->coordinatorMutex);
-                            sharedGpuActive = !mBudget->activeGpuGroups.empty();
-                        }
-                        if (!sharedGpuActive && !mDispatching && !retriedPendingGpu)
-                        {
-                            retriedPendingGpu = true;
-                            retryDispatch = true;
-                        }
-                    }
-                    else if (mPendingGpuFragments.empty() && mBlockedTaskSubgraphs.empty())
-                    {
-                        if (mStopStatus == ExecutionStatus::Pending && mRemaining > 0)
-                        {
-                            mStopStatus = ExecutionStatus::Failed;
-                            mDiagnostic = "Nested TaskGraph failed to make progress.";
-                        }
-                        terminal = finishLocked();
-                    }
-                }
-            }
-            if (terminal)
-            {
-                notifyTerminal();
-                return;
-            }
-            if (!retryDispatch)
-            {
-                return;
-            }
-        }
+        dispatchReady();
     }
 
     void TaskExecutionState::applyChildCompletionStep(ChildCompletionStep &&step, bool &outTerminal) noexcept
@@ -599,69 +447,27 @@ namespace GVM::Core::Private
         eastl::vector<eastl::shared_ptr<TaskExecutionState>> failedChildren;
         {
             std::lock_guard lock(mMutex);
-            for (auto it = mActiveChildExecutions.begin(); it != mActiveChildExecutions.end(); ++it)
-            {
-                if (it->id == step.childId)
-                {
-                    mActiveChildExecutions.erase(it);
-                    break;
-                }
-            }
+            eraseFirstById(mActiveChildExecutions, &ActiveChildExecution::id, step.childId);
             if (step.status != ExecutionStatus::Succeeded)
             {
-                if (step.failure && !mFailure)
-                {
-                    mFailure = step.failure;
-                }
-                if (mStopStatus == ExecutionStatus::Pending)
-                {
-                    mStopStatus = (step.status == ExecutionStatus::Cancelled)
-                        ? ExecutionStatus::Cancelled
-                        : ExecutionStatus::Failed;
-                    if (step.diagnostic != nullptr && step.diagnostic[0] != '\0')
-                    {
-                        mDiagnostic = step.diagnostic;
-                    }
-                }
+                recordFailureLocked(
+                    step.status == ExecutionStatus::Cancelled
+                        ? step.status
+                        : ExecutionStatus::Failed,
+                    step.diagnostic);
             }
             if (mStopStatus != ExecutionStatus::Pending)
             {
-                for (const auto &group : mActiveGpuLaunchGroups)
-                {
-                    if (group.execution)
-                    {
-                        failedGpus.push_back(group.execution);
-                    }
-                }
-                for (const auto &child : mActiveChildExecutions)
-                {
-                    if (child.execution)
-                    {
-                        failedChildren.push_back(child.execution);
-                    }
-                }
+                collectActiveHandlesLocked(failedGpus, failedChildren);
             }
             --mRemaining;
             if (mStopStatus == ExecutionStatus::Pending)
             {
-                for (auto &allocation : step.exportedAllocations)
-                {
-                    mAllocations.push_back(eastl::move(allocation));
-                }
-                step.exportedAllocations.clear();
                 publishLocked(step.parentNodeIndex, eastl::move(step.finalResult));
             }
             outTerminal = finishLocked();
         }
-        step.exportedAllocations.clear();
-        for (const auto &gpu : failedGpus)
-        {
-            gpu->cancel();
-        }
-        if (!failedChildren.empty())
-        {
-            cancelSubgraphTrees(eastl::move(failedChildren));
-        }
+        cancelActiveHandles(failedGpus, eastl::move(failedChildren));
         if (!outTerminal)
         {
             dispatchReady();
@@ -670,27 +476,19 @@ namespace GVM::Core::Private
 
     void TaskExecutionState::prepare(eastl::function<TaskGraphOutput()> builder) noexcept
     {
-        std::exception_ptr failure;
-        try
+        bool proceed;
         {
-            bool proceed;
-            {
-                std::lock_guard lock(mMutex);
-                proceed = mStopStatus == ExecutionStatus::Pending;
-                mStatus = ExecutionStatus::Running;
-            }
-            if (proceed)
-            {
-                const auto output = builder();
-                initializePlan(output);
-            }
+            std::lock_guard lock(mMutex);
+            proceed = mStopStatus == ExecutionStatus::Pending;
+            mStatus = ExecutionStatus::Running;
         }
-        catch (...)
+        if (proceed)
         {
-            failure = std::current_exception();
+            const auto output = builder();
+            initializePlan(output);
         }
         builder = nullptr;
-        finish(Preparation, {}, failure);
+        finish(Preparation, {});
     }
 
     bool TaskExecutionState::LaunchGroupResourceSet::conflictsWith(const PassResourceAccess &access) const
@@ -741,125 +539,27 @@ namespace GVM::Core::Private
         }
         if (access.writes)
         {
-            size_t keptWrites = 0;
-            for (size_t i = 0; i < intervals.writes.size(); ++i)
-            {
-                if (!access.coversRange(intervals.writes[i]))
-                {
-                    if (keptWrites != i)
-                    {
-                        intervals.writes[keptWrites] = intervals.writes[i];
-                    }
-                    ++keptWrites;
-                }
-            }
-            intervals.writes.resize(keptWrites);
-
-            size_t keptReads = 0;
-            for (size_t i = 0; i < intervals.reads.size(); ++i)
-            {
-                if (!access.coversRange(intervals.reads[i]))
-                {
-                    if (keptReads != i)
-                    {
-                        intervals.reads[keptReads] = intervals.reads[i];
-                    }
-                    ++keptReads;
-                }
-            }
-            intervals.reads.resize(keptReads);
+            eraseCoveredAccesses(intervals.writes, access);
+            eraseCoveredAccesses(intervals.reads, access);
             intervals.writes.push_back(access);
-        }
-        else
-        {
-            for (const auto &priorRead : intervals.reads)
-            {
-                if (priorRead.coversRange(access))
-                {
-                    return;
-                }
-            }
-            size_t keptReads = 0;
-            for (size_t i = 0; i < intervals.reads.size(); ++i)
-            {
-                if (!access.coversRange(intervals.reads[i]))
-                {
-                    if (keptReads != i)
-                    {
-                        intervals.reads[keptReads] = intervals.reads[i];
-                    }
-                    ++keptReads;
-                }
-            }
-            intervals.reads.resize(keptReads);
-            intervals.reads.push_back(access);
-        }
-    }
-
-    bool TaskExecutionState::isStrictDescendantBitsetLocked(uint32_t sourceNode, uint32_t targetNode) const noexcept
-    {
-        if (sourceNode >= mTasks.size() || targetNode >= mTasks.size() || mReachabilityWords == 0)
-        {
-            return false;
-        }
-        const size_t wordOffset = static_cast<size_t>(sourceNode) * mReachabilityWords + (targetNode >> 6u);
-        return (mDescendantBits[wordOffset] & (1ull << (targetNode & 63u))) != 0ull;
-    }
-
-    void TaskExecutionState::mergeDescendantBitsetLocked(
-        uint32_t rootNode,
-        eastl::fixed_vector<uint64_t, 8, true> &targetBits) const noexcept
-    {
-        if (rootNode >= mTasks.size() || mReachabilityWords == 0)
-        {
             return;
         }
-        const uint64_t *srcRow = mDescendantBits.data() + static_cast<size_t>(rootNode) * mReachabilityWords;
-        for (size_t w = 0; w < mReachabilityWords; ++w)
+        for (const auto &priorRead : intervals.reads)
         {
-            targetBits[w] |= srcRow[w];
+            if (priorRead.coversRange(access))
+            {
+                return;
+            }
         }
+        eraseCoveredAccesses(intervals.reads, access);
+        intervals.reads.push_back(access);
     }
 
-    bool TaskExecutionState::hasUnfinishedGpuAncestorLocked(uint32_t nodeIndex) const
+    bool TaskExecutionState::hasActiveGpuDescendantLocked(uint32_t nodeIndex) const noexcept
     {
-        const bool useBitsets = mReachabilityWords > 0;
         for (const auto &active : mActiveGpuLaunchGroups)
         {
-            if (useBitsets)
-            {
-                const size_t wordIdx = nodeIndex >> 6u;
-                if (wordIdx < active.descendantBits.size() &&
-                    (active.descendantBits[wordIdx] & (1ull << (nodeIndex & 63u))) != 0ull)
-                {
-                    return true;
-                }
-            }
-            else if (nodeIndex < active.descendants.size() && active.descendants[nodeIndex])
-            {
-                return true;
-            }
-        }
-        if (mPendingGpuFragments.empty())
-        {
-            return false;
-        }
-        if (useBitsets)
-        {
-            for (const auto &entry : mPendingGpuFragments)
-            {
-                if (entry.nodeIndex == nodeIndex || isStrictDescendantBitsetLocked(entry.nodeIndex, nodeIndex))
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-        eastl::vector<bool> ancestors(mTasks.size(), false);
-        markAncestorsLocked(nodeIndex, ancestors);
-        for (const auto &entry : mPendingGpuFragments)
-        {
-            if (entry.nodeIndex < ancestors.size() && ancestors[entry.nodeIndex])
+            if (nodeIndex < active.descendants.size() && active.descendants[nodeIndex] != 0u)
             {
                 return true;
             }
@@ -867,43 +567,116 @@ namespace GVM::Core::Private
         return false;
     }
 
-    void TaskExecutionState::markDescendantsLocked(uint32_t rootNode, eastl::vector<bool> &visited) const
+    bool TaskExecutionState::hasUnfinishedGpuAncestorLocked(uint32_t nodeIndex) const
+    {
+        if (hasActiveGpuDescendantLocked(nodeIndex))
+        {
+            return true;
+        }
+        if (mPendingGpuFragments.empty())
+        {
+            return false;
+        }
+        eastl::vector<uint8_t> ancestors(mTasks.size(), 0u);
+        markGraphReachableLocked(nodeIndex, false, ancestors);
+        for (const auto &entry : mPendingGpuFragments)
+        {
+            if (entry.nodeIndex < ancestors.size() && ancestors[entry.nodeIndex] != 0u)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void TaskExecutionState::markGraphReachableLocked(uint32_t rootNode, bool forward, eastl::vector<uint8_t> &visited) const
     {
         eastl::vector<uint32_t> stack;
+        if (!forward)
+        {
+            if (visited[rootNode] != 0u)
+            {
+                return;
+            }
+            visited[rootNode] = 1u;
+        }
         stack.push_back(rootNode);
         while (!stack.empty())
         {
             const uint32_t current = stack.back();
             stack.pop_back();
-            for (uint32_t successor : mSuccessors[current])
+            const auto &neighbors = forward ? mSuccessors[current] : mTasks[current].predecessors;
+            for (uint32_t neighbor : neighbors)
             {
-                if (!visited[successor])
+                if (visited[neighbor] == 0u)
                 {
-                    visited[successor] = true;
-                    stack.push_back(successor);
+                    visited[neighbor] = 1u;
+                    stack.push_back(neighbor);
                 }
             }
         }
     }
 
-    void TaskExecutionState::markAncestorsLocked(uint32_t rootNode, eastl::vector<bool> &visited) const
+    void TaskExecutionState::recordFailureLocked(ExecutionStatus status, const char *diagnostic) noexcept
     {
-        eastl::vector<uint32_t> stack;
-        if (!visited[rootNode])
+        if (status != ExecutionStatus::Succeeded && mStopStatus == ExecutionStatus::Pending)
         {
-            visited[rootNode] = true;
-            stack.push_back(rootNode);
-        }
-        while (!stack.empty())
-        {
-            const uint32_t current = stack.back();
-            stack.pop_back();
-            for (uint32_t predecessor : mTasks[current].predecessors)
+            mStopStatus = status;
+            if (diagnostic != nullptr && diagnostic[0] != '\0')
             {
-                if (!visited[predecessor])
+                mDiagnostic = diagnostic;
+            }
+        }
+    }
+
+    void TaskExecutionState::completeOrDispatch(bool terminal) noexcept
+    {
+        if (terminal)
+        {
+            notifyTerminal();
+        }
+        else
+        {
+            dispatchReady();
+        }
+    }
+
+    void TaskExecutionState::propagateExternalWaitsLocked(
+        eastl::vector<RenderNodeFragment> &fragments,
+        const eastl::fixed_vector<uint32_t, 32, true> &nodeIndices) const
+    {
+        const size_t selectedCount = fragments.size();
+        if (selectedCount <= 1u)
+        {
+            return;
+        }
+        eastl::vector<uint8_t> descendants;
+        for (size_t a = 0; a < selectedCount; ++a)
+        {
+            const auto &srcWaits = fragments[a].externalWaits;
+            if (srcWaits.empty())
+            {
+                continue;
+            }
+            descendants.assign(mTasks.size(), 0u);
+            markGraphReachableLocked(nodeIndices[a], true, descendants);
+            for (size_t b = 0; b < selectedCount; ++b)
+            {
+                if (a == b || fragments[b].passes.empty() ||
+                    nodeIndices[b] >= descendants.size() || descendants[nodeIndices[b]] == 0u)
                 {
-                    visited[predecessor] = true;
-                    stack.push_back(predecessor);
+                    continue;
+                }
+                for (auto &dstPass : fragments[b].passes)
+                {
+                    for (const auto &wait : srcWaits)
+                    {
+                        if (eastl::find(dstPass.externalWaits.begin(), dstPass.externalWaits.end(), wait) ==
+                            dstPass.externalWaits.end())
+                        {
+                            dstPass.externalWaits.push_back(wait);
+                        }
+                    }
                 }
             }
         }
@@ -915,13 +688,6 @@ namespace GVM::Core::Private
         {
             return false;
         }
-        for (const auto &active : mActiveGpuLaunchGroups)
-        {
-            if (active.hasOpaque)
-            {
-                return false;
-            }
-        }
         std::unique_lock budgetLock(mBudget->coordinatorMutex);
         for (const auto &sharedActive : mBudget->activeGpuGroups)
         {
@@ -932,9 +698,8 @@ namespace GVM::Core::Private
             }
         }
 
-        const bool useBitsets = mReachabilityWords > 0;
-        eastl::vector<bool> reachesDeferredFallback;
-        eastl::vector<bool> reachesSubgraphFallback;
+        eastl::vector<uint8_t> reachesDeferred;
+        eastl::vector<uint8_t> reachesSubgraph;
         if (eagerReadbackOnly)
         {
             bool hasPendingDeferred = !mBlockedTaskSubgraphs.empty();
@@ -950,39 +715,28 @@ namespace GVM::Core::Private
             {
                 return false;
             }
-            if (!useBitsets)
+            reachesDeferred.assign(mTasks.size(), 0u);
+            reachesSubgraph.assign(mTasks.size(), 0u);
+            for (const auto &entry : mPendingGpuFragments)
             {
-                reachesDeferredFallback.assign(mTasks.size(), false);
-                reachesSubgraphFallback.assign(mTasks.size(), false);
-                for (const auto &entry : mPendingGpuFragments)
+                if (entry.deferred)
                 {
-                    if (entry.deferred)
-                    {
-                        markAncestorsLocked(entry.nodeIndex, reachesDeferredFallback);
-                    }
+                    markGraphReachableLocked(entry.nodeIndex, false, reachesDeferred);
                 }
-                for (uint32_t blockedSubgraph : mBlockedTaskSubgraphs)
-                {
-                    markAncestorsLocked(blockedSubgraph, reachesSubgraphFallback);
-                }
+            }
+            for (uint32_t blockedSubgraph : mBlockedTaskSubgraphs)
+            {
+                markGraphReachableLocked(blockedSubgraph, false, reachesSubgraph);
             }
         }
 
         ActiveGpuLaunchGroup activeGroup;
         activeGroup.id = mNextGpuLaunchGroupId;
-        eastl::fixed_vector<uint64_t, 8, true> blockedDescendantBits;
-        eastl::vector<bool> blockedDescendantsFallback;
-        if (useBitsets)
-        {
-            activeGroup.descendantBits.assign(mReachabilityWords, 0ull);
-            blockedDescendantBits.assign(mReachabilityWords, 0ull);
-        }
-        else
-        {
-            activeGroup.descendants.assign(mTasks.size(), false);
-            blockedDescendantsFallback.assign(mTasks.size(), false);
-        }
+        activeGroup.descendants.assign(mTasks.size(), 0u);
+        LaunchGroupResourceSet groupResources;
+        bool groupHasOpaque = false;
 
+        eastl::vector<uint8_t> blockedDescendants;
         LaunchGroupResourceSet blockedResources;
         eastl::fixed_vector<uint8_t, 32, true> selected(mPendingGpuFragments.size(), 0u);
         bool blockedHasOpaque = false;
@@ -992,98 +746,40 @@ namespace GVM::Core::Private
         bool collectedDeferred = false;
         bool collectedSubgraphUnblocker = false;
 
+        auto recordFragmentResources = [](const RenderNodeFragment &fragment, LaunchGroupResourceSet &target)
+        {
+            for (const auto &pass : fragment.passes)
+            {
+                for (const auto &access : pass.resources.accesses)
+                {
+                    target.record(access);
+                }
+            }
+        };
+
         for (size_t idx = 0; idx < mPendingGpuFragments.size(); ++idx)
         {
             const auto &entry = mPendingGpuFragments[idx];
-            bool fragmentOpaque = false;
-            for (const auto &pass : entry.fragment.passes)
-            {
-                if (!pass.resources.complete)
-                {
-                    fragmentOpaque = true;
-                    break;
-                }
-                for (const auto &access : pass.resources.accesses)
-                {
-                    if (access.resource == nullptr)
-                    {
-                        fragmentOpaque = true;
-                        break;
-                    }
-                }
-                if (fragmentOpaque)
-                {
-                    break;
-                }
-            }
+            const bool reachesBlockedSubgraph = eagerReadbackOnly && reachesSubgraph[entry.nodeIndex] != 0u;
+            const bool reachesDeferredTarget = !eagerReadbackOnly ||
+                reachesDeferred[entry.nodeIndex] != 0u ||
+                reachesBlockedSubgraph;
+            const bool isBlockedDescendant = !blockedDescendants.empty() && blockedDescendants[entry.nodeIndex] != 0u;
 
-            bool reachesDeferredTarget = true;
-            bool reachesBlockedSubgraph = false;
-            if (eagerReadbackOnly)
-            {
-                if (useBitsets)
-                {
-                    bool reachesDeferredReadback = false;
-                    for (const auto &candidate : mPendingGpuFragments)
-                    {
-                        if (candidate.deferred &&
-                            (entry.nodeIndex == candidate.nodeIndex ||
-                             isStrictDescendantBitsetLocked(entry.nodeIndex, candidate.nodeIndex)))
-                        {
-                            reachesDeferredReadback = true;
-                            break;
-                        }
-                    }
-                    for (uint32_t blockedSubgraph : mBlockedTaskSubgraphs)
-                    {
-                        if (entry.nodeIndex == blockedSubgraph ||
-                            isStrictDescendantBitsetLocked(entry.nodeIndex, blockedSubgraph))
-                        {
-                            reachesBlockedSubgraph = true;
-                            break;
-                        }
-                    }
-                    reachesDeferredTarget = reachesDeferredReadback || reachesBlockedSubgraph;
-                }
-                else
-                {
-                    reachesBlockedSubgraph = reachesSubgraphFallback[entry.nodeIndex];
-                    reachesDeferredTarget = reachesDeferredFallback[entry.nodeIndex] || reachesBlockedSubgraph;
-                }
-            }
-
-            const bool isBlockedDescendant = useBitsets
-                ? ((blockedDescendantBits[entry.nodeIndex >> 6u] & (1ull << (entry.nodeIndex & 63u))) != 0ull)
-                : blockedDescendantsFallback[entry.nodeIndex];
-
-            bool conflicts = false;
-            if (!reachesDeferredTarget ||
-                (fragmentOpaque && (!mActiveGpuLaunchGroups.empty() || anyHeldBack)) ||
+            bool conflicts = !reachesDeferredTarget ||
+                (entry.opaque && anyHeldBack) ||
                 blockedHasOpaque ||
-                isBlockedDescendant)
-            {
-                conflicts = true;
-            }
-            if (!conflicts && fragmentOpaque && !mBudget->activeGpuGroups.empty())
+                isBlockedDescendant;
+            if (!conflicts && entry.opaque && !mBudget->activeGpuGroups.empty())
             {
                 conflicts = true;
                 heldBackBySharedGpu = true;
             }
-            if (!conflicts)
+            if (!conflicts && hasActiveGpuDescendantLocked(entry.nodeIndex))
             {
-                for (const auto &active : mActiveGpuLaunchGroups)
-                {
-                    const bool activeDescendant = useBitsets
-                        ? ((active.descendantBits[entry.nodeIndex >> 6u] & (1ull << (entry.nodeIndex & 63u))) != 0ull)
-                        : active.descendants[entry.nodeIndex];
-                    if (activeDescendant)
-                    {
-                        conflicts = true;
-                        break;
-                    }
-                }
+                conflicts = true;
             }
-            if (!conflicts && !fragmentOpaque)
+            if (!conflicts && !entry.opaque)
             {
                 for (const auto &pass : entry.fragment.passes)
                 {
@@ -1094,24 +790,13 @@ namespace GVM::Core::Private
                             conflicts = true;
                             break;
                         }
-                        for (const auto &active : mActiveGpuLaunchGroups)
+                        for (const auto &sharedActive : mBudget->activeGpuGroups)
                         {
-                            if (active.resources.conflictsWith(access))
+                            if (sharedActive.resources.conflictsWith(access))
                             {
                                 conflicts = true;
+                                heldBackBySharedGpu = true;
                                 break;
-                            }
-                        }
-                        if (!conflicts)
-                        {
-                            for (const auto &sharedActive : mBudget->activeGpuGroups)
-                            {
-                                if (sharedActive.resources.conflictsWith(access))
-                                {
-                                    conflicts = true;
-                                    heldBackBySharedGpu = true;
-                                    break;
-                                }
                             }
                         }
                         if (conflicts)
@@ -1129,28 +814,19 @@ namespace GVM::Core::Private
             if (conflicts)
             {
                 anyHeldBack = true;
-                blockedHasOpaque = blockedHasOpaque || fragmentOpaque;
-                if (useBitsets)
+                blockedHasOpaque = blockedHasOpaque || entry.opaque;
+                if (blockedDescendants.empty())
                 {
-                    mergeDescendantBitsetLocked(entry.nodeIndex, blockedDescendantBits);
+                    blockedDescendants.assign(mTasks.size(), 0u);
                 }
-                else
-                {
-                    markDescendantsLocked(entry.nodeIndex, blockedDescendantsFallback);
-                }
-                for (const auto &pass : entry.fragment.passes)
-                {
-                    for (const auto &access : pass.resources.accesses)
-                    {
-                        blockedResources.record(access);
-                    }
-                }
+                markGraphReachableLocked(entry.nodeIndex, true, blockedDescendants);
+                recordFragmentResources(entry.fragment, blockedResources);
             }
             else
             {
                 selected[idx] = 1u;
                 anySelected = true;
-                activeGroup.hasOpaque = activeGroup.hasOpaque || fragmentOpaque;
+                groupHasOpaque = groupHasOpaque || entry.opaque;
                 if (entry.deferred)
                 {
                     collectedDeferred = true;
@@ -1160,21 +836,8 @@ namespace GVM::Core::Private
                 {
                     collectedSubgraphUnblocker = true;
                 }
-                if (useBitsets)
-                {
-                    mergeDescendantBitsetLocked(entry.nodeIndex, activeGroup.descendantBits);
-                }
-                else
-                {
-                    markDescendantsLocked(entry.nodeIndex, activeGroup.descendants);
-                }
-                for (const auto &pass : entry.fragment.passes)
-                {
-                    for (const auto &access : pass.resources.accesses)
-                    {
-                        activeGroup.resources.record(access);
-                    }
-                }
+                markGraphReachableLocked(entry.nodeIndex, true, activeGroup.descendants);
+                recordFragmentResources(entry.fragment, groupResources);
             }
         }
 
@@ -1222,73 +885,104 @@ namespace GVM::Core::Private
             }
         }
         mPendingGpuFragments.resize(writePos);
-
-        const size_t selectedCount = outLaunchGroup.fragments.size();
-        if (selectedCount > 1u)
-        {
-            bool anyExternalWaits = false;
-            for (const auto &frag : outLaunchGroup.fragments)
-            {
-                if (!frag.externalWaits.empty())
-                {
-                    anyExternalWaits = true;
-                    break;
-                }
-            }
-            if (anyExternalWaits)
-            {
-                eastl::vector<bool> descendants;
-                for (size_t a = 0; a < selectedCount; ++a)
-                {
-                    const auto &srcWaits = outLaunchGroup.fragments[a].externalWaits;
-                    if (srcWaits.empty())
-                    {
-                        continue;
-                    }
-                    if (!useBitsets)
-                    {
-                        descendants.assign(mTasks.size(), false);
-                        markDescendantsLocked(selectedNodeIndices[a], descendants);
-                    }
-                    for (size_t b = 0; b < selectedCount; ++b)
-                    {
-                        if (a == b || outLaunchGroup.fragments[b].passes.empty())
-                        {
-                            continue;
-                        }
-                        const bool reaches = useBitsets
-                            ? isStrictDescendantBitsetLocked(selectedNodeIndices[a], selectedNodeIndices[b])
-                            : (selectedNodeIndices[b] < descendants.size() && descendants[selectedNodeIndices[b]]);
-                        if (!reaches)
-                        {
-                            continue;
-                        }
-                        for (auto &dstPass : outLaunchGroup.fragments[b].passes)
-                        {
-                            for (const auto &wait : srcWaits)
-                            {
-                                if (eastl::find(dstPass.externalWaits.begin(), dstPass.externalWaits.end(), wait) ==
-                                    dstPass.externalWaits.end())
-                                {
-                                    dstPass.externalWaits.push_back(wait);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        propagateExternalWaitsLocked(outLaunchGroup.fragments, selectedNodeIndices);
 
         const uint64_t globalId = mBudget->nextGlobalGpuGroupId++;
         activeGroup.globalId = globalId;
         mBudget->activeGpuGroups.push_back(SharedActiveGpuGroup{
             globalId,
-            activeGroup.resources,
-            activeGroup.hasOpaque,
+            eastl::move(groupResources),
+            groupHasOpaque,
         });
         budgetLock.unlock();
 
         mActiveGpuLaunchGroups.push_back(eastl::move(activeGroup));
+        return true;
+    }
+
+    size_t TaskExecutionState::claimReadyNodesLocked(
+        uint32_t *outIndices,
+        bool *outClaimsGpuBuild,
+        size_t batchLimit,
+        bool &outRetryImmediately)
+    {
+        const uint32_t maxInFlight = mRuntime->maximumInFlight();
+        if (mReadyCursor >= mReady.size() || mInFlight >= maxInFlight)
+        {
+            return 0u;
+        }
+        const size_t localBudget = maxInFlight - mInFlight;
+        const size_t available = mReady.size() - mReadyCursor;
+        const uint32_t requested = static_cast<uint32_t>(eastl::min(batchLimit, eastl::min(localBudget, available)));
+        const size_t count = tryAcquireSharedInFlightSlots(requested, maxInFlight);
+        if (count == 0u)
+        {
+            outRetryImmediately = registerWaitingAndCheckInFlightAvailable(maxInFlight);
+            return 0u;
+        }
+        for (size_t index = 0u; index < count; ++index)
+        {
+            const uint32_t nodeIndex = mReady[mReadyCursor++];
+            outIndices[index] = nodeIndex;
+            outClaimsGpuBuild[index] = false;
+            if (mTasks[nodeIndex].buildsSubgraph && !mGpuValuesReady[nodeIndex])
+            {
+                --mReadyGpuBuilds;
+                ++mBuildingGpuInFlight;
+                outClaimsGpuBuild[index] = true;
+            }
+        }
+        mInFlight += static_cast<uint32_t>(count);
+        return count;
+    }
+
+    void TaskExecutionState::scheduleClaimedNodes(
+        const uint32_t *indices,
+        const bool *claimsGpuBuild,
+        size_t count) noexcept
+    {
+        ExecutorTask tasks[kDispatchBatchLimit];
+        auto self = shared_from_this();
+        for (size_t index = 0u; index < count; ++index)
+        {
+            const uint32_t nodeIndex = indices[index];
+            const bool claimedGpu = claimsGpuBuild[index];
+            tasks[index] = ExecutorTask([self, nodeIndex, claimedGpu]
+            {
+                self->evaluate(nodeIndex, claimedGpu);
+            });
+        }
+        const size_t accepted = mRuntime->scheduleBatch(tasks, count);
+        for (size_t index = accepted; index < count; ++index)
+        {
+            scheduleFailed(indices[index], ScheduleResult::Unavailable, claimsGpuBuild[index]);
+        }
+    }
+
+    bool TaskExecutionState::claimDispatchStepLocked(
+        uint32_t *outIndices,
+        bool *outClaimsGpuBuild,
+        size_t &outCount,
+        PreparedGpuLaunchGroup &outPreparedGroup,
+        bool &outLaunchGroup)
+    {
+        if (terminalLocked() || mStopStatus != ExecutionStatus::Pending)
+        {
+            mDispatching = false;
+            return false;
+        }
+        if (!mPendingGpuFragments.empty())
+        {
+            const bool eagerReadbackOnly = (mBuildingGpuInFlight > 0 || mReadyGpuBuilds > 0);
+            outLaunchGroup = tryCollectGpuLaunchGroupLocked(outPreparedGroup, eagerReadbackOnly);
+        }
+        bool retryImmediately = false;
+        outCount = claimReadyNodesLocked(outIndices, outClaimsGpuBuild, kDispatchBatchLimit, retryImmediately);
+        if (!outLaunchGroup && outCount == 0u && !retryImmediately)
+        {
+            mDispatching = false;
+            return false;
+        }
         return true;
     }
 
@@ -1302,59 +996,17 @@ namespace GVM::Core::Private
             }
             mDispatching = true;
         }
-        constexpr size_t kDispatchBatchLimit = 32;
         for (;;)
         {
             uint32_t indices[kDispatchBatchLimit];
             bool claimsGpuBuild[kDispatchBatchLimit];
-            size_t count = 0;
+            size_t count = 0u;
             bool launchGroup = false;
-            bool retryImmediately = false;
             PreparedGpuLaunchGroup preparedGroup;
             {
                 std::lock_guard lock(mMutex);
-                if (terminalLocked() || mStopStatus != ExecutionStatus::Pending)
+                if (!claimDispatchStepLocked(indices, claimsGpuBuild, count, preparedGroup, launchGroup))
                 {
-                    mDispatching = false;
-                    return;
-                }
-                if (!mPendingGpuFragments.empty())
-                {
-                    const bool eagerReadbackOnly = (mBuildingGpuInFlight > 0 || mReadyGpuBuilds > 0);
-                    launchGroup = tryCollectGpuLaunchGroupLocked(preparedGroup, eagerReadbackOnly);
-                }
-                const uint32_t maxInFlight = mRuntime->maximumInFlight();
-                if (mReadyCursor < mReady.size() && mInFlight < maxInFlight)
-                {
-                    const size_t localBudget = maxInFlight - mInFlight;
-                    const size_t available = mReady.size() - mReadyCursor;
-                    const uint32_t requested = static_cast<uint32_t>(
-                        eastl::min(kDispatchBatchLimit, eastl::min(localBudget, available)));
-                    count = tryAcquireSharedInFlightSlots(requested, maxInFlight);
-                    if (count > 0)
-                    {
-                        for (size_t i = 0; i < count; ++i)
-                        {
-                            const uint32_t idx = mReady[mReadyCursor++];
-                            indices[i] = idx;
-                            claimsGpuBuild[i] = false;
-                            if (mTasks[idx].buildsSubgraph && !mGpuValuesReady[idx])
-                            {
-                                --mReadyGpuBuilds;
-                                ++mBuildingGpuInFlight;
-                                claimsGpuBuild[i] = true;
-                            }
-                        }
-                        mInFlight += static_cast<uint32_t>(count);
-                    }
-                    else if (registerWaitingAndCheckInFlightAvailable(maxInFlight))
-                    {
-                        retryImmediately = true;
-                    }
-                }
-                if (!launchGroup && count == 0 && !retryImmediately)
-                {
-                    mDispatching = false;
                     return;
                 }
             }
@@ -1362,40 +1014,9 @@ namespace GVM::Core::Private
             {
                 beginGpu(eastl::move(preparedGroup));
             }
-            if (count > 0)
+            if (count > 0u)
             {
-                ExecutorTask tasks[kDispatchBatchLimit];
-                size_t built = 0;
-                try
-                {
-                    auto self = shared_from_this();
-                    for (; built < count; ++built)
-                    {
-                        const uint32_t idx = indices[built];
-                        const bool claimedGpu = claimsGpuBuild[built];
-                        tasks[built] = ExecutorTask([self, idx, claimedGpu]
-                        {
-                            self->evaluate(idx, claimedGpu);
-                        });
-                    }
-                }
-                catch (...)
-                {
-                    const auto failure = std::current_exception();
-                    for (size_t i = built; i < count; ++i)
-                    {
-                        finish(indices[i], {}, failure, false, claimsGpuBuild[i]);
-                    }
-                    count = built;
-                }
-                if (count > 0)
-                {
-                    const size_t accepted = mRuntime->scheduleBatch(tasks, count);
-                    for (size_t i = accepted; i < count; ++i)
-                    {
-                        scheduleFailed(indices[i], ScheduleResult::Unavailable, claimsGpuBuild[i]);
-                    }
-                }
+                scheduleClaimedNodes(indices, claimsGpuBuild, count);
             }
         }
     }
@@ -1403,95 +1024,79 @@ namespace GVM::Core::Private
     void TaskExecutionState::evaluate(uint32_t index, bool claimedGpuBuild) noexcept
     {
         eastl::any value;
-        std::exception_ptr failure;
         bool deferred = false;
         eastl::shared_ptr<TaskExecutionState> childToStart;
-        try
+        bool proceed;
+        eastl::function<eastl::any()> resolve;
         {
-            bool proceed;
-            eastl::function<eastl::any()> resolve;
+            std::lock_guard lock(mMutex);
+            proceed = mStopStatus == ExecutionStatus::Pending;
+            if (proceed && !claimedGpuBuild && mGpuValuesReady[index])
             {
-                std::lock_guard lock(mMutex);
-                proceed = mStopStatus == ExecutionStatus::Pending;
-                if (proceed && !claimedGpuBuild && mGpuValuesReady[index])
-                {
-                    resolve = eastl::move(mGpuResolvers[index]);
-                }
+                resolve = eastl::move(mGpuResolvers[index]);
             }
-            if (proceed)
+        }
+        if (proceed)
+        {
+            if (resolve)
             {
-                if (resolve)
+                value = resolve();
+            }
+            else if (mTasks[index].buildsTaskSubgraph)
+            {
+                auto buildSubgraph = eastl::move(mTasks[index].evaluateSubgraph);
+                TaskGraphOutput subOutput = buildSubgraph(mResults);
+                eastl::shared_ptr<TaskExecutionState> child;
                 {
-                    value = resolve();
-                }
-                else if (mTasks[index].buildsTaskSubgraph)
-                {
-                    auto buildSubgraph = eastl::move(mTasks[index].evaluateSubgraph);
-                    TaskGraphOutput subOutput = buildSubgraph(mResults);
-                    eastl::shared_ptr<TaskExecutionState> child;
-                    {
-                        std::lock_guard lock(mMutex);
-                        if (mStopStatus == ExecutionStatus::Pending)
-                        {
-                            const uint64_t childId = mNextChildExecutionId++;
-                            child = eastl::shared_ptr<TaskExecutionState>(
-                                new TaskExecutionState(mRuntime, mBudget, shared_from_this(), index, childId));
-                        }
-                    }
-                    if (child)
-                    {
-                        child->initializePlan(subOutput);
-                        std::lock_guard lock(mMutex);
-                        if (mStopStatus == ExecutionStatus::Pending)
-                        {
-                            mActiveChildExecutions.push_back(ActiveChildExecution{child->mChildId, index, child});
-                            deferred = true;
-                            childToStart = eastl::move(child);
-                        }
-                    }
-                }
-                else if (mTasks[index].buildsSubgraph)
-                {
-                    RenderNode node(mRuntime->gpuDevice(), mRuntime->maximumPasses(), &mBudget->passCount);
-                    // Retain GPU builder captures until accepted passes complete; Args may reference literal input resources.
-                    value = mTasks[index].evaluate(mResults, &node);
-                    auto fragment = node.finish();
-                    if (fragment.resolve && fragment.passes.empty())
-                    {
-                        throw std::logic_error("A GPU readback requires a producing pass.");
-                    }
                     std::lock_guard lock(mMutex);
                     if (mStopStatus == ExecutionStatus::Pending)
                     {
-                        deferred = bool(fragment.resolve);
-                        if (deferred)
-                        {
-                            fragment.passes.back().completionNode = index;
-                            mGpuResolvers[index] = eastl::move(fragment.resolve);
-                        }
-                        if (!fragment.allocations.empty())
-                        {
-                            mAllocations.insert(mAllocations.end(), fragment.allocations.begin(), fragment.allocations.end());
-                            fragment.allocations.clear();
-                        }
-                        if (!fragment.passes.empty())
-                        {
-                            mPendingGpuFragments.push_back(PendingGpuFragment{index, eastl::move(fragment), deferred});
-                        }
+                        const uint64_t childId = mNextChildExecutionId++;
+                        child = eastl::shared_ptr<TaskExecutionState>(
+                            new TaskExecutionState(mRuntime, mBudget, shared_from_this(), index, childId));
                     }
                 }
-                else
+                if (child)
                 {
-                    auto operation = eastl::move(mTasks[index].evaluate);
-                    value = operation(mResults, nullptr);
+                    child->initializePlan(subOutput);
+                    std::lock_guard lock(mMutex);
+                    if (mStopStatus == ExecutionStatus::Pending)
+                    {
+                        mActiveChildExecutions.push_back(ActiveChildExecution{child->mChildId, index, child});
+                        deferred = true;
+                        childToStart = eastl::move(child);
+                    }
                 }
             }
+            else if (mTasks[index].buildsSubgraph)
+            {
+                RenderNode node(mRuntime->gpuDevice(), mRuntime->maximumPasses(), &mBudget->passCount);
+                value = mTasks[index].evaluate(mResults, &node);
+                auto fragment = node.finish();
+                GVM_REQUIRE(!fragment.resolve || !fragment.passes.empty(), "A GPU readback requires a producing pass.");
+                const bool opaque = isFragmentOpaque(fragment);
+                std::lock_guard lock(mMutex);
+                if (mStopStatus == ExecutionStatus::Pending)
+                {
+                    deferred = bool(fragment.resolve);
+                    if (deferred)
+                    {
+                        fragment.passes.back().completionNode = index;
+                        mGpuResolvers[index] = eastl::move(fragment.resolve);
+                    }
+                    if (!fragment.passes.empty())
+                    {
+                        mPendingGpuFragments.push_back(PendingGpuFragment{index, eastl::move(fragment), deferred, opaque});
+                    }
+                }
+            }
+            else
+            {
+                auto operation = eastl::move(mTasks[index].evaluate);
+                value = operation(mResults, nullptr);
+            }
         }
-        catch (...)
-        {
-            failure = std::current_exception();
-        }
-        finish(index, eastl::move(value), failure, deferred, claimedGpuBuild);
+        finish(index, eastl::move(value), deferred, claimedGpuBuild);
         if (childToStart)
         {
             childToStart->startChild();
@@ -1501,7 +1106,6 @@ namespace GVM::Core::Private
     void TaskExecutionState::finish(
         uint32_t index,
         eastl::any value,
-        std::exception_ptr failure,
         bool deferred,
         bool completedGpuBuild) noexcept
     {
@@ -1510,27 +1114,9 @@ namespace GVM::Core::Private
         eastl::vector<eastl::shared_ptr<TaskExecutionState>> failedChildren;
         {
             std::lock_guard lock(mMutex);
-            if (failure && !mFailure)
-            {
-                mFailure = failure;
-                mStopStatus = ExecutionStatus::Failed;
-            }
             if (mStopStatus != ExecutionStatus::Pending)
             {
-                for (const auto &group : mActiveGpuLaunchGroups)
-                {
-                    if (group.execution)
-                    {
-                        failedGpus.push_back(group.execution);
-                    }
-                }
-                for (const auto &child : mActiveChildExecutions)
-                {
-                    if (child.execution)
-                    {
-                        failedChildren.push_back(child.execution);
-                    }
-                }
+                collectActiveHandlesLocked(failedGpus, failedChildren);
             }
             --mInFlight;
             if (index != Preparation)
@@ -1551,22 +1137,8 @@ namespace GVM::Core::Private
             terminal = finishLocked();
         }
         releaseSharedInFlightSlotAndWake();
-        for (const auto &gpu : failedGpus)
-        {
-            gpu->cancel();
-        }
-        if (!failedChildren.empty())
-        {
-            cancelSubgraphTrees(eastl::move(failedChildren));
-        }
-        if (terminal)
-        {
-            notifyTerminal();
-        }
-        else
-        {
-            dispatchReady();
-        }
+        cancelActiveHandles(failedGpus, eastl::move(failedChildren));
+        completeOrDispatch(terminal);
     }
 
     void TaskExecutionState::publishLocked(uint32_t index, eastl::any value)
@@ -1595,14 +1167,18 @@ namespace GVM::Core::Private
     void TaskExecutionState::beginGpu(PreparedGpuLaunchGroup launchGroup) noexcept
     {
         const uint64_t launchGroupId = launchGroup.id;
-        try
-        {
-            auto gpu = eastl::make_shared<GpuGraphExecution>(*mRuntime, eastl::move(launchGroup.fragments),
-                [self = shared_from_this()](uint32_t index) { self->gpuValueReady(index); },
-                [self = shared_from_this(), launchGroupId](std::exception_ptr failure) { self->gpuFinished(launchGroupId, failure); });
-            bool cancelled = false;
+        auto gpu = eastl::make_shared<GpuGraphExecution>(mRuntime, eastl::move(launchGroup.fragments),
+            [self = shared_from_this()](uint32_t index) { self->gpuValueReady(index); },
+            [self = shared_from_this(), launchGroupId](ExecutionStatus status, const char *diagnostic)
             {
-                std::lock_guard lock(mMutex);
+                self->gpuFinished(launchGroupId, status, diagnostic);
+            });
+        bool cancelled = false;
+        {
+            std::lock_guard lock(mMutex);
+            cancelled = mStopStatus != ExecutionStatus::Pending;
+            if (!cancelled)
+            {
                 for (auto &active : mActiveGpuLaunchGroups)
                 {
                     if (active.id == launchGroupId)
@@ -1611,22 +1187,21 @@ namespace GVM::Core::Private
                         break;
                     }
                 }
-                cancelled = mStopStatus != ExecutionStatus::Pending;
             }
-            if (cancelled)
-            {
-                gpu->cancel();
-            }
-            gpu->start();
         }
-        catch (...)
+        if (cancelled)
         {
-            gpuFinished(launchGroupId, std::current_exception());
+            gpu.reset();
+            gpuFinished(launchGroupId, ExecutionStatus::Succeeded, "");
+            return;
         }
+        gpu->start();
     }
 
     void TaskExecutionState::gpuValueReady(uint32_t index) noexcept
     {
+        eastl::shared_ptr<TaskRuntimeState> runtime;
+        bool shouldScheduleOffload = false;
         {
             std::lock_guard lock(mMutex);
             if (mStopStatus != ExecutionStatus::Pending || mGpuValuesReady[index])
@@ -1635,32 +1210,59 @@ namespace GVM::Core::Private
             }
             mGpuValuesReady[index] = true;
             mReady.push_back(index);
+            const uint32_t maxInFlight = mRuntime->maximumInFlight();
+            if (!mGpuValueReadyDispatchScheduled && !mDispatching &&
+                (mInFlight < maxInFlight || !mPendingGpuFragments.empty()))
+            {
+                mGpuValueReadyDispatchScheduled = true;
+                ++mInFlight;
+                runtime = mRuntime;
+                shouldScheduleOffload = true;
+            }
         }
-        dispatchReady();
+        if (!shouldScheduleOffload)
+        {
+            return;
+        }
+        ExecutorTask task([self = shared_from_this()] { self->dispatchGpuValueReady(); });
+        if (!runtime || runtime->schedule(eastl::move(task)) != ScheduleResult::Accepted)
+        {
+            dispatchGpuValueReady();
+        }
     }
 
-    void TaskExecutionState::gpuFinished(uint64_t launchGroupId, std::exception_ptr failure) noexcept
+    void TaskExecutionState::dispatchGpuValueReady() noexcept
+    {
+        bool terminal = false;
+        {
+            std::lock_guard lock(mMutex);
+            mGpuValueReadyDispatchScheduled = false;
+            --mInFlight;
+            terminal = finishLocked();
+        }
+        completeOrDispatch(terminal);
+    }
+
+    void TaskExecutionState::gpuFinished(uint64_t launchGroupId, ExecutionStatus status, const char *diagnostic) noexcept
     {
         {
             std::lock_guard lock(mMutex);
             ++mInFlight;
         }
-        try
+        ExecutorTask task([self = shared_from_this(), launchGroupId, status, diagnostic]
         {
-            ExecutorTask task([self = shared_from_this(), launchGroupId, failure] { self->finishGpu(launchGroupId, failure); });
-            if (mRuntime->schedule(eastl::move(task)) == ScheduleResult::Accepted)
-            {
-                return;
-            }
-            throw std::runtime_error("Task executor rejected GPU completion continuation.");
-        }
-        catch (...)
+            self->finishGpu(launchGroupId, status, diagnostic);
+        });
+        if (mRuntime->schedule(eastl::move(task)) != ScheduleResult::Accepted)
         {
-            finishGpu(launchGroupId, failure ? failure : std::current_exception());
+            finishGpu(
+                launchGroupId,
+                status != ExecutionStatus::Succeeded ? status : ExecutionStatus::Failed,
+                (diagnostic != nullptr && diagnostic[0] != '\0') ? diagnostic : "Task executor rejected GPU completion continuation.");
         }
     }
 
-    void TaskExecutionState::finishGpu(uint64_t launchGroupId, std::exception_ptr failure) noexcept
+    void TaskExecutionState::finishGpu(uint64_t launchGroupId, ExecutionStatus status, const char *diagnostic) noexcept
     {
         bool terminal;
         uint64_t finishedGlobalId = 0;
@@ -1669,11 +1271,7 @@ namespace GVM::Core::Private
         eastl::vector<eastl::shared_ptr<TaskExecutionState>> failedChildren;
         {
             std::lock_guard lock(mMutex);
-            if (failure && !mFailure)
-            {
-                mFailure = failure;
-                mStopStatus = ExecutionStatus::Failed;
-            }
+            recordFailureLocked(status, diagnostic);
             for (auto it = mActiveGpuLaunchGroups.begin(); it != mActiveGpuLaunchGroups.end(); ++it)
             {
                 if (it->id == launchGroupId)
@@ -1699,20 +1297,7 @@ namespace GVM::Core::Private
             }
             if (mStopStatus != ExecutionStatus::Pending)
             {
-                for (const auto &group : mActiveGpuLaunchGroups)
-                {
-                    if (group.execution)
-                    {
-                        failedGpus.push_back(group.execution);
-                    }
-                }
-                for (const auto &child : mActiveChildExecutions)
-                {
-                    if (child.execution)
-                    {
-                        failedChildren.push_back(child.execution);
-                    }
-                }
+                collectActiveHandlesLocked(failedGpus, failedChildren);
             }
             else if (!mBlockedTaskSubgraphs.empty())
             {
@@ -1736,22 +1321,8 @@ namespace GVM::Core::Private
         }
         completedGpu.reset();
         releaseSharedGpuGroupAndWake(finishedGlobalId);
-        for (const auto &gpu : failedGpus)
-        {
-            gpu->cancel();
-        }
-        if (!failedChildren.empty())
-        {
-            cancelSubgraphTrees(eastl::move(failedChildren));
-        }
-        if (terminal)
-        {
-            notifyTerminal();
-        }
-        else
-        {
-            dispatchReady();
-        }
+        cancelActiveHandles(failedGpus, eastl::move(failedChildren));
+        completeOrDispatch(terminal);
     }
 
     void TaskExecutionState::scheduleFailed(uint32_t index, ScheduleResult result, bool claimedGpuBuild) noexcept
@@ -1764,7 +1335,7 @@ namespace GVM::Core::Private
                 mDiagnostic = result == ScheduleResult::Stopping ? "Task executor is stopping." : "Task executor could not accept ready work.";
             }
         }
-        finish(index, {}, {}, false, claimedGpuBuild);
+        finish(index, {}, false, claimedGpuBuild);
     }
 
     bool TaskExecutionState::finishLocked() noexcept
@@ -1780,20 +1351,7 @@ namespace GVM::Core::Private
         }
         if (mPrepared && mRemaining == 0 && mPendingGpuFragments.empty() && mBlockedTaskSubgraphs.empty())
         {
-            try
-            {
-                mFinalResult = mResolveOutput ? mResolveOutput(mResults[mOutput]) : eastl::move(mResults[mOutput]);
-                if (mOutputResources)
-                {
-                    mExportedResources = mOutputResources(mFinalResult);
-                }
-            }
-            catch (...)
-            {
-                mFailure = std::current_exception();
-                mStatus = ExecutionStatus::Failed;
-                return true;
-            }
+            mFinalResult = mResolveOutput ? mResolveOutput(mResults[mOutput]) : eastl::move(mResults[mOutput]);
             mStatus = ExecutionStatus::Succeeded;
             return true;
         }
@@ -1802,46 +1360,28 @@ namespace GVM::Core::Private
 
     bool TaskExecutionState::prepareTerminalStep(ChildCompletionStep &outStep) noexcept
     {
-        eastl::vector<TaskDefinition>().swap(mTasks);
-        eastl::vector<eastl::vector<uint32_t>>().swap(mSuccessors);
-        eastl::vector<uint64_t>().swap(mDescendantBits);
-        mReachabilityWords = 0;
-        eastl::vector<uint32_t>().swap(mPending);
-        eastl::vector<uint32_t>().swap(mReady);
-        eastl::vector<uint32_t>().swap(mBlockedTaskSubgraphs);
-        TaskResults().swap(mResults);
+        releaseContainerMemory(mTasks);
+        releaseContainerMemory(mSuccessors);
+        releaseContainerMemory(mPending);
+        releaseContainerMemory(mReady);
+        releaseContainerMemory(mBlockedTaskSubgraphs);
+        releaseContainerMemory(mResults);
         mResolveOutput = nullptr;
-        mOutputResources = nullptr;
-        eastl::vector<PendingGpuFragment>().swap(mPendingGpuFragments);
-        eastl::vector<eastl::function<eastl::any()>>().swap(mGpuResolvers);
-        eastl::vector<bool>().swap(mGpuValuesReady);
-        eastl::vector<ActiveGpuLaunchGroup>().swap(mActiveGpuLaunchGroups);
-        eastl::vector<ActiveChildExecution>().swap(mActiveChildExecutions);
-        for (auto allocation = mAllocations.begin(); allocation != mAllocations.end();)
-        {
-            if (mStatus != ExecutionStatus::Succeeded ||
-                eastl::find(mExportedResources.begin(), mExportedResources.end(), (*allocation)->resource()) == mExportedResources.end())
-            {
-                allocation = mAllocations.erase(allocation);
-            }
-            else
-            {
-                ++allocation;
-            }
-        }
-        eastl::vector<const void *>().swap(mExportedResources);
+        releaseContainerMemory(mPendingGpuFragments);
+        releaseContainerMemory(mGpuResolvers);
+        releaseContainerMemory(mGpuValuesReady);
+        releaseContainerMemory(mActiveGpuLaunchGroups);
+        releaseContainerMemory(mActiveChildExecutions);
 
         if (mParent)
         {
             outStep.parent = eastl::move(mParent);
             outStep.parentNodeIndex = mParentNodeIndex;
             outStep.childId = mChildId;
-            outStep.exportedAllocations = eastl::move(mAllocations);
             outStep.finalResult = eastl::move(mFinalResult);
             {
                 std::lock_guard lock(mMutex);
                 outStep.status = mStatus;
-                outStep.failure = mFailure;
                 outStep.diagnostic = mDiagnostic;
                 mTerminalPublished = true;
                 mRuntime.reset();
@@ -1861,7 +1401,6 @@ namespace GVM::Core::Private
         }
         {
             std::lock_guard lock(mMutex);
-            mHasExportedResources = !mAllocations.empty();
             mTerminalPublished = true;
             mRuntime.reset();
         }

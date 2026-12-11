@@ -16,47 +16,23 @@ namespace UGLC::CodeGen
     {
         std::string normalizeUGLScalarVectorCanonicalName(const std::string &canonicalName)
         {
-            if (canonicalName == "float" || canonicalName == "float1" || canonicalName == "UGL::float1")
-            {
-                return "UGL::float";
-            }
-            if (canonicalName == "float2" || canonicalName == "float3" || canonicalName == "float4")
-            {
-                return "UGL::" + canonicalName;
-            }
-            if (canonicalName == "int" || canonicalName == "int1" || canonicalName == "UGL::int1")
-            {
-                return "UGL::int";
-            }
-            if (canonicalName == "int2" || canonicalName == "int3" || canonicalName == "int4")
-            {
-                return "UGL::" + canonicalName;
-            }
-            if (canonicalName == "uint" || canonicalName == "uint1" || canonicalName == "unsigned int" || canonicalName == "UGL::uint1")
+            if (canonicalName == "unsigned int")
             {
                 return "UGL::uint";
             }
-            if (canonicalName == "uint2" || canonicalName == "uint3" || canonicalName == "uint4")
+            static constexpr std::string_view kScalars[] = {"float", "int", "uint", "half", "bool"};
+            for (const std::string_view base : kScalars)
             {
-                return "UGL::" + canonicalName;
+                const std::string baseStr(base);
+                if (canonicalName == baseStr || canonicalName == baseStr + "1" || canonicalName == "UGL::" + baseStr + "1")
+                {
+                    return "UGL::" + baseStr;
+                }
+                if (canonicalName == baseStr + "2" || canonicalName == baseStr + "3" || canonicalName == baseStr + "4")
+                {
+                    return "UGL::" + canonicalName;
+                }
             }
-            if (canonicalName == "half" || canonicalName == "half1" || canonicalName == "UGL::half1")
-            {
-                return "UGL::half";
-            }
-            if (canonicalName == "half2" || canonicalName == "half3" || canonicalName == "half4")
-            {
-                return "UGL::" + canonicalName;
-            }
-            if (canonicalName == "bool" || canonicalName == "bool1" || canonicalName == "UGL::bool1")
-            {
-                return "UGL::bool";
-            }
-            if (canonicalName == "bool2" || canonicalName == "bool3" || canonicalName == "bool4")
-            {
-                return "UGL::" + canonicalName;
-            }
-
             return canonicalName;
         }
 
@@ -115,12 +91,6 @@ namespace UGLC::CodeGen
             return result;
         }
 
-        enum class BufferLayoutPolicy
-        {
-            PackedRegister16,
-            NaturalStruct,
-        };
-
         struct ScalarVectorLayoutInfo
         {
             std::string scalarName;
@@ -153,25 +123,13 @@ namespace UGLC::CodeGen
 
         std::string stripTypeNamePrefix(std::string name)
         {
-            while (name.starts_with("const "))
+            static constexpr std::string_view kPrefixes[] = {"const ", "volatile ", "struct ", "class ", "::"};
+            for (const std::string_view prefix : kPrefixes)
             {
-                name.erase(0, 6);
-            }
-            while (name.starts_with("volatile "))
-            {
-                name.erase(0, 9);
-            }
-            while (name.starts_with("struct "))
-            {
-                name.erase(0, 7);
-            }
-            while (name.starts_with("class "))
-            {
-                name.erase(0, 6);
-            }
-            while (name.starts_with("::"))
-            {
-                name.erase(0, 2);
+                while (name.starts_with(prefix))
+                {
+                    name.erase(0, prefix.size());
+                }
             }
             if (const size_t separator = name.rfind("::"); separator != std::string::npos)
             {
@@ -180,82 +138,52 @@ namespace UGLC::CodeGen
             return name;
         }
 
+        /** Scalar-type layout rule entry for table-driven scalar/vector parsing. */
+        struct ScalarTypeRule
+        {
+            std::string_view canonical;
+            std::string_view alias1;
+            std::string_view alias2;
+            uint64_t componentSize;
+        };
+
         std::optional<ScalarVectorLayoutInfo> parseScalarVectorTypeName(std::string name)
         {
             name = stripTypeNamePrefix(std::move(name));
-            if (name == "float" || name == "float1")
-            {
-                return ScalarVectorLayoutInfo{.scalarName = "float", .componentSize = 4, .componentCount = 1};
-            }
-            if (name == "double" || name == "double1")
-            {
-                return ScalarVectorLayoutInfo{.scalarName = "double", .componentSize = 4, .componentCount = 1};
-            }
-            if (name == "half" || name == "half1")
-            {
-                return ScalarVectorLayoutInfo{.scalarName = "half", .componentSize = 2, .componentCount = 1};
-            }
-            if (name == "int" || name == "int1" || name == "int32_t")
-            {
-                return ScalarVectorLayoutInfo{.scalarName = "int", .componentSize = 4, .componentCount = 1};
-            }
-            if (name == "uint" || name == "uint1" || name == "uint32_t" || name == "unsigned int")
-            {
-                return ScalarVectorLayoutInfo{.scalarName = "uint", .componentSize = 4, .componentCount = 1};
-            }
-            if (name == "bool" || name == "bool1" || name == "_Bool")
-            {
-                return ScalarVectorLayoutInfo{.scalarName = "bool", .componentSize = 4, .componentCount = 1};
-            }
-
-            auto parseVectorSuffix = [&](std::string_view prefix, std::string scalarName, uint64_t componentSize) -> std::optional<ScalarVectorLayoutInfo>
-            {
-                if (!std::string_view(name).starts_with(prefix) || name.size() != prefix.size() + 1)
-                {
-                    return std::nullopt;
-                }
-                const char width = name.back();
-                if (width < '2' || width > '4')
-                {
-                    return std::nullopt;
-                }
-                return ScalarVectorLayoutInfo{.scalarName = std::move(scalarName), .componentSize = componentSize, .componentCount = static_cast<uint64_t>(width - '0')};
+            static constexpr ScalarTypeRule kRules[] = {
+                {"float", "", "", 4},
+                {"double", "", "", 4},
+                {"half", "", "", 2},
+                {"int", "int32_t", "", 4},
+                {"uint", "uint32_t", "unsigned int", 4},
+                {"bool", "_Bool", "", 4},
             };
-
-            if (auto info = parseVectorSuffix("float", "float", 4))
+            for (const ScalarTypeRule &rule : kRules)
             {
-                return info;
+                if (name == rule.canonical || name == std::string(rule.canonical) + "1" ||
+                    (!rule.alias1.empty() && name == rule.alias1) ||
+                    (!rule.alias2.empty() && name == rule.alias2))
+                {
+                    return ScalarVectorLayoutInfo{.scalarName = std::string(rule.canonical), .componentSize = rule.componentSize, .componentCount = 1};
+                }
+                if (std::string_view(name).starts_with(rule.canonical) && name.size() == rule.canonical.size() + 1 &&
+                    name.back() >= '2' && name.back() <= '4')
+                {
+                    return ScalarVectorLayoutInfo{
+                        .scalarName = std::string(rule.canonical),
+                        .componentSize = rule.componentSize,
+                        .componentCount = static_cast<uint64_t>(name.back() - '0'),
+                    };
+                }
             }
-            if (auto info = parseVectorSuffix("double", "double", 4))
-            {
-                return info;
-            }
-            if (auto info = parseVectorSuffix("half", "half", 2))
-            {
-                return info;
-            }
-            if (auto info = parseVectorSuffix("uint", "uint", 4))
-            {
-                return info;
-            }
-            if (auto info = parseVectorSuffix("int", "int", 4))
-            {
-                return info;
-            }
-            if (auto info = parseVectorSuffix("bool", "bool", 4))
-            {
-                return info;
-            }
-
             return std::nullopt;
         }
 
         class ShaderBufferLayoutValidator
         {
         public:
-            ShaderBufferLayoutValidator(const BaseASTVisitor &visitor, BufferLayoutPolicy policy, std::string_view backendName, std::string_view layoutName)
+            ShaderBufferLayoutValidator(const BaseASTVisitor &visitor, std::string_view backendName, std::string_view layoutName)
                 : mVisitor(visitor)
-                , mPolicy(policy)
                 , mBackendName(backendName)
                 , mLayoutName(layoutName)
             {
@@ -298,7 +226,7 @@ namespace UGLC::CodeGen
                 if (record == nullptr) return;
                 const auto name = record->getQualifiedNameAsString();
                 const auto *specialization = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(record);
-                if (specialization != nullptr && (name == "UGL::StructuredBuffer" || name == "UGL::RWStructuredBuffer" || name == "UGL::UniformBuffer"))
+                if (specialization != nullptr && (name == "UGL::StructuredBuffer" || name == "UGL::RWStructuredBuffer" || name == "UGL::UniformBuffer" || name == "UGL::BufferComponent"))
                 {
                     BaseShaderResourceBinding binding;
                     binding.fieldDecl = field;
@@ -309,7 +237,16 @@ namespace UGLC::CodeGen
                     validateType(binding.elementType, binding, &owner, path);
                     return;
                 }
-                if (specialization != nullptr && name == "UGL::BindGroup")
+                if (specialization != nullptr && (name == "UGL::BindGroup" || name == "UGL::RenderSet" || name == "UGL::RenderSetView"))
+                {
+                    const auto *targetRecord = specialization->getTemplateArgs()[0].getAsType()->getAsCXXRecordDecl();
+                    validateArgumentType(specialization->getTemplateArgs()[0].getAsType(), targetRecord != nullptr ? *targetRecord : owner, field);
+                    return;
+                }
+                if (specialization != nullptr &&
+                    (name == "eastl::array" || name == "std::array" || (name.starts_with("std::") && name.ends_with("::array"))) &&
+                    specialization->getTemplateArgs().size() >= 1u &&
+                    specialization->getTemplateArgs()[0].getKind() == clang::TemplateArgument::Type)
                 {
                     validateArgumentType(specialization->getTemplateArgs()[0].getAsType(), owner, field);
                     return;
@@ -320,21 +257,13 @@ namespace UGLC::CodeGen
 
         private:
             const BaseASTVisitor &mVisitor;
-            BufferLayoutPolicy mPolicy;
             std::string mBackendName;
             std::string mLayoutName;
 
             bool shouldValidateResourceBinding(const BaseShaderResourceBinding &resourceBinding) const
             {
-                if (resourceBinding.kind == BaseShaderResourceKind::UniformBuffer)
-                {
-                    return true;
-                }
-                if (mPolicy == BufferLayoutPolicy::NaturalStruct && resourceBinding.kind == BaseShaderResourceKind::StorageBuffer)
-                {
-                    return true;
-                }
-                return false;
+                return resourceBinding.kind == BaseShaderResourceKind::UniformBuffer ||
+                       resourceBinding.kind == BaseShaderResourceKind::StorageBuffer;
             }
 
             clang::ASTContext &context() const
@@ -466,17 +395,9 @@ namespace UGLC::CodeGen
                 uint64_t alignment = scalar->componentSize;
                 if (!useDslLayout)
                 {
-                    if (mPolicy == BufferLayoutPolicy::PackedRegister16)
-                    {
-                        stride = alignUpTo(stride, 16);
-                        alignment = 16;
-                    }
-                    else
-                    {
-                        const ShaderBackendTypeLayout vectorLayout = makeScalarVectorLayout(*scalar);
-                        stride = vectorLayout.size;
-                        alignment = vectorLayout.align;
-                    }
+                    const ShaderBackendTypeLayout vectorLayout = makeScalarVectorLayout(*scalar);
+                    stride = vectorLayout.size;
+                    alignment = vectorLayout.align;
                 }
                 return ShaderBackendTypeLayout{.size = vectorCount * stride, .align = alignment, .arrayStride = std::nullopt};
             }
@@ -498,7 +419,6 @@ namespace UGLC::CodeGen
                 {
                     recordDecl = definition;
                 }
-                recordDecl = recordDecl->getCanonicalDecl();
                 if (isBackendOpaqueRecord(recordDecl) || !recordDecl->isCompleteDefinition())
                 {
                     return nullptr;
@@ -508,15 +428,6 @@ namespace UGLC::CodeGen
 
             ShaderBackendTypeLayout makeScalarVectorLayout(const ScalarVectorLayoutInfo &info) const
             {
-                if (mPolicy == BufferLayoutPolicy::PackedRegister16)
-                {
-                    return ShaderBackendTypeLayout{
-                        .size = info.componentSize * info.componentCount,
-                        .align = info.componentSize,
-                        .arrayStride = std::nullopt,
-                    };
-                }
-
                 uint64_t size = info.componentSize * info.componentCount;
                 uint64_t align = info.componentSize;
                 if (info.componentCount == 2)
@@ -545,16 +456,8 @@ namespace UGLC::CodeGen
                 };
             }
 
-            bool isArrayType(const clang::QualType &type) const
-            {
-                if (type.isNull())
-                {
-                    return false;
-                }
-                return context().getAsArrayType(stripPointerReferenceAndQualifiers(type)) != nullptr;
-            }
-
-            ShaderBackendTypeLayout computeLayout(const clang::QualType &type) const
+            /** Computes backend (useDslLayout=false) or DSL/C++ (useDslLayout=true) type layout. */
+            ShaderBackendTypeLayout computeTypeLayout(const clang::QualType &type, bool useDslLayout) const
             {
                 const clang::QualType resolvedType = stripPointerReferenceAndQualifiers(type);
                 if (resolvedType.isNull())
@@ -564,51 +467,11 @@ namespace UGLC::CodeGen
 
                 if (const auto *arrayType = context().getAsConstantArrayType(resolvedType))
                 {
-                    const ShaderBackendTypeLayout elementLayout = computeLayout(arrayType->getElementType());
+                    const ShaderBackendTypeLayout elementLayout = computeTypeLayout(arrayType->getElementType(), useDslLayout);
                     const uint64_t elementCount = static_cast<uint64_t>(arrayType->getSize().getZExtValue());
-                    const uint64_t stride = mPolicy == BufferLayoutPolicy::PackedRegister16
-                                                ? alignUpTo(std::max<uint64_t>(elementLayout.size, 1), 16)
-                                                : alignUpTo(elementLayout.size, std::max<uint64_t>(elementLayout.align, 1));
-                    return ShaderBackendTypeLayout{
-                        .size = stride * elementCount,
-                        .align = mPolicy == BufferLayoutPolicy::PackedRegister16 ? 16 : std::max<uint64_t>(elementLayout.align, 1),
-                        .arrayStride = stride,
-                    };
-                }
-
-                if (context().getAsArrayType(resolvedType) != nullptr)
-                {
-                    return makeHostEquivalentLayout(resolvedType);
-                }
-
-                if (auto scalarVectorInfo = classifyScalarVectorType(resolvedType))
-                {
-                    return makeScalarVectorLayout(*scalarVectorInfo);
-                }
-
-                if (auto matrixLayout = computeMatrixLayout(resolvedType, false)) { return *matrixLayout; }
-
-                if (const auto *recordDecl = getUserRecordDecl(resolvedType))
-                {
-                    return computeRecordLayout(recordDecl).first;
-                }
-
-                return makeHostEquivalentLayout(resolvedType);
-            }
-
-            ShaderBackendTypeLayout computeDslLayout(const clang::QualType &type) const
-            {
-                const clang::QualType resolvedType = stripPointerReferenceAndQualifiers(type);
-                if (resolvedType.isNull())
-                {
-                    return {};
-                }
-
-                if (const auto *arrayType = context().getAsConstantArrayType(resolvedType))
-                {
-                    const ShaderBackendTypeLayout elementLayout = computeDslLayout(arrayType->getElementType());
-                    const uint64_t elementCount = static_cast<uint64_t>(arrayType->getSize().getZExtValue());
-                    const uint64_t stride = std::max<uint64_t>(elementLayout.size, 1);
+                    const uint64_t stride = useDslLayout
+                        ? std::max<uint64_t>(elementLayout.size, 1)
+                        : alignUpTo(elementLayout.size, std::max<uint64_t>(elementLayout.align, 1));
                     return ShaderBackendTypeLayout{
                         .size = stride * elementCount,
                         .align = std::max<uint64_t>(elementLayout.align, 1),
@@ -623,82 +486,56 @@ namespace UGLC::CodeGen
 
                 if (auto scalarVectorInfo = classifyScalarVectorType(resolvedType))
                 {
-                    return ShaderBackendTypeLayout{
-                        .size = scalarVectorInfo->componentSize * scalarVectorInfo->componentCount,
-                        .align = scalarVectorInfo->componentSize,
-                        .arrayStride = std::nullopt,
-                    };
+                    if (useDslLayout)
+                    {
+                        return ShaderBackendTypeLayout{
+                            .size = scalarVectorInfo->componentSize * scalarVectorInfo->componentCount,
+                            .align = scalarVectorInfo->componentSize,
+                            .arrayStride = std::nullopt,
+                        };
+                    }
+                    return makeScalarVectorLayout(*scalarVectorInfo);
+                }
+
+                if (auto matrixLayout = computeMatrixLayout(resolvedType, useDslLayout))
+                {
+                    return *matrixLayout;
                 }
 
                 if (const auto *recordDecl = getUserRecordDecl(resolvedType))
                 {
-                    return computeDslRecordLayout(recordDecl).first;
+                    return computeRecordLayout(recordDecl, useDslLayout).first;
                 }
-
-                if (auto matrixLayout = computeMatrixLayout(resolvedType, true)) { return *matrixLayout; }
 
                 return makeHostEquivalentLayout(resolvedType);
             }
 
-            std::pair<ShaderBackendTypeLayout, std::vector<ShaderBackendFieldLayout>> computeRecordLayout(const clang::CXXRecordDecl *recordDecl) const
+            /** Computes record layout and per-field offsets under either backend or DSL layout rules. */
+            std::pair<ShaderBackendTypeLayout, std::vector<ShaderBackendFieldLayout>> computeRecordLayout(const clang::CXXRecordDecl *recordDecl, bool useDslLayout) const
             {
                 uint64_t offset = 0;
-                uint64_t maxAlign = 1;
+                uint64_t maxAlign = std::max<uint64_t>(1u, static_cast<uint64_t>(recordDecl->getMaxAlignment()) / 8u);
                 std::vector<ShaderBackendFieldLayout> fields;
 
-                for (const auto *field : recordDecl->fields())
+                for (const auto &base : recordDecl->bases())
                 {
-                    if (field == nullptr)
+                    const auto *baseRecord = getUserRecordDecl(base.getType());
+                    if (baseRecord == nullptr || baseRecord->isEmpty())
                     {
                         continue;
                     }
-
-                    const ShaderBackendTypeLayout fieldLayout = computeLayout(field->getType());
-                    if (mPolicy == BufferLayoutPolicy::PackedRegister16)
+                    const auto [baseLayout, baseFields] = computeRecordLayout(baseRecord, useDslLayout);
+                    const uint64_t baseAlign = std::max<uint64_t>(baseLayout.align, 1u);
+                    offset = alignUpTo(offset, baseAlign);
+                    maxAlign = std::max(maxAlign, baseAlign);
+                    for (auto baseField : baseFields)
                     {
-                        const bool forceRegisterBoundary = isArrayType(field->getType()) || getUserRecordDecl(field->getType()) != nullptr;
-                        if (forceRegisterBoundary)
-                        {
-                            offset = alignUpTo(offset, 16);
-                        }
-                        else
-                        {
-                            if ((offset % 16) + fieldLayout.size > 16)
-                            {
-                                offset = alignUpTo(offset, 16);
-                            }
-                            offset = alignUpTo(offset, std::max<uint64_t>(fieldLayout.align, 1));
-                        }
-                        maxAlign = 16;
+                        baseField.offset += offset;
+                        fields.push_back(std::move(baseField));
                     }
-                    else
-                    {
-                        offset = alignUpTo(offset, std::max<uint64_t>(fieldLayout.align, 1));
-                        maxAlign = std::max(maxAlign, std::max<uint64_t>(fieldLayout.align, 1));
-                    }
-
-                    fields.push_back(ShaderBackendFieldLayout{
-                        .field = field,
-                        .offset = offset,
-                        .typeLayout = fieldLayout,
-                    });
-                    offset += fieldLayout.size;
+                    offset += baseLayout.size;
                 }
 
-                const ShaderBackendTypeLayout recordLayout{
-                    .size = alignUpTo(offset, maxAlign),
-                    .align = maxAlign,
-                    .arrayStride = std::nullopt,
-                };
-                return {recordLayout, fields};
-            }
-
-            std::pair<ShaderBackendTypeLayout, std::vector<ShaderBackendFieldLayout>> computeDslRecordLayout(const clang::CXXRecordDecl *recordDecl) const
-            {
-                uint64_t offset = 0;
-                uint64_t maxAlign = 1;
-                std::vector<ShaderBackendFieldLayout> fields;
-
                 for (const auto *field : recordDecl->fields())
                 {
                     if (field == nullptr)
@@ -706,9 +543,11 @@ namespace UGLC::CodeGen
                         continue;
                     }
 
-                    const ShaderBackendTypeLayout fieldLayout = computeDslLayout(field->getType());
-                    offset = alignUpTo(offset, std::max<uint64_t>(fieldLayout.align, 1));
-                    maxAlign = std::max(maxAlign, std::max<uint64_t>(fieldLayout.align, 1));
+                    const ShaderBackendTypeLayout fieldLayout = computeTypeLayout(field->getType(), useDslLayout);
+                    const uint64_t explicitAlign = static_cast<uint64_t>(field->getMaxAlignment()) / 8u;
+                    const uint64_t fieldAlign = std::max<uint64_t>({fieldLayout.align, explicitAlign, 1u});
+                    offset = alignUpTo(offset, fieldAlign);
+                    maxAlign = std::max(maxAlign, fieldAlign);
                     fields.push_back(ShaderBackendFieldLayout{
                         .field = field,
                         .offset = offset,
@@ -740,19 +579,15 @@ namespace UGLC::CodeGen
 
             std::string suggestionForPolicy() const
             {
-                if (mPolicy == BufferLayoutPolicy::PackedRegister16)
-                {
-                    return "HLSL constant-buffer layout is register packed: array elements consume a 16-byte register stride, while scalars/vectors share a register only when they do not cross a 16-byte boundary. Replace scalar padding arrays such as float pad[3] with three explicit scalar members, or use float4/explicit backend-neutral padding so the C++ and shader offsets are identical.";
-                }
                 return "Metal buffer structs use natural Metal alignment: float3/int3/uint3 occupy a four-component slot in arrays and structs. Use float4, split the value into scalar fields, or add explicit backend-neutral padding so the C++ and shader offsets are identical.";
             }
 
-            [[noreturn]] void throwMismatch(const BaseShaderResourceBinding &resourceBinding,
-                                            const clang::CXXRecordDecl *bindGroupDecl,
-                                            const std::vector<std::string> &path,
-                                            const std::string &what,
-                                            uint64_t hostValue,
-                                            uint64_t backendValue) const
+            void reportMismatch(const BaseShaderResourceBinding &resourceBinding,
+                                const clang::CXXRecordDecl *bindGroupDecl,
+                                const std::vector<std::string> &path,
+                                const std::string &what,
+                                uint64_t hostValue,
+                                uint64_t backendValue) const
             {
                 const std::string bindGroupName = bindGroupDecl == nullptr ? "<unknown>" : bindGroupDecl->getQualifiedNameAsString();
                 const std::string fieldName = resourceBinding.fieldDecl == nullptr ? "<unknown>" : resourceBinding.fieldDecl->getNameAsString();
@@ -766,7 +601,7 @@ namespace UGLC::CodeGen
                         << "\": DSL/C++ " << what << " = " << hostValue
                         << " bytes, but " << mLayoutName << " " << what << " = " << backendValue
                         << " bytes. " << suggestionForPolicy();
-                throw std::runtime_error(message.str());
+                mVisitor.reportError(resourceBinding.fieldDecl != nullptr ? static_cast<const clang::Decl *>(resourceBinding.fieldDecl) : static_cast<const clang::Decl *>(bindGroupDecl), message.str());
             }
 
             void validateType(const clang::QualType &type,
@@ -774,14 +609,18 @@ namespace UGLC::CodeGen
                               const clang::CXXRecordDecl *bindGroupDecl,
                               std::vector<std::string> &path) const
             {
+                if (mVisitor.hasError())
+                {
+                    return;
+                }
                 const clang::QualType resolvedType = stripPointerReferenceAndQualifiers(type);
                 if (resolvedType.isNull())
                 {
                     return;
                 }
 
-                const ShaderBackendTypeLayout dslLayout = computeDslLayout(resolvedType);
-                const ShaderBackendTypeLayout backendLayout = computeLayout(resolvedType);
+                const ShaderBackendTypeLayout dslLayout = computeTypeLayout(resolvedType, true);
+                const ShaderBackendTypeLayout backendLayout = computeTypeLayout(resolvedType, false);
 
                 if (const auto *arrayType = context().getAsConstantArrayType(resolvedType))
                 {
@@ -791,16 +630,21 @@ namespace UGLC::CodeGen
                     }
                     if (*dslLayout.arrayStride != *backendLayout.arrayStride)
                     {
-                        throwMismatch(resourceBinding, bindGroupDecl, path, "array stride", *dslLayout.arrayStride, *backendLayout.arrayStride);
+                        reportMismatch(resourceBinding, bindGroupDecl, path, "array stride", *dslLayout.arrayStride, *backendLayout.arrayStride);
+                        return;
                     }
 
                     path.emplace_back("[]");
                     validateType(arrayType->getElementType(), resourceBinding, bindGroupDecl, path);
                     path.pop_back();
+                    if (mVisitor.hasError())
+                    {
+                        return;
+                    }
 
                     if (dslLayout.size != backendLayout.size)
                     {
-                        throwMismatch(resourceBinding, bindGroupDecl, path, "size", dslLayout.size, backendLayout.size);
+                        reportMismatch(resourceBinding, bindGroupDecl, path, "size", dslLayout.size, backendLayout.size);
                     }
                     return;
                 }
@@ -808,61 +652,42 @@ namespace UGLC::CodeGen
                 const auto *recordDecl = getUserRecordDecl(resolvedType);
                 if (recordDecl != nullptr)
                 {
-                    const auto [dslRecordLayout, dslFields] = computeDslRecordLayout(recordDecl);
-                    const auto [recordLayout, backendFields] = computeRecordLayout(recordDecl);
+                    const auto [dslRecordLayout, dslFields] = computeRecordLayout(recordDecl, true);
+                    const auto [recordLayout, backendFields] = computeRecordLayout(recordDecl, false);
 
-                    for (const auto *field : recordDecl->fields())
+                    for (size_t index = 0; index < dslFields.size() && index < backendFields.size(); ++index)
                     {
-                        if (field == nullptr)
-                        {
-                            continue;
-                        }
-                        const auto dslFieldLayoutIter = std::find_if(dslFields.begin(), dslFields.end(), [field](const ShaderBackendFieldLayout &layout)
-                                                                     { return layout.field == field; });
-                        const auto fieldLayoutIter = std::find_if(backendFields.begin(), backendFields.end(), [field](const ShaderBackendFieldLayout &layout)
-                                                                  { return layout.field == field; });
-                        if (dslFieldLayoutIter == dslFields.end() || fieldLayoutIter == backendFields.end())
-                        {
-                            continue;
-                        }
-
+                        const clang::FieldDecl *field = dslFields[index].field;
                         path.emplace_back(field->getNameAsString());
-                        if (dslFieldLayoutIter->offset != fieldLayoutIter->offset)
+                        if (dslFields[index].offset != backendFields[index].offset)
                         {
-                            throwMismatch(resourceBinding, bindGroupDecl, path, "offset", dslFieldLayoutIter->offset, fieldLayoutIter->offset);
+                            reportMismatch(resourceBinding, bindGroupDecl, path, "offset", dslFields[index].offset, backendFields[index].offset);
+                            path.pop_back();
+                            return;
                         }
                         validateType(field->getType(), resourceBinding, bindGroupDecl, path);
                         path.pop_back();
+                        if (mVisitor.hasError())
+                        {
+                            return;
+                        }
                     }
 
                     if (dslRecordLayout.size != recordLayout.size)
                     {
                         const std::vector<std::string> sizeMismatchPath = pathForRecordSizeMismatch(recordDecl, path);
-                        throwMismatch(resourceBinding, bindGroupDecl, sizeMismatchPath, "size", dslRecordLayout.size, recordLayout.size);
+                        reportMismatch(resourceBinding, bindGroupDecl, sizeMismatchPath, "size", dslRecordLayout.size, recordLayout.size);
                     }
                     return;
                 }
 
                 if (dslLayout.size != backendLayout.size)
                 {
-                    throwMismatch(resourceBinding, bindGroupDecl, path, "size", dslLayout.size, backendLayout.size);
+                    reportMismatch(resourceBinding, bindGroupDecl, path, "size", dslLayout.size, backendLayout.size);
                 }
             }
         };
     } // namespace
-
-    void validateHLSLShaderBufferLayouts(const BaseASTVisitor &visitor, const BindGroupInfoMap &bindGroupInfoMap)
-    {
-        if (visitor.Context == nullptr)
-        {
-            return;
-        }
-        ShaderBufferLayoutValidator validator(visitor,
-                                              BufferLayoutPolicy::PackedRegister16,
-                                              "HLSL/Vulkan",
-                                              "HLSL constant-buffer");
-        validator.validateBindGroupInfoMap(bindGroupInfoMap);
-    }
 
     void validateMSLShaderBufferLayouts(const BaseASTVisitor &visitor, const BindGroupInfoMap &bindGroupInfoMap)
     {
@@ -871,16 +696,22 @@ namespace UGLC::CodeGen
             return;
         }
         ShaderBufferLayoutValidator validator(visitor,
-                                              BufferLayoutPolicy::NaturalStruct,
                                               "MSL/Metal",
                                               "Metal buffer-struct");
         validator.validateBindGroupInfoMap(bindGroupInfoMap);
     }
     void validateMSLConstructorArgumentBufferLayouts(const BaseASTVisitor &visitor, const clang::CXXRecordDecl &record)
     {
-        ShaderBufferLayoutValidator validator(visitor, BufferLayoutPolicy::NaturalStruct, "MSL/Metal", "Metal buffer-struct");
+        ShaderBufferLayoutValidator validator(visitor, "MSL/Metal", "Metal buffer-struct");
         for (const auto *field : record.fields())
+        {
             for (const auto *attribute : field->specific_attrs<clang::AnnotateAttr>())
-                if (attribute->getAnnotation().starts_with("Args")) validator.validateArgumentType(field->getType(), record, field);
+            {
+                if (attribute->getAnnotation().starts_with("Args"))
+                {
+                    validator.validateArgumentType(field->getType(), record, field);
+                }
+            }
+        }
     }
 } // namespace UGLC::CodeGen

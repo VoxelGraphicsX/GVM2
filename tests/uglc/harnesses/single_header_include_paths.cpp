@@ -53,8 +53,11 @@ static void verifyExpandedInclude(const fs::path &source,
 {
     writeSource(source, includes);
     UGLC::CodeGen::SingleHeaderGenerator generator;
-    generator.init(source, {}, dslRoots);
-    generator.create({});
+    std::string error;
+    if (!generator.init(source, {}, dslRoots, error) || !generator.create({}, error))
+    {
+        throw std::runtime_error("Failed to expand include " + includes + ": " + error);
+    }
     const auto &result = generator.getResult();
     const auto position = result.find(marker);
     if (position == std::string::npos || result.find(marker, position + marker.size()) != std::string::npos)
@@ -90,8 +93,11 @@ int main(int argc, char **argv)
     const std::string externalInclude = "#include \"../shared/dep.hpp\"";
     writeSource(source, externalInclude + "\n");
     UGLC::CodeGen::SingleHeaderGenerator externalGenerator;
-    externalGenerator.init(source, {});
-    externalGenerator.create({});
+    std::string error;
+    if (!externalGenerator.init(source, {}, {}, error) || !externalGenerator.create({}, error))
+    {
+        throw std::runtime_error("Failed external include run: " + error);
+    }
     const auto &externalResult = externalGenerator.getResult();
     if (externalResult.find(externalInclude) == std::string::npos ||
         externalResult.find("struct SharedDependency") != std::string::npos)
@@ -121,20 +127,16 @@ int main(int argc, char **argv)
     writeSource(other / "collision.hpp", "struct SecondCandidate {};\n");
     writeSource(source, "#include \"collision.hpp\"\n");
     UGLC::CodeGen::SingleHeaderGenerator ambiguousGenerator;
-    ambiguousGenerator.init(source, {shared, other}, {shared, other});
-    bool rejected = false;
-    try
+    if (!ambiguousGenerator.init(source, {shared, other}, {shared, other}, error))
     {
-        ambiguousGenerator.create({});
+        throw std::runtime_error("Failed to initialize ambiguous generator: " + error);
     }
-    catch (const std::runtime_error &error)
+    error.clear();
+    const bool created = ambiguousGenerator.create({}, error);
+    if (created || error.find("Multiple include paths found for: collision.hpp") == std::string::npos)
     {
-        if (std::string(error.what()).find("Multiple include paths found for: collision.hpp") == std::string::npos)
-            throw;
-        rejected = true;
+        throw std::runtime_error("Distinct files with the same include name must remain ambiguous. Got: " + error);
     }
-    if (!rejected)
-        throw std::runtime_error("Distinct files with the same include name must remain ambiguous.");
     std::cout << "distinct_files_rejected_ok\n";
     return 0;
 }

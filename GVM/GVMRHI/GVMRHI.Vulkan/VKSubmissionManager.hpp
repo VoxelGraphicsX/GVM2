@@ -1,31 +1,83 @@
 #pragma once
 
 #include "VKCommon.hpp"
-#include "VKSubmissionState.hpp"
+#include "VKSubmissionTimeline.hpp"
+#include <GVMRHI/Private/UploadPageAllocator.hpp>
 
+#include <EASTL/deque.h>
 #include <EASTL/functional.h>
+#include <EASTL/shared_ptr.h>
 #include <EASTL/string.h>
 #include <EASTL/vector.h>
 
 #include <EASTL/atomic.h>
 #include <chrono>
+#include <cstdint>
+#include <mutex>
 
 namespace GVM::RHI::Vulkan
 {
-    class VKDevice;
-
-    namespace QueueDiagnostics
+    struct VKUploadSlice
     {
-        /** Per-submission diagnostic counters collected for submit logging; empty when GVM_LOGGING_ENABLED=0. */
-        struct SubmissionStatistics
-        {
-#if GVM_LOGGING_ENABLED
-            size_t retainedBufferCount = 0u;
-            size_t retainedTextureCount = 0u;
-            size_t totalPassCount = 0u;
-#endif
-        };
-    } // namespace QueueDiagnostics
+        vk::Buffer buffer = nullptr;
+        uint64_t offset = 0u;
+        void *mappedData = nullptr;
+    };
+
+    /** One persistently mapped VMA transfer-source staging page and its capacity. */
+    struct VKUploadPage
+    {
+        vk::Buffer buffer = nullptr;
+        VmaAllocation allocation = nullptr;
+        uint8_t *mappedData = nullptr;
+        uint64_t size = 0u;
+    };
+
+    /** Stages CPU uploads into persistently mapped VMA pages that recycle after their consuming submissions retire. */
+    class VKUploadAllocator final
+    {
+    public:
+        static constexpr uint64_t DefaultAlignment = 256u;
+
+        VKUploadAllocator() = default;
+        ~VKUploadAllocator() = default;
+
+        void init(VKDevice *device);
+        [[nodiscard]] eastl::optional<VKUploadSlice> tryAllocateAndWrite(const void *data, uint64_t size, uint64_t alignment = DefaultAlignment);
+        [[nodiscard]] VKUploadSlice allocateAndWrite(const void *data, uint64_t size, uint64_t alignment = DefaultAlignment);
+        void onSubmission(VKSubmissionSerial serial);
+        void onCompleted(uint64_t lastRetiredSubmissionId);
+        void destroy();
+
+    private:
+        VKDevice *mDevice = nullptr;
+        Private::UploadPageAllocator<VKUploadPage> mPages;
+    };
+    /// Owns an encoder's exclusive pool and its body plus lazily allocated submission barriers until retirement.
+    struct VKCommandBufferContext
+    {
+        vk::UniqueCommandPool commandPool;
+        vk::CommandBuffer commandBuffer = nullptr;
+        vk::CommandBuffer prologue = nullptr;
+        vk::CommandBuffer epilogue = nullptr;
+    };
+
+    /// Thread-safe free-list pool of per-encoder command pools and primary command buffers.
+    class VKQueueCommandContextPool final
+    {
+    public:
+        void init(vk::Device device, uint32_t queueFamilyIndex);
+        void destroy();
+        [[nodiscard]] eastl::shared_ptr<VKCommandBufferContext> tryAcquire();
+        [[nodiscard]] eastl::shared_ptr<VKCommandBufferContext> acquire();
+        void recycle(eastl::shared_ptr<VKCommandBufferContext> context);
+
+    private:
+        mutable std::mutex mMutex;
+        vk::Device mDevice = nullptr;
+        uint32_t mQueueFamilyIndex = 0u;
+        eastl::vector<eastl::shared_ptr<VKCommandBufferContext>> mAvailableCommandContexts;
+    };
 
     class VKSubmissionManager final
     {
@@ -34,38 +86,28 @@ namespace GVM::RHI::Vulkan
         {
             uint64_t submissionId = 0u;
             eastl::vector<CommandEncoder> encoders;
-            QueueDiagnostics::SubmissionStatistics statistics = {};
-            bool internalPresentSubmit = false;
             std::chrono::steady_clock::time_point submittedAt = {};
         };
 
-        struct SubmissionStatusSnapshot
+        /** Bundles all inputs for one timeline-tracked Vulkan queue submit2 call. */
+        struct TrackedSubmitRequest
         {
-            uint64_t submissionId = 0u;
-            double ageMs = 0.0;
-            bool tracked = false;
-            bool completed = false;
-            bool signaled = false;
-            bool internalPresentSubmit = false;
+            vk::Queue queue = {};
+            const eastl::vector<vk::CommandBuffer> *commandBuffers = nullptr;
+            const eastl::vector<vk::SemaphoreSubmitInfo> *waitSemaphores = nullptr;
+            const eastl::vector<vk::SemaphoreSubmitInfo> *signalSemaphores = nullptr;
+            const eastl::vector<CommandEncoder> *encoders = nullptr;
+            bool countUserSubmit = false;
+            const char *submitKind = nullptr;
         };
 
         void init(VKDevice &device, const eastl::string &queueName);
         void destroy();
-        /// Releases retained encoders without reporting completion after the device idle wait returned device loss.
-        void discardLostSubmissions(const eastl::function<void(InFlightSubmission &)> &discard);
 
-        // Executes one already-assembled queue submit and begins timeline-backed tracking.
+        /** Executes one already-assembled queue submit and begins timeline-backed tracking. */
         [[nodiscard]]
         VKSubmissionSerial executeTrackedSubmit(
-            vk::Queue queue,
-            const eastl::vector<vk::CommandBuffer> &commandBuffers,
-            const eastl::vector<vk::SemaphoreSubmitInfo> &waitSemaphores,
-            const eastl::vector<vk::SemaphoreSubmitInfo> &signalSemaphores,
-            const eastl::vector<CommandEncoder> &encoders,
-            bool internalPresentSubmit,
-            bool countUserSubmit,
-            const QueueDiagnostics::SubmissionStatistics &statistics,
-            const char *submitKind,
+            const TrackedSubmitRequest &request,
             eastl::shared_ptr<VKSubmissionState> *completion = nullptr);
 
         [[nodiscard]]
@@ -77,52 +119,37 @@ namespace GVM::RHI::Vulkan
         /// Returns the retained queue timeline so host waits can release the device submission lock before blocking.
         [[nodiscard]] const eastl::shared_ptr<VKSubmissionTimeline> &timeline() const;
 
-        [[nodiscard]]
-        uint64_t getUserSubmitCount() const;
-
-        [[nodiscard]]
-        uint64_t getBackendSubmitCount() const;
-
-        [[nodiscard]]
-        uint64_t getPresentInternalSubmitCount() const;
-
-        [[nodiscard]]
-        VKSubmissionSerial getMostRecentSubmissionSerial() const;
-
-        [[nodiscard]]
-        VKSubmissionSerial getOldestSubmissionSerial() const;
-
-        [[nodiscard]]
-        uint64_t getLastRetiredSubmissionId() const;
+        [[nodiscard]] uint64_t getUserSubmitCount() const;
+        [[nodiscard]] uint64_t getBackendSubmitCount() const;
+        [[nodiscard]] VKSubmissionSerial getMostRecentSubmissionSerial() const;
+        [[nodiscard]] VKSubmissionSerial getOldestSubmissionSerial() const;
+        [[nodiscard]] uint64_t getLastRetiredSubmissionId() const;
 
         /** Returns whether the submission with the given serial has been retired; serial 0 is always retired. */
-        [[nodiscard]]
-        bool isRetired(VKSubmissionSerial serial) const;
+        [[nodiscard]] bool isRetired(VKSubmissionSerial serial) const;
 
-        [[nodiscard]]
-        size_t pollCompletedSubmissions(const eastl::function<void(InFlightSubmission &submission)> &onRetired);
+        /** Returns whether the submission with the given serial has been signaled on the timeline semaphore. */
+        [[nodiscard]] bool isSubmissionSignaled(VKSubmissionSerial serial) const;
 
-        /** Unlocked body of waitForSubmission; the public method maps vk::DeviceLostError to the device-lost state. */
-        void waitForSubmissionImpl(
-            VKSubmissionSerial serial,
+        [[nodiscard]] size_t pollCompletedSubmissions(
             const eastl::function<void(InFlightSubmission &submission)> &onRetired);
-
-        void waitForSubmission(
-            VKSubmissionSerial serial,
-            const eastl::function<void(InFlightSubmission &submission)> &onRetired);
-
-        [[nodiscard]]
-        bool trySampleSubmissionStatus(VKSubmissionSerial serial, SubmissionStatusSnapshot &outStatus) const;
 
     private:
+        /** Validates that the submission manager is initialized and all request fields are non-null. */
+        void validateTrackedSubmitRequest(const TrackedSubmitRequest &request) const;
+        /** Records pre-built tracking metadata and submission counters after vkQueueSubmit2 succeeds without allocating. */
+        void recordAcceptedSubmission(
+            const TrackedSubmitRequest &request,
+            eastl::shared_ptr<VKSubmissionState> &&acceptedCompletion,
+            eastl::shared_ptr<VKSubmissionState> *outCompletion) noexcept;
+
         VKDevice *mDevice = nullptr;
         eastl::string mQueueName;
-        eastl::vector<InFlightSubmission> mInFlightSubmissions;
+        eastl::deque<InFlightSubmission> mInFlightSubmissions;
         eastl::shared_ptr<VKSubmissionTimeline> mTimeline;
         uint64_t mNextSubmissionId = 1u;
         uint64_t mUserSubmitCount = 0u;
         uint64_t mBackendSubmitCount = 0u;
-        uint64_t mPresentInternalSubmitCount = 0u;
         VKSubmissionSerial mMostRecentSubmissionSerial = 0u;
         eastl::atomic<uint64_t> mLastRetiredSubmissionId = 0u;
         uint64_t mLastFrontNotReadyLoggedSubmissionId = 0u;

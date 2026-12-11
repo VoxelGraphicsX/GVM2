@@ -31,17 +31,24 @@ int main()
     }
 
     UGLC::CodeGen::SingleHeaderGenerator generator;
+    std::string error;
 
-    generator.init((caseOneDir / "main.hpp").string(), {caseOneDir});
-    generator.create({});
+    if (!generator.init((caseOneDir / "main.hpp").string(), {caseOneDir}, {}, error) ||
+        !generator.create({}, error))
+    {
+        throw std::runtime_error("first run failed: " + error);
+    }
     std::string first = generator.getResult();
     if (first.find("FromCaseOne") == std::string::npos || first.find("RunOneMarker") == std::string::npos)
     {
         throw std::runtime_error("first run did not include expected case-one content");
     }
 
-    generator.init((caseTwoDir / "main.hpp").string(), {caseTwoDir});
-    generator.create({});
+    if (!generator.init((caseTwoDir / "main.hpp").string(), {caseTwoDir}, {}, error) ||
+        !generator.create({}, error))
+    {
+        throw std::runtime_error("second run failed: " + error);
+    }
     std::string second = generator.getResult();
     if (second.find("FromCaseTwo") == std::string::npos || second.find("RunTwoMarker") == std::string::npos)
     {
@@ -64,8 +71,11 @@ int main()
         fs::weakly_canonical(cacheCaseRoot / "shared_target.hpp").string(),
         "struct FromMemoryCacheCase {};\n"
     );
-    cachedGenerator.init((cacheCaseRoot / "main.hpp").string(), {});
-    cachedGenerator.create(loadedFiles);
+    if (!cachedGenerator.init((cacheCaseRoot / "main.hpp").string(), {}, {}, error) ||
+        !cachedGenerator.create(loadedFiles, error))
+    {
+        throw std::runtime_error("cached run failed: " + error);
+    }
     std::string cachedResult = cachedGenerator.getResult();
     if (cachedResult.find("FromMemoryCacheCase") == std::string::npos)
     {
@@ -94,8 +104,11 @@ int main()
     }
 
     UGLC::CodeGen::SingleHeaderGenerator rawStringGenerator;
-    rawStringGenerator.init((rawStringDir / "main.hpp").string(), {rawStringDir});
-    rawStringGenerator.create({});
+    if (!rawStringGenerator.init((rawStringDir / "main.hpp").string(), {rawStringDir}, {}, error) ||
+        !rawStringGenerator.create({}, error))
+    {
+        throw std::runtime_error("raw string run failed: " + error);
+    }
     std::string rawStringResult = rawStringGenerator.getResult();
     if (rawStringResult.find("IncludedAfterShaderArtifact") == std::string::npos)
     {

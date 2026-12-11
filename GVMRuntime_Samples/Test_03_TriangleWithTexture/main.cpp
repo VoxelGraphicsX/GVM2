@@ -10,10 +10,10 @@ int main()
     try
     {
         GVM::Samples::SampleWindowCreateInfo windowInfo;
-        windowInfo.title = "GVM Test03 Triangle With Texture Vulkan";
+        windowInfo.title = "GVM Test03 Triangle With Texture";
         windowInfo.width = 640;
         windowInfo.height = 480;
-        windowInfo.preferredGraphicsBackend = GVM::RHI::GraphicsBackend::Vulkan;
+        windowInfo.preferredGraphicsBackend = GVM::Samples::defaultSampleGraphicsBackend();
 
         GVM::Samples::SampleWindowManager window(windowInfo);
         eastl::unique_ptr<GVM::Samples::ISampleApplication> app = GVM::Samples::createSampleApplication(window);

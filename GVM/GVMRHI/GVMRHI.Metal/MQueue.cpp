@@ -1,46 +1,107 @@
-#include "MSubmissionState.hpp"
-#include <EASTL/unordered_map.h>
-#include <EASTL/unordered_set.h>
 #include "MQueue.hpp"
-#include "MCommandEncoder.hpp"
-#include "MAutoReleasePool.hpp"
-#include "MBuffer.hpp"
 #include "MBlitPassEncoder.hpp"
+#include "MBuffer.hpp"
 #include "MCommandEncoder.hpp"
 #include "MDevice.hpp"
 #include "MEnumUtils.hpp"
 #include "MTexture.hpp"
-#include "MTextureCopyUtils.hpp"
-#include "MUtilShaders/MUtilShaders.hpp"
 #include <EASTL/make_intrusive.h>
+#include <EASTL/unordered_map.h>
 #include <GVMRHI/GVMCpuProbe.hpp>
+#include <GVMRHI/Private/MappedBufferScope.hpp>
 #include <GVMRHI/Private/TextureCopyFootprint.hpp>
 #include <algorithm>
 #include <cstring>
-#include <stdexcept>
 #include <string>
+
 namespace GVM::RHI::Metal
 {
     namespace
     {
         constexpr eastl::string_view QueueProbeCategory = "gvmrhi.metal.queue";
+
+        /** Formats a failed Metal command buffer error message for immediate fatal termination. */
+        void appendCommandBufferError(const MCommittedCommandBuffer &entry, std::string &messages)
+        {
+            const auto *error = entry.commandBuffer->error();
+            const auto *loc = error != nullptr ? error->localizedDescription() : nullptr;
+            const auto *dbg = error != nullptr ? error->debugDescription() : nullptr;
+            if (!messages.empty())
+            {
+                messages += "; ";
+            }
+            messages += "Metal command buffer '";
+            messages += entry.role;
+            messages += "' failed: ";
+            messages += loc != nullptr ? loc->cString(NS::UTF8StringEncoding) : "";
+            messages += " ";
+            messages += dbg != nullptr ? dbg->cString(NS::UTF8StringEncoding) : "";
+        }
+
+        /** Ends and clears an active Metal pass encoder handle when non-null. */
+        template <typename PassHandle>
+        void endAndResetPass(PassHandle &pass)
+        {
+            if (pass)
+            {
+                pass->end();
+                pass = nullptr;
+            }
+        }
+
+        /** Returns the localized error text from a Metal command buffer, or fallback if unavailable. */
+        const char *commandBufferErrorText(const MTL::CommandBuffer *cb, const char *fallback)
+        {
+            const auto *error = cb != nullptr ? cb->error() : nullptr;
+            const auto *desc = error != nullptr ? error->localizedDescription() : nullptr;
+            const char *text = desc != nullptr ? desc->cString(NS::UTF8StringEncoding) : nullptr;
+            return text != nullptr ? text : fallback;
+        }
+
+        /** Validates texture transfer target, mip level, optional host buffer, and optional CopySrc usage. */
+        Private::TextureCopyFootprint validateTextureTransfer(
+            const ImageCopyTexture &target,
+            const void *data,
+            uint64_t dataSize,
+            bool checkHostBuffer,
+            bool requireCopySrc,
+            const TextureDataLayout &layout,
+            const Extent3D &size,
+            uint64_t rowAlignment,
+            const char *apiName)
+        {
+            GVM_REQUIRE(!target.texture.isNull(), "Texture transfer received a null texture.");
+            GVM_REQUIRE(target.mipLevel < target.texture->getMipLevelCount(), "Texture transfer mip level exceeds texture mip count.");
+            GVM_REQUIRE(!checkHostBuffer || data != nullptr || dataSize == 0u,
+                "Texture transfer received null host data for a non-zero transfer.");
+            GVM_REQUIRE(!requireCopySrc || (static_cast<MTexture *>(target.texture.get())->getUsage() & TextureUsage::CopySrc) != 0u,
+                "Texture readback requires source texture with TextureUsage::CopySrc.");
+            const auto fp = Private::computeTextureCopyFootprint(apiName, target.texture->getFormat(), layout, size, rowAlignment);
+            GVM_REQUIRE(!checkHostBuffer || fp.minimumDataBytes <= dataSize,
+                "Texture transfer dataSize is smaller than the requested texture region.");
+            return fp;
+        }
+
+        /** Validates that [offset, offset + size) fits inside range and its underlying buffer storage. */
+        void validateTransferRange(const BufferRange &range, uint64_t size, const void *ptr)
+        {
+            GVM_REQUIRE(!range.buffer.isNull(), "Buffer transfer received a null buffer.");
+            if (size == 0u)
+            {
+                return;
+            }
+            GVM_REQUIRE(ptr != nullptr, "Buffer transfer received null data for a non-zero transfer.");
+            const uint64_t storageSize = range.buffer->getStorageSize();
+            const uint64_t remaining = range.offset >= storageSize ? 0u : (storageSize - range.offset);
+            GVM_REQUIRE(size <= std::min(range.size, remaining), "Buffer transfer size exceeds the BufferRange.");
+        }
     } // namespace
 
-    MQueue::MQueue()
-    {
-    }
     void MQueue::init(MDevice *device, const eastl::string &queueName, MTL::CommandQueue *native, uint32_t maxCommandBufferCount)
     {
-        GVMCpuProbeScopeDetail(
-            device,
-            QueueProbeCategory,
-            "MQueue::init",
-            "queue={} frame_count={}",
-            queueName.c_str(),
-            device != nullptr ? device->MAX_FRAME_COUNT : 0);
-        // if (mQueueName == "CopyQueue")
-        // activateGCPool();
-        this->mDevice = device;
+        GVMCpuProbeScopeDetail(device, QueueProbeCategory, "MQueue::init", "queue={} frame_count={}",
+            queueName.c_str(), device != nullptr ? device->MAX_FRAME_COUNT : 0);
+        mDevice = device;
         if (mDevice != nullptr)
         {
             if (native != nullptr)
@@ -51,36 +112,25 @@ namespace GVM::RHI::Metal
             else
             {
                 mNativeQueue = mDevice->getNativeDevice()->newCommandQueue(DefaultMaxCommandBufferCount);
-                if (mNativeQueue != nullptr)
-                {
-                    mMaxCommandBufferCount = DefaultMaxCommandBufferCount;
-                }
-                else
+                mMaxCommandBufferCount = mNativeQueue != nullptr ? DefaultMaxCommandBufferCount : 64u;
+                if (mNativeQueue == nullptr)
                 {
                     mNativeQueue = mDevice->getNativeDevice()->newCommandQueue();
-                    mMaxCommandBufferCount = 64u;
                 }
             }
-            if (mNativeQueue == nullptr)
-            {
-                throw std::runtime_error("Metal could not allocate its main command queue.");
-            }
+            GVM_REQUIRE(mNativeQueue != nullptr, "Metal could not allocate its main command queue.");
             mNativeQueue->setLabel(NS::String::string(queueName.c_str(), NS::UTF8StringEncoding));
+            mDevice->attachResidencySetToQueue(mNativeQueue);
             mQueueEvent = NS::TransferPtr(mDevice->getNativeDevice()->newEvent());
-            if (!mQueueEvent)
-            {
-                throw std::runtime_error("Metal could not allocate a queue synchronization event.");
-            }
-            mNextEventValue = 1;
+            mBindlessSyncEvent = NS::TransferPtr(mDevice->getNativeDevice()->newEvent());
+            GVM_REQUIRE(mQueueEvent.get() != nullptr && mBindlessSyncEvent.get() != nullptr,
+                "Metal could not allocate queue synchronization events.");
+            mNextEventValue = 1u;
+            mNextBindlessEventValue = 1u;
+            mPendingBindlessWaitValue = 0u;
         }
         mQueueName = queueName;
         mUploadAllocator.init(mDevice, mQueueName);
-
-        const ShaderModule copyShader = mDevice->createShaderModule({
-            .label = "BufferCopyMultipleRegionShader",
-            .code = getCopyBufferToBufferMultipleRegion(),
-        });
-        mBufferCopyMultipleRegionExecutor.init(*mDevice, {.module = copyShader, .entryPoint = "executeCopyBufferCommands"});
     }
 
     TimestampQuerySupport MQueue::getTimestampQuerySupport() const
@@ -88,568 +138,360 @@ namespace GVM::RHI::Metal
         return mDevice != nullptr ? mDevice->getTimestampQuerySupport() : TimestampQuerySupport{};
     }
 
-    uint32_t MQueue::getMaxUnsubmittedCommandEncoderCount() const
-    {
-        return eastl::max(8u, mMaxCommandBufferCount / 2u);
-    }
+    uint32_t MQueue::getMaxUnsubmittedCommandEncoderCount() const { return eastl::max(8u, mMaxCommandBufferCount / 2u); }
+    MTL::CommandQueue *MQueue::getNativeQueue() const { return mNativeQueue; }
+    MDevice *MQueue::getDevice() const { return mDevice; }
 
     CommandEncoder MQueue::createCommandEncoder()
     {
-        mDevice->getLostState().throwIfLost("MQueue::createCommandEncoder");
+        GVM_REQUIRE(mDevice != nullptr && mNativeQueue != nullptr,
+            "MQueue::createCommandEncoder called on a destroyed or uninitialized Metal queue.");
+        mDevice->ensureUsable("MQueue::createCommandEncoder");
         const auto autoreleasePool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-        GVMCpuProbeScopeDetail(
-            mDevice,
-            QueueProbeCategory,
-            "MQueue::createCommandEncoder",
-            "queue={}",
-            mQueueName.c_str());
-        MTL::CommandBuffer *commandBuffer = nullptr;
-        auto cmdDesp = MTL::CommandBufferDescriptor::alloc()->init();
-        cmdDesp->setErrorOptions(MTL::CommandBufferErrorOptionEncoderExecutionStatus);
-        commandBuffer = mNativeQueue->commandBuffer(cmdDesp);
-        cmdDesp->release();
-
-        eastl::intrusive_ptr<MCommandEncoder> encoder = eastl::make_intrusive<MCommandEncoder>();
-        encoder->init(this->mDevice, commandBuffer, {});
+        GVMCpuProbeScopeDetail(mDevice, QueueProbeCategory, "MQueue::createCommandEncoder", "queue={}", mQueueName.c_str());
+        const auto cmdDesc = NS::TransferPtr(MTL::CommandBufferDescriptor::alloc()->init());
+        cmdDesc->setErrorOptions(MTL::CommandBufferErrorOptionEncoderExecutionStatus);
+        auto encoder = eastl::make_intrusive<MCommandEncoder>();
+        encoder->init(mDevice, mNativeQueue->commandBuffer(cmdDesc.get()), {});
         return encoder;
     }
+
+    Buffer MQueue::createReadbackStagingBuffer(const char *suffix, uint64_t bytes)
+    {
+        return mDevice->createBuffer({
+            mQueueName + suffix + eastl::to_string(mReadbackSerial++),
+            BufferUsage::CopyDst | BufferUsage::MapRead,
+            bytes,
+        });
+    }
+
     void MQueue::writeBuffer(BufferRange buffer, void const *data, uint64_t size)
     {
         std::lock_guard lock(mSubmitMutex);
-        mDevice->getLostState().throwIfLost("MQueue::writeBuffer");
-        if (buffer.buffer.isNull() || buffer.buffer.get() == nullptr)
+        mDevice->ensureUsable("MQueue::writeBuffer");
+        validateTransferRange(buffer, size, data);
+        if (size != 0u)
         {
-            throw std::invalid_argument("MQueue::writeBuffer received a null destination buffer.");
+            mUploadAllocator.writeBufferToCommand(getOrCreateTopBlitPassEncoder(), buffer, data, size);
         }
-        if (size == 0u)
-        {
-            return;
-        }
-
-        if (data == nullptr)
-        {
-            throw std::invalid_argument("MQueue::writeBuffer received null source data for a non-zero upload.");
-        }
-
-        const uint64_t storageSize = buffer.buffer->getStorageSize();
-        const uint64_t remainingBytes = buffer.offset >= storageSize ? 0u : (storageSize - buffer.offset);
-        const uint64_t writableBytes = std::min(buffer.size, remainingBytes);
-        if (size > writableBytes)
-        {
-            throw std::out_of_range("MQueue::writeBuffer upload size exceeds the destination BufferRange.");
-        }
-
-        mUploadAllocator.writeBufferToCommand(getOrCreateTopBlitPassEncoder(), buffer, data, size);
     }
 
     void MQueue::readBuffer(BufferRange buffer, void *data, uint64_t size)
     {
         std::lock_guard lock(mSubmitMutex);
-        mDevice->getLostState().throwIfLost("MQueue::readBuffer");
-        GVMCpuProbeScopeDetail(
-            mDevice,
-            QueueProbeCategory,
-            "MQueue::readBuffer",
-            "queue={} size={} offset={} range_size={}",
-            mQueueName.c_str(),
-            size,
-            buffer.offset,
-            buffer.size);
-        if (buffer.buffer.isNull() || buffer.buffer.get() == nullptr)
-        {
-            throw std::invalid_argument("MQueue::readBuffer received a null source buffer.");
-        }
+        mDevice->ensureUsable("MQueue::readBuffer");
+        GVMCpuProbeScopeDetail(mDevice, QueueProbeCategory, "MQueue::readBuffer",
+            "queue={} size={} offset={} range_size={}", mQueueName.c_str(), size, buffer.offset, buffer.size);
+        validateTransferRange(buffer, size, data);
         if (size == 0u)
         {
             return;
         }
-
-        if (data == nullptr)
+        auto *srcBuf = static_cast<MBuffer *>(buffer.buffer.get());
+        if ((srcBuf->getUsage() & BufferUsage::MapRead) != 0u)
         {
-            throw std::invalid_argument("MQueue::readBuffer received null destination data for a non-zero readback.");
-        }
-
-        const uint64_t storageSize = buffer.buffer->getStorageSize();
-        const uint64_t remainingBytes = buffer.offset >= storageSize ? 0u : (storageSize - buffer.offset);
-        const uint64_t readableBytes = std::min(buffer.size, remainingBytes);
-        if (size > readableBytes)
-        {
-            throw std::out_of_range("MQueue::readBuffer readback size exceeds the source BufferRange.");
-        }
-
-        auto *sourceBuffer = static_cast<MBuffer *>(buffer.buffer.get());
-        if ((sourceBuffer->getUsage() & BufferUsage::MapRead) != 0)
-        {
-            getOrCreateReadbackCommandEncoder();
-            mPendingBufferReadbacks.push_back({
-                .source = BufferRange(buffer.buffer, buffer.offset, size),
-                .stagingBuffer = Buffer(),
-                .destination = data,
-                .size = size,
-                .usesDirectMapping = true,
-            });
+            ensureCommandEncoder(mReadbackCommandEncoder);
+            mPendingBufferReadbacks.push_back({BufferRange(buffer.buffer, buffer.offset, size), Buffer(), data, size, true});
             return;
         }
-
-        if ((sourceBuffer->getUsage() & BufferUsage::CopySrc) == 0)
-        {
-            throw std::invalid_argument("MQueue::readBuffer requires the source buffer to support MapRead or CopySrc.");
-        }
-
-        auto stagingBuffer = mDevice->createBuffer({
-            .label = mQueueName + "_ReadbackBuffer_" + eastl::to_string(mReadbackSerial++),
-            .usage = BufferUsage::CopyDst | BufferUsage::MapRead,
-            .size = size,
-        });
-        getOrCreateReadbackBlitPassEncoder()->copyBufferToBuffer(BufferRange(buffer.buffer, buffer.offset, size), BufferRange(stagingBuffer, 0, size));
-        mPendingBufferReadbacks.push_back({
-            .source = BufferRange(),
-            .stagingBuffer = stagingBuffer,
-            .destination = data,
-            .size = size,
-            .usesDirectMapping = false,
-        });
+        GVM_REQUIRE((srcBuf->getUsage() & BufferUsage::CopySrc) != 0u,
+            "MQueue::readBuffer requires the source buffer to support MapRead or CopySrc.");
+        Buffer staging = createReadbackStagingBuffer("_ReadbackBuffer_", size);
+        getOrCreateReadbackBlitPassEncoder()->copyBufferToBuffer(BufferRange(buffer.buffer, buffer.offset, size), BufferRange(staging, 0u, size));
+        mPendingBufferReadbacks.push_back({BufferRange(), staging, data, size, false});
     }
 
-    void MQueue::writeTexture(const ImageCopyTexture &destination, void const *data, uint64_t dataSize, const TextureDataLayout &dataLayout, const Extent3D &writeSize)
+    void MQueue::writeTexture(const ImageCopyTexture &dst, void const *data, uint64_t dataSize, const TextureDataLayout &layout, const Extent3D &size)
     {
         std::lock_guard lock(mSubmitMutex);
-        writeTextureLocked(destination, data, dataSize, dataLayout, writeSize);
+        writeTextureLocked(dst, data, dataSize, layout, size);
     }
 
-    void MQueue::writeTextureLocked(const ImageCopyTexture &destination, void const *data, uint64_t dataSize, const TextureDataLayout &dataLayout, const Extent3D &writeSize)
+    void MQueue::writeTextureLocked(const ImageCopyTexture &dst, void const *data, uint64_t dataSize, const TextureDataLayout &layout, const Extent3D &size)
     {
-        mDevice->getLostState().throwIfLost("MQueue::writeTexture");
-        if (destination.texture.isNull() || destination.texture.get() == nullptr)
+        mDevice->ensureUsable("MQueue::writeTexture");
+        const auto fp = validateTextureTransfer(dst, data, dataSize, true, false, layout, size, Detail::MetalTextureBytesPerRowAlignment, "MQueue::writeTexture");
+        if (size.width == 0u || size.height == 0u || size.depth == 0u)
         {
-            throw std::invalid_argument("MQueue::writeTexture received a null destination texture.");
+            return;
         }
-        if (destination.mipLevel >= destination.texture->getMipLevelCount())
-        {
-            throw std::out_of_range("MQueue::writeTexture mip level exceeds the destination texture mip count.");
-        }
-        if (data == nullptr && dataSize != 0u)
-        {
-            throw std::invalid_argument("MQueue::writeTexture received null source data for a non-zero upload.");
-        }
-        const auto footprint = Private::computeTextureCopyFootprint("MQueue::writeTexture", destination.texture->getFormat(), dataLayout, writeSize, Detail::MetalTextureBytesPerRowAlignment);
-        if (footprint.minimumDataBytes > dataSize)
-        {
-            throw std::invalid_argument("MQueue::writeTexture dataSize is smaller than the requested texture region.");
-        }
-        mUploadAllocator.writeTextureToCommand(getOrCreateTopBlitPassEncoder(), destination, data, dataLayout, writeSize, footprint);
+        mUploadAllocator.writeTextureToCommand(getOrCreateTopBlitPassEncoder(), dst, data, layout, size, fp);
     }
 
-    void MQueue::readTexture(const ImageCopyTexture &source, void *data, uint64_t dataSize, const TextureDataLayout &dataLayout, const Extent3D &readSize)
+    void MQueue::readTexture(const ImageCopyTexture &src, void *data, uint64_t dataSize, const TextureDataLayout &layout, const Extent3D &readSize)
     {
         std::lock_guard lock(mSubmitMutex);
-        mDevice->getLostState().throwIfLost("MQueue::readTexture");
-        if (source.texture.isNull() || source.texture.get() == nullptr)
+        mDevice->ensureUsable("MQueue::readTexture");
+        const auto fp = validateTextureTransfer(src, data, dataSize, true, true, layout, readSize, Detail::MetalTextureBytesPerRowAlignment, "MQueue::readTexture");
+        if (readSize.width == 0u || readSize.height == 0u || readSize.depth == 0u)
         {
-            throw std::invalid_argument("MQueue::readTexture received a null source texture.");
+            return;
         }
-        if (source.mipLevel >= source.texture->getMipLevelCount())
-        {
-            throw std::out_of_range("MQueue::readTexture mip level exceeds the source texture mip count.");
-        }
-        if (data == nullptr && dataSize != 0u)
-        {
-            throw std::invalid_argument("MQueue::readTexture received null destination data for a non-zero readback.");
-        }
-
-        auto *sourceTexture = static_cast<MTexture *>(source.texture.get());
-        if ((sourceTexture->getUsage() & TextureUsage::CopySrc) == 0)
-        {
-            throw std::invalid_argument("MQueue::readTexture requires the source texture to support CopySrc.");
-        }
-
-        const auto footprint = Private::computeTextureCopyFootprint("MQueue::readTexture", source.texture->getFormat(), dataLayout, readSize, Detail::MetalTextureBytesPerRowAlignment);
-        if (footprint.minimumDataBytes > dataSize)
-        {
-            throw std::invalid_argument("MQueue::readTexture dataSize is smaller than the requested texture region.");
-        }
-        auto stagingBuffer = mDevice->createBuffer({
-            .label = mQueueName + "_ReadbackTextureBuffer_" + eastl::to_string(mReadbackSerial++),
-            .usage = BufferUsage::CopyDst | BufferUsage::MapRead,
-            .size = footprint.stagingBytes,
-        });
-
+        Buffer staging = createReadbackStagingBuffer("_ReadbackTextureBuffer_", fp.stagingBytes);
         getOrCreateReadbackBlitPassEncoder()->copyTextureToBuffer(
-            source,
-            {
-                .layout =
-                    {
-                        .offset = 0,
-                        .bytesPerRow = static_cast<uint32_t>(footprint.stagingBytesPerRow),
-                        .rowsPerImage = static_cast<uint32_t>(footprint.rowsPerImage),
-                    },
-                .buffer = stagingBuffer,
-            },
-            readSize);
-
+            src, {{0u, static_cast<uint32_t>(fp.stagingBytesPerRow), static_cast<uint32_t>(fp.rowsPerImage)}, staging}, readSize);
         mPendingTextureReadbacks.push_back({
-            .stagingBuffer = stagingBuffer,
-            .destination = static_cast<uint8_t *>(data) + dataLayout.offset,
-            .tightRowBytes = footprint.tightRowBytes,
-            .stagingBytesPerRow = footprint.stagingBytesPerRow,
-            .stagingBytesPerImage = footprint.stagingBytesPerImage,
-            .destinationBytesPerRow = footprint.bytesPerRow,
-            .destinationBytesPerImage = footprint.bytesPerImage,
-            .rowCount = footprint.blocksY,
-            .depth = readSize.depth,
+            staging, static_cast<uint8_t *>(data) + layout.offset, fp.tightRowBytes,
+            fp.stagingBytesPerRow, fp.stagingBytesPerImage, fp.bytesPerRow, fp.bytesPerImage, fp.blocksY, readSize.depth,
         });
     }
 
-    void MQueue::uploadTexture(Texture destination, void const *data, uint64_t dataStorageBytes, const eastl::vector<uint64_t> &mipmapOffsetBytes)
+    void MQueue::uploadTexture(Texture dst, void const *data, uint64_t dataStorageBytes, const eastl::vector<uint64_t> &mipOffsets)
     {
         std::lock_guard lock(mSubmitMutex);
-        mDevice->getLostState().throwIfLost("MQueue::uploadTexture");
-        if (destination.isNull() || data == nullptr)
-            throw std::invalid_argument("MQueue::uploadTexture requires a valid destination texture and source data.");
-        if (mipmapOffsetBytes.size() < destination->getMipLevelCount())
-            throw std::invalid_argument("MQueue::uploadTexture requires one mip offset per destination mip level.");
-
-        for (uint32_t level = 0; level < destination->getMipLevelCount(); ++level)
+        mDevice->ensureUsable("MQueue::uploadTexture");
+        GVM_REQUIRE(!dst.isNull() && data != nullptr && mipOffsets.size() >= dst->getMipLevelCount(),
+            "MQueue::uploadTexture requires a valid destination texture, source data, and mip offsets.");
+        for (uint32_t level = 0u; level < dst->getMipLevelCount(); ++level)
         {
-            const Extent3D size = {eastl::max(1u, destination->getWidth() >> level), eastl::max(1u, destination->getHeight() >> level), 1u};
-            const ImageCopyTexture target = {.texture = destination, .mipLevel = level};
-            const TextureDataLayout layout = {.offset = mipmapOffsetBytes[level]};
-            writeTextureLocked(target, data, dataStorageBytes, layout, size);
+            const uint32_t mipDepth = dst->getDimension() == TextureDimension::e3D
+                ? eastl::max(1u, dst->getDepth() >> level)
+                : dst->getArrayLayerCount();
+            const Extent3D size = {eastl::max(1u, dst->getWidth() >> level), eastl::max(1u, dst->getHeight() >> level), mipDepth};
+            writeTextureLocked({.texture = dst, .mipLevel = level}, data, dataStorageBytes, {.offset = mipOffsets[level]}, size);
         }
     }
 
-    void MQueue::uploadTexture(Texture destination, GVM::RHI::BufferRange bufferRange, const eastl::vector<uint64_t> &mipmapOffsetBytes)
+    void MQueue::uploadTexture(Texture dst, BufferRange bufferRange, const eastl::vector<uint64_t> &mipOffsets)
     {
         std::lock_guard lock(mSubmitMutex);
-        mDevice->getLostState().throwIfLost("MQueue::uploadTexture");
-        if (destination.isNull() || bufferRange.buffer.isNull())
-            throw std::invalid_argument("MQueue::uploadTexture requires a valid destination texture and source buffer.");
-        if (mipmapOffsetBytes.size() < destination->getMipLevelCount())
-            throw std::invalid_argument("MQueue::uploadTexture requires one mip offset per destination mip level.");
-        if ((bufferRange.offset % Detail::TextureDataLayoutOffsetAlignment) != 0u)
-            throw std::invalid_argument("MQueue::uploadTexture source offset must be a multiple of 4 bytes.");
+        mDevice->ensureUsable("MQueue::uploadTexture");
+        GVM_REQUIRE(!dst.isNull() && !bufferRange.buffer.isNull() && mipOffsets.size() >= dst->getMipLevelCount(),
+            "MQueue::uploadTexture requires a valid destination texture, source buffer, and mip offsets.");
+        GVM_REQUIRE((bufferRange.offset % Detail::TextureDataLayoutOffsetAlignment) == 0u,
+            "MQueue::uploadTexture source offset must be a multiple of 4 bytes.");
         const uint64_t storageSize = bufferRange.buffer->getStorageSize();
-        if (bufferRange.offset > storageSize)
-            throw std::out_of_range("MQueue::uploadTexture source offset exceeds its buffer allocation.");
-        const uint64_t availableBytes = bufferRange.size == WholeSize ? storageSize - bufferRange.offset : bufferRange.size;
-        if (availableBytes > storageSize - bufferRange.offset)
-            throw std::out_of_range("MQueue::uploadTexture source range exceeds its buffer allocation.");
-
-        for (uint32_t level = 0; level < destination->getMipLevelCount(); ++level)
+        const uint64_t available = bufferRange.size == WholeSize ? (bufferRange.offset <= storageSize ? storageSize - bufferRange.offset : 0u) : bufferRange.size;
+        GVM_REQUIRE(bufferRange.offset <= storageSize && available <= storageSize - bufferRange.offset,
+            "MQueue::uploadTexture source range exceeds its buffer allocation.");
+        for (uint32_t level = 0u; level < dst->getMipLevelCount(); ++level)
         {
-            const Extent3D size = {eastl::max(1u, destination->getWidth() >> level), eastl::max(1u, destination->getHeight() >> level), 1u};
-            TextureDataLayout layout = {.offset = mipmapOffsetBytes[level]};
-            const auto footprint = Private::computeTextureCopyFootprint("MQueue::uploadTexture", destination->getFormat(), layout, size, 1u);
-            if (footprint.minimumDataBytes > availableBytes)
-            {
-                throw std::invalid_argument("MQueue::uploadTexture dataSize is smaller than the requested texture region.");
-            }
+            const uint32_t mipDepth = dst->getDimension() == TextureDimension::e3D
+                ? eastl::max(1u, dst->getDepth() >> level)
+                : dst->getArrayLayerCount();
+            const Extent3D size = {eastl::max(1u, dst->getWidth() >> level), eastl::max(1u, dst->getHeight() >> level), mipDepth};
+            TextureDataLayout layout = {.offset = mipOffsets[level]};
+            const auto fp = Private::computeTextureCopyFootprint("MQueue::uploadTexture", dst->getFormat(), layout, size, 1u);
+            GVM_REQUIRE(fp.minimumDataBytes <= available, "MQueue::uploadTexture dataSize is smaller than the requested texture region.");
             layout.offset += bufferRange.offset;
-            layout.bytesPerRow = static_cast<uint32_t>(footprint.bytesPerRow);
-            layout.rowsPerImage = static_cast<uint32_t>(footprint.rowsPerImage);
-            const ImageCopyTexture target = {.texture = destination, .mipLevel = level};
-            copyBufferToTextureLocked({.layout = layout, .buffer = bufferRange.buffer}, target, size);
+            layout.bytesPerRow = static_cast<uint32_t>(fp.bytesPerRow);
+            layout.rowsPerImage = static_cast<uint32_t>(fp.rowsPerImage);
+            copyBufferToTextureLocked({layout, bufferRange.buffer}, {.texture = dst, .mipLevel = level}, size);
         }
     }
 
-    void MQueue::copyBufferToBuffer(BufferRange source, BufferRange destination)
+    void MQueue::copyBufferToBuffer(BufferRange src, BufferRange dst)
     {
         std::lock_guard lock(mSubmitMutex);
-        mDevice->getLostState().throwIfLost("MQueue::copyBufferToBuffer");
-        getOrCreateTopBlitPassEncoder()->copyBufferToBuffer(source, destination);
+        mDevice->ensureUsable("MQueue::copyBufferToBuffer");
+        getOrCreateTopBlitPassEncoder()->copyBufferToBuffer(src, dst);
     }
 
-    void MQueue::copyBufferToTexture(const ImageCopyBuffer &source, const ImageCopyTexture &destination, const Extent3D &copySize)
+    void MQueue::copyBufferToTexture(const ImageCopyBuffer &src, const ImageCopyTexture &dst, const Extent3D &size)
     {
         std::lock_guard lock(mSubmitMutex);
-        copyBufferToTextureLocked(source, destination, copySize);
+        copyBufferToTextureLocked(src, dst, size);
     }
 
-    void MQueue::copyBufferToTextureLocked(const ImageCopyBuffer &source, const ImageCopyTexture &destination, const Extent3D &copySize)
+    void MQueue::copyBufferToTextureLocked(const ImageCopyBuffer &src, const ImageCopyTexture &dst, const Extent3D &size)
     {
-        mDevice->getLostState().throwIfLost("MQueue::copyBufferToTexture");
-        getOrCreateTopBlitPassEncoder()->copyBufferToTexture(source, destination, copySize);
+        mDevice->ensureUsable("MQueue::copyBufferToTexture");
+        getOrCreateTopBlitPassEncoder()->copyBufferToTexture(src, dst, size);
     }
 
-    void MQueue::copyTextureToBuffer(const ImageCopyTexture &source, const ImageCopyBuffer &destination, const Extent3D &copySize)
-    {
-        std::lock_guard lock(mSubmitMutex);
-        mDevice->getLostState().throwIfLost("MQueue::copyTextureToBuffer");
-        getOrCreateReadbackBlitPassEncoder()->copyTextureToBuffer(source, destination, copySize);
-    }
-
-    void MQueue::copyBufferToBufferMultipleRegion(Buffer source, Buffer destination, Buffer regions, uint32_t regionCount)
+    void MQueue::copyTextureToBuffer(const ImageCopyTexture &src, const ImageCopyBuffer &dst, const Extent3D &size)
     {
         std::lock_guard lock(mSubmitMutex);
-        mDevice->getLostState().throwIfLost("MQueue::copyBufferToBufferMultipleRegion");
-        if (regionCount == 0)
+        mDevice->ensureUsable("MQueue::copyTextureToBuffer");
+        getOrCreateReadbackBlitPassEncoder()->copyTextureToBuffer(src, dst, size);
+    }
+
+    void MQueue::copyBufferToBufferMultipleRegion(Buffer src, Buffer dst, Buffer regions, uint32_t regionCount)
+    {
+        std::lock_guard lock(mSubmitMutex);
+        mDevice->ensureUsable("MQueue::copyBufferToBufferMultipleRegion");
+        if (regionCount != 0u)
         {
-            return;
+            getOrCreateComputeCopyPassEncoder()->copyBufferToBufferMultipleRegion(src, dst, regions, regionCount);
         }
-        if (source.isNull() || destination.isNull())
-        {
-            throw std::invalid_argument("MQueue::copyBufferToBufferMultipleRegion requires source and destination buffers.");
-        }
-        Private::BufferCopyMultipleRegionInputs inputs = {};
-        inputs.source = source;
-        inputs.destination = destination;
-        inputs.regions = regions;
-        inputs.regionCount = regionCount;
-        inputs.sourceUsage = static_cast<MBuffer *>(source.get())->getUsage();
-        inputs.destinationUsage = static_cast<MBuffer *>(destination.get())->getUsage();
-        if (regions.get() != nullptr)
-        {
-            auto *regionsBuffer = static_cast<MBuffer *>(regions.get());
-            inputs.regionsUsage = regionsBuffer->getUsage();
-            inputs.cpuRegions = static_cast<const BufferCopyRegion *>(regionsBuffer->getNativeBuffer()->contents());
-        }
-        mBufferCopyMultipleRegionExecutor.validate(inputs);
-        mBufferCopyMultipleRegionExecutor.encode(*getOrCreateComputeCopyPassEncoder(), inputs);
     }
 
     void MQueue::fillBuffer(BufferRange source, uint8_t value)
     {
         std::lock_guard lock(mSubmitMutex);
-        mDevice->getLostState().throwIfLost("MQueue::fillBuffer");
+        mDevice->ensureUsable("MQueue::fillBuffer");
         getOrCreateTopBlitPassEncoder()->fillBuffer(source, value);
     }
 
     Readback MQueue::readBufferAsync(BufferRange source)
     {
         std::lock_guard lock(mSubmitMutex);
-        mDevice->getLostState().throwIfLost("MQueue::readBufferAsync");
-        if (source.buffer.isNull() || source.buffer.get() == nullptr)
-        {
-            throw std::invalid_argument("MQueue::readBufferAsync received a null source buffer.");
-        }
+        mDevice->ensureUsable("MQueue::readBufferAsync");
+        GVM_REQUIRE(!source.buffer.isNull(), "MQueue::readBufferAsync received a null source buffer.");
         const uint64_t storageSize = source.buffer->getStorageSize();
-        const uint64_t remainingBytes = source.offset >= storageSize ? 0u : (storageSize - source.offset);
-        const uint64_t readSize = source.size == WholeSize ? remainingBytes : std::min(source.size, remainingBytes);
+        const uint64_t remaining = source.offset >= storageSize ? 0u : (storageSize - source.offset);
+        const uint64_t readSize = source.size == WholeSize ? remaining : std::min(source.size, remaining);
         if (readSize == 0u)
         {
-            return MReadback(new MReadbackImpl(mDevice->getLostStateHandle(), nullptr, 0, 0));
+            return MReadback(new MReadbackImpl(nullptr, 0u, 0u));
         }
-        auto *sourceBuffer = static_cast<MBuffer *>(source.buffer.get());
-        if ((sourceBuffer->getUsage() & BufferUsage::MapRead) != 0)
+        auto *srcBuf = static_cast<MBuffer *>(source.buffer.get());
+        if ((srcBuf->getUsage() & BufferUsage::MapRead) != 0u)
         {
-            auto readback = MReadback(new MReadbackImpl(mDevice->getLostStateHandle(), sourceBuffer->getNativeBuffer(), source.offset, readSize));
-            getOrCreateReadbackCommandEncoder();
-            mPendingAsyncReadbacks.push_back(readback);
-            return readback;
+            MReadback rb(new MReadbackImpl(srcBuf->getNativeBuffer(), source.offset, readSize));
+            ensureCommandEncoder(mReadbackCommandEncoder);
+            mPendingAsyncReadbacks.push_back(rb);
+            return rb;
         }
-        if ((sourceBuffer->getUsage() & BufferUsage::CopySrc) == 0)
-        {
-            throw std::invalid_argument("MQueue::readBufferAsync requires the source buffer to support MapRead or CopySrc.");
-        }
-        auto stagingBuffer = mDevice->createBuffer({
-            .label = mQueueName + "_ReadbackBuffer_" + eastl::to_string(mReadbackSerial++),
-            .usage = BufferUsage::CopyDst | BufferUsage::MapRead,
-            .size = readSize,
-        });
-        MReadback readback;
-        try
-        {
-            getOrCreateReadbackBlitPassEncoder()->copyBufferToBuffer(BufferRange(source.buffer, source.offset, readSize), BufferRange(stagingBuffer, 0, readSize));
-            auto *native = static_cast<MBuffer *>(stagingBuffer.get())->getNativeBuffer();
-            readback = MReadback(new MReadbackImpl(mDevice->getLostStateHandle(), native, 0, readSize));
-            mPendingAsyncReadbacks.push_back(readback);
-        }
-        catch (...)
-        {
-            mDevice->freeBuffer(stagingBuffer);
-            throw;
-        }
-        mDevice->freeBuffer(stagingBuffer);
-        return readback;
+        GVM_REQUIRE((srcBuf->getUsage() & BufferUsage::CopySrc) != 0u,
+            "MQueue::readBufferAsync requires the source buffer to support MapRead or CopySrc.");
+        Buffer staging = createReadbackStagingBuffer("_ReadbackBuffer_", readSize);
+        getOrCreateReadbackBlitPassEncoder()->copyBufferToBuffer(BufferRange(source.buffer, source.offset, readSize), BufferRange(staging, 0u, readSize));
+        MReadback rb(new MReadbackImpl(static_cast<MBuffer *>(staging.get())->getNativeBuffer(), 0u, readSize));
+        mPendingAsyncReadbacks.push_back(rb);
+        return rb;
     }
 
-    Readback MQueue::readTextureAsync(const ImageCopyTexture &source, const TextureDataLayout &dataLayout, const Extent3D &readSize)
+    Readback MQueue::readTextureAsync(const ImageCopyTexture &src, const TextureDataLayout &layout, const Extent3D &readSize)
     {
         std::lock_guard lock(mSubmitMutex);
-        mDevice->getLostState().throwIfLost("MQueue::readTextureAsync");
-        if (source.texture.isNull() || source.texture.get() == nullptr)
+        mDevice->ensureUsable("MQueue::readTextureAsync");
+        const auto fp = validateTextureTransfer(src, nullptr, 0u, false, true, layout, readSize, 1u, "MQueue::readTextureAsync");
+        if (readSize.width == 0u || readSize.height == 0u || readSize.depth == 0u)
         {
-            throw std::invalid_argument("MQueue::readTextureAsync received a null source texture.");
+            return MReadback(new MReadbackImpl(nullptr, 0u, 0u));
         }
-        if (source.mipLevel >= source.texture->getMipLevelCount())
-        {
-            throw std::out_of_range("MQueue::readTextureAsync mip level exceeds the source texture mip count.");
-        }
-        const auto footprint = Private::computeTextureCopyFootprint("MQueue::readTextureAsync", source.texture->getFormat(), dataLayout, readSize, Detail::MetalTextureBytesPerRowAlignment);
-        auto stagingBuffer = mDevice->createBuffer({
-            .label = mQueueName + "_ReadbackTextureBuffer_" + eastl::to_string(mReadbackSerial++),
-            .usage = BufferUsage::CopyDst | BufferUsage::MapRead,
-            .size = footprint.stagingBytes,
-        });
-        MReadback readback;
-        try
-        {
-            const uint32_t destinationBytesPerRow = dataLayout.bytesPerRow != 0 ? dataLayout.bytesPerRow : static_cast<uint32_t>(footprint.stagingBytesPerRow);
-            getOrCreateReadbackBlitPassEncoder()->copyTextureToBuffer(
-                source,
-                {
-                    .layout =
-                        {
-                            .offset = 0,
-                            .bytesPerRow = destinationBytesPerRow,
-                            .rowsPerImage = static_cast<uint32_t>(footprint.rowsPerImage),
-                        },
-                    .buffer = stagingBuffer,
-                },
-                readSize);
-            auto *native = static_cast<MBuffer *>(stagingBuffer.get())->getNativeBuffer();
-            readback = MReadback(new MReadbackImpl(mDevice->getLostStateHandle(), native, 0, footprint.stagingBytes));
-            mPendingAsyncReadbacks.push_back(readback);
-        }
-        catch (...)
-        {
-            mDevice->freeBuffer(stagingBuffer);
-            throw;
-        }
-        mDevice->freeBuffer(stagingBuffer);
-        return readback;
+        Buffer staging = createReadbackStagingBuffer("_ReadbackTextureBuffer_", fp.minimumDataBytes);
+        getOrCreateReadbackBlitPassEncoder()->copyTextureToBuffer(
+            src, {{layout.offset, static_cast<uint32_t>(fp.bytesPerRow), static_cast<uint32_t>(fp.rowsPerImage)}, staging}, readSize);
+        const uint64_t payloadBytes = fp.minimumDataBytes - layout.offset;
+        MReadback rb(new MReadbackImpl(static_cast<MBuffer *>(staging.get())->getNativeBuffer(), layout.offset, payloadBytes));
+        mPendingAsyncReadbacks.push_back(rb);
+        return rb;
     }
 
-
-    void MQueue::submit(const eastl::vector<CommandEncoder> &encoders)
-    {
-        submitBatch(encoders, nullptr);
-    }
-
-    Submission MQueue::submit(const eastl::vector<CommandEncoder> &encoders, const eastl::vector<Submission> &waits)
-    {
-        return submitBatch(encoders, &waits);
-    }
+    void MQueue::submit(const eastl::vector<CommandEncoder> &encoders) { submitBatch(encoders, nullptr); }
+    Submission MQueue::submit(const eastl::vector<CommandEncoder> &encoders, const eastl::vector<Submission> &waits) { return submitBatch(encoders, &waits); }
 
     Submission MQueue::submitBatch(const eastl::vector<CommandEncoder> &encoders, const eastl::vector<Submission> *waits)
     {
         std::lock_guard lock(mSubmitMutex);
-        mDevice->getLostState().throwIfLost("MQueue::submit");
+        mDevice->ensureUsable("MQueue::submit");
         const auto autoreleasePool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-        GVMCpuProbeScopeDetail(
-            mDevice,
-            QueueProbeCategory,
-            "MQueue::submit",
+        GVMCpuProbeScopeDetail(mDevice, QueueProbeCategory, "MQueue::submit",
             "queue={} user_encoders={} pending_buffer_readbacks={} pending_texture_readbacks={}",
-            mQueueName.c_str(),
-            encoders.size(),
-            mPendingBufferReadbacks.size(),
-            mPendingTextureReadbacks.size());
+            mQueueName.c_str(), encoders.size(), mPendingBufferReadbacks.size(), mPendingTextureReadbacks.size());
         GVMCpuProbeValueU64(mDevice, QueueProbeCategory, "metal_queue.submit.user_encoder_count", encoders.size());
+
+        for (const auto &encoder : encoders)
+        {
+            const auto *native = static_cast<const MCommandEncoder *>(encoder.get());
+            GVM_REQUIRE(native != nullptr, "Submission requires non-null Metal command encoders.");
+            native->validateSubmission(*mNativeQueue, waits != nullptr);
+        }
+
         CommandEncoder dependencyEncoder;
         CommandEncoder completionEncoder;
         eastl::shared_ptr<MSubmissionState> completion;
-        eastl::unordered_set<const MCommandEncoder *> uniqueEncoders;
-        for (const auto &encoder : encoders)
-        {
-            const auto *native = encoder ? dynamic_cast<const MCommandEncoder *>(encoder.get()) : nullptr;
-            if (native == nullptr || !uniqueEncoders.insert(native).second)
-            {
-                throw std::invalid_argument("Submission requires unique Metal command encoders.");
-            }
-            native->validateSubmission(*mNativeQueue, waits != nullptr);
-        }
         if (waits != nullptr)
         {
             eastl::unordered_map<MTL::Event *, uint64_t> waitMap;
             for (const auto &dependency : *waits)
             {
-                const auto state = eastl::dynamic_pointer_cast<MSubmissionState>(getSubmissionState(dependency));
-                if (!state)
-                {
-                    throw std::invalid_argument("Submission dependency belongs to a different backend.");
-                }
-                const auto dep = state->dependency(mDevice->getLostStateHandle());
+                const auto state = eastl::static_pointer_cast<MSubmissionState>(getSubmissionState(dependency));
+                const auto dep = state->dependency(mDevice->getDeviceId());
                 if (dep.event != nullptr && dep.event != mQueueEvent.get())
                 {
-                    auto &maxValue = waitMap[dep.event];
-                    maxValue = eastl::max(maxValue, dep.value);
+                    auto &maxVal = waitMap[dep.event];
+                    maxVal = eastl::max(maxVal, dep.value);
                 }
             }
             if (!waitMap.empty())
             {
                 dependencyEncoder = createCommandEncoder();
-                auto *native = static_cast<MCommandEncoder *>(dependencyEncoder.get())->getNativeCommandEncoder();
+                auto *cb = static_cast<MCommandEncoder *>(dependencyEncoder.get())->getNativeCommandEncoder();
                 for (const auto &[event, value] : waitMap)
                 {
-                    native->encodeWait(event, value);
+                    cb->encodeWait(event, value);
                 }
                 dependencyEncoder->end();
             }
             const uint64_t signalValue = mNextEventValue++;
+            auto signalOn = [&](const CommandEncoder &enc)
+            {
+                static_cast<MCommandEncoder *>(enc.get())->getNativeCommandEncoder()->encodeSignalEvent(mQueueEvent.get(), signalValue);
+            };
             if (mReadbackCommandEncoder != nullptr)
             {
-                if (mReadbackBlitPassEncoder != nullptr)
-                {
-                    mReadbackBlitPassEncoder->end();
-                    mReadbackBlitPassEncoder = nullptr;
-                }
+                closeReadbackPass();
                 mReadbackCommandEncoder->end();
-                static_cast<MCommandEncoder *>(mReadbackCommandEncoder.get())->getNativeCommandEncoder()->encodeSignalEvent(mQueueEvent.get(), signalValue);
+                signalOn(mReadbackCommandEncoder);
             }
             else if (!encoders.empty())
             {
-                static_cast<MCommandEncoder *>(encoders.back().get())->getNativeCommandEncoder()->encodeSignalEvent(mQueueEvent.get(), signalValue);
+                signalOn(encoders.back());
             }
             else if (mWriteBufferCommandEncoder != nullptr)
             {
-                if (mWriteBufferBlitPassEncoder != nullptr)
-                {
-                    mWriteBufferBlitPassEncoder->end();
-                    mWriteBufferBlitPassEncoder = nullptr;
-                }
-                if (mComputeCopyPassEncoder != nullptr)
-                {
-                    mComputeCopyPassEncoder->end();
-                    mComputeCopyPassEncoder = nullptr;
-                }
+                closeWritePasses();
                 mWriteBufferCommandEncoder->end();
-                static_cast<MCommandEncoder *>(mWriteBufferCommandEncoder.get())->getNativeCommandEncoder()->encodeSignalEvent(mQueueEvent.get(), signalValue);
+                signalOn(mWriteBufferCommandEncoder);
             }
             else
             {
                 completionEncoder = createCommandEncoder();
-                static_cast<MCommandEncoder *>(completionEncoder.get())->getNativeCommandEncoder()->encodeSignalEvent(mQueueEvent.get(), signalValue);
+                signalOn(completionEncoder);
                 completionEncoder->end();
             }
+
             eastl::vector<NS::SharedPtr<MTL::CommandBuffer>> buffers;
-            buffers.reserve(encoders.size() + 4);
-            for (const auto &encoder : {dependencyEncoder, mWriteBufferCommandEncoder})
+            buffers.reserve(encoders.size() + 4u);
+            auto pushBuf = [&](const CommandEncoder &enc)
             {
-                if (encoder)
+                if (enc)
                 {
-                    buffers.push_back(NS::RetainPtr(static_cast<MCommandEncoder *>(encoder.get())->getNativeCommandEncoder()));
+                    buffers.push_back(NS::RetainPtr(static_cast<MCommandEncoder *>(enc.get())->getNativeCommandEncoder()));
+                }
+            };
+            pushBuf(dependencyEncoder);
+            pushBuf(mWriteBufferCommandEncoder);
+            for (const auto &enc : encoders)
+            {
+                pushBuf(enc);
+            }
+            pushBuf(mReadbackCommandEncoder);
+            pushBuf(completionEncoder);
+            completion = eastl::make_shared<MSubmissionState>(
+                eastl::move(buffers), NS::RetainPtr(mQueueEvent.get()), signalValue,
+                mDevice->getDeviceId(), mDevice->getCompletionHandlerTracker());
+#if !TARGET_OS_OSX
+            eastl::vector<MDeferredQueryResolve> deferredQueries;
+            for (const auto &enc : encoders)
+            {
+                auto pending = static_cast<MCommandEncoder *>(enc.get())->takePendingQueryResolves();
+                for (auto &entry : pending)
+                {
+                    deferredQueries.push_back(eastl::move(entry));
                 }
             }
-            for (const auto &encoder : encoders)
+            if (!deferredQueries.empty())
             {
-                buffers.push_back(NS::RetainPtr(static_cast<MCommandEncoder *>(encoder.get())->getNativeCommandEncoder()));
-            }
-            for (const auto &encoder : {mReadbackCommandEncoder, completionEncoder})
-            {
-                if (encoder)
+                completion->setPostCompleteHook([resolves = eastl::move(deferredQueries)]() mutable
                 {
-                    buffers.push_back(NS::RetainPtr(static_cast<MCommandEncoder *>(encoder.get())->getNativeCommandEncoder()));
-                }
+                    executeDeferredQueryResolves(resolves);
+                });
             }
-            completion = eastl::make_shared<MSubmissionState>(eastl::move(buffers), NS::RetainPtr(mQueueEvent.get()), signalValue, mDevice->getLostStateHandle());
+#endif
             completion->arm();
         }
-        try
-        {
-            submitInternal(encoders, dependencyEncoder, completionEncoder);
-        }
-        catch (...)
-        {
-            if (waits != nullptr || mLastCommittedEncoder != nullptr)
-            {
-                mDevice->getLostState().markLost(DeviceLostReason::SubmissionFailed, "Metal batch submission failed after commit began.");
-            }
-            throw;
-        }
+
+        submitInternal(encoders, dependencyEncoder, completionEncoder);
+        const auto waitCb = mLastCommittedEncoder != nullptr
+            ? NS::RetainPtr(mLastCommittedEncoder->getNativeCommandEncoder())
+            : NS::SharedPtr<MTL::CommandBuffer>{};
         mUploadAllocator.markSubmitted(mNextSubmitSerial);
-        finalizePendingReadbacks();
         postSubmit();
+        finalizePendingReadbacks(waitCb.get());
         mDevice->getObjectCache().releaseUnreferenced();
         pollCommittedCommandBuffers();
         return completion ? makeSubmission(eastl::move(completion)) : Submission{};
@@ -657,245 +499,197 @@ namespace GVM::RHI::Metal
 
     void MQueue::destroy()
     {
+        eastl::deque<MCommittedCommandBuffer> committedToWait;
+        eastl::shared_ptr<MCompletionHandlerTracker> completionTracker;
+        {
+            std::lock_guard lock(mSubmitMutex);
+            committedToWait.swap(mCommittedCommandBuffers);
+            if (mDevice != nullptr)
+            {
+                completionTracker = mDevice->getCompletionHandlerTracker();
+            }
+        }
+        for (const auto &committed : committedToWait)
+        {
+            committed.commandBuffer->waitUntilCompleted();
+            if (committed.commandBuffer->status() == MTL::CommandBufferStatusError)
+            {
+                GVM_FATAL(commandBufferErrorText(committed.commandBuffer.get(), "Metal submission failed during queue destruction."));
+            }
+        }
+        committedToWait.clear();
+        if (completionTracker != nullptr)
+        {
+            completionTracker->waitUntilIdle();
+        }
         std::lock_guard lock(mSubmitMutex);
-        for (const auto &committed : mCommittedCommandBuffers)
-        {
-            committed->commandBuffer->waitUntilCompleted();
-            if (committed->commandBuffer->status() == MTL::CommandBufferStatusError)
-            {
-                const auto *error = committed->commandBuffer->error();
-                const char *message = error != nullptr && error->localizedDescription() != nullptr
-                    ? error->localizedDescription()->cString(NS::UTF8StringEncoding) : "Metal submission failed during queue destruction.";
-                mDevice->getLostState().markLost(DeviceLostReason::GpuFault,
-                    message != nullptr ? message : "Metal submission failed during queue destruction.");
-            }
-        }
-        GVMCpuProbeScopeDetail(
-            mDevice,
-            QueueProbeCategory,
-            "MQueue::destroy",
+        GVMCpuProbeScopeDetail(mDevice, QueueProbeCategory, "MQueue::destroy",
             "queue={} pending_buffer_readbacks={} pending_texture_readbacks={}",
-            mQueueName.c_str(),
-            mPendingBufferReadbacks.size(),
-            mPendingTextureReadbacks.size());
-        if (mWriteBufferCommandEncoder)
-        {
-            if (mWriteBufferBlitPassEncoder)
-            {
-                mWriteBufferBlitPassEncoder->end();
-            }
-            mWriteBufferBlitPassEncoder = nullptr;
-            if (mComputeCopyPassEncoder)
-            {
-                mComputeCopyPassEncoder->end();
-            }
-            mComputeCopyPassEncoder = nullptr;
-        }
-        if (mReadbackCommandEncoder)
-        {
-            if (mReadbackBlitPassEncoder)
-            {
-                mReadbackBlitPassEncoder->end();
-            }
-            mReadbackBlitPassEncoder = nullptr;
-        }
-        for (auto &pending : mPendingBufferReadbacks)
-        {
-            if (!pending.stagingBuffer.isNull())
-            {
-                mDevice->freeBuffer(pending.stagingBuffer);
-            }
-        }
-        for (auto &pending : mPendingTextureReadbacks)
-        {
-            if (!pending.stagingBuffer.isNull() && pending.destination != nullptr)
-            {
-                mDevice->freeBuffer(pending.stagingBuffer);
-            }
-        }
+            mQueueName.c_str(), mPendingBufferReadbacks.size(), mPendingTextureReadbacks.size());
+        closeWritePasses();
+        closeReadbackPass();
         mPendingAsyncReadbacks.clear();
         mPendingBufferReadbacks.clear();
         mPendingTextureReadbacks.clear();
         mUploadAllocator.destroy();
         mWriteBufferCommandEncoder = nullptr;
-        mComputeCopyPassEncoder = nullptr;
-        mBufferCopyMultipleRegionExecutor = Private::BufferCopyMultipleRegionExecutor{};
         mReadbackCommandEncoder = nullptr;
         mLastCommittedEncoder = nullptr;
         mCommittedCommandBuffers.clear();
         mQueueEvent.reset();
-        if (this->mNativeQueue != nullptr)
+        mBindlessSyncEvent.reset();
+        mPendingBindlessWaitValue = 0u;
+        if (mNativeQueue != nullptr)
         {
-            this->mNativeQueue->release();
-            this->mNativeQueue = nullptr;
+            if (mDevice != nullptr)
+            {
+                mDevice->detachResidencySetFromQueue(mNativeQueue);
+            }
+            mNativeQueue->release();
+            mNativeQueue = nullptr;
         }
-    }
-    MTL::CommandQueue *MQueue::getNativeQueue() const
-    {
-        return this->mNativeQueue;
     }
 
-    CommandEncoder MQueue::getOrCreateWriteBufferCommandEncoder()
+    CommandEncoder &MQueue::ensureCommandEncoder(CommandEncoder &slot)
     {
-        if (!mWriteBufferCommandEncoder)
+        if (!slot)
         {
-            mWriteBufferCommandEncoder = createCommandEncoder();
+            slot = createCommandEncoder();
         }
-        return mWriteBufferCommandEncoder;
+        return slot;
     }
+
+    void MQueue::closeWritePasses()
+    {
+        endAndResetPass(mWriteBufferBlitPassEncoder);
+        endAndResetPass(mComputeCopyPassEncoder);
+    }
+
+    void MQueue::closeReadbackPass() { endAndResetPass(mReadbackBlitPassEncoder); }
 
     BlitPassEncoder MQueue::getOrCreateTopBlitPassEncoder()
     {
-        if (mComputeCopyPassEncoder)
-        {
-            mComputeCopyPassEncoder->end();
-            mComputeCopyPassEncoder = nullptr;
-        }
+        endAndResetPass(mComputeCopyPassEncoder);
         if (!mWriteBufferBlitPassEncoder)
         {
-            mWriteBufferBlitPassEncoder = getOrCreateWriteBufferCommandEncoder()->beginBlitPass({});
+            mWriteBufferBlitPassEncoder = ensureCommandEncoder(mWriteBufferCommandEncoder)->beginBlitPass({});
         }
         return mWriteBufferBlitPassEncoder;
     }
 
     ComputePassEncoder MQueue::getOrCreateComputeCopyPassEncoder()
     {
-        if (mWriteBufferBlitPassEncoder)
-        {
-            mWriteBufferBlitPassEncoder->end();
-            mWriteBufferBlitPassEncoder = nullptr;
-        }
+        endAndResetPass(mWriteBufferBlitPassEncoder);
         if (!mComputeCopyPassEncoder)
         {
-            mComputeCopyPassEncoder = getOrCreateWriteBufferCommandEncoder()->beginComputePass({});
+            mComputeCopyPassEncoder = ensureCommandEncoder(mWriteBufferCommandEncoder)->beginComputePass({});
         }
         return mComputeCopyPassEncoder;
     }
 
-    CommandEncoder MQueue::getOrCreateReadbackCommandEncoder()
-    {
-        if (!mReadbackCommandEncoder)
-        {
-            mReadbackCommandEncoder = createCommandEncoder();
-        }
-        return mReadbackCommandEncoder;
-    }
-
     BlitPassEncoder MQueue::getOrCreateReadbackBlitPassEncoder()
     {
-        getOrCreateReadbackCommandEncoder();
         if (!mReadbackBlitPassEncoder)
         {
-            mReadbackBlitPassEncoder = getOrCreateReadbackCommandEncoder()->beginBlitPass({});
+            mReadbackBlitPassEncoder = ensureCommandEncoder(mReadbackCommandEncoder)->beginBlitPass({});
         }
         return mReadbackBlitPassEncoder;
     }
 
     void MQueue::trackCommittedCommandBuffer(MCommandEncoder &encoder, const char *role, uint64_t submitSerial)
     {
-        auto *nativeCommandBuffer = encoder.getNativeCommandEncoder();
-        if (nativeCommandBuffer == nullptr)
+        if (auto *native = encoder.getNativeCommandEncoder())
         {
-            return;
+            mCommittedCommandBuffers.push_back({NS::RetainPtr(native), role, submitSerial});
+            mLastCommittedSubmitSerial = submitSerial;
         }
-        mCommittedCommandBuffers.push_back(eastl::unique_ptr<MCommittedCommandBuffer>(new MCommittedCommandBuffer{NS::RetainPtr(nativeCommandBuffer), role, submitSerial}));
-        mLastCommittedSubmitSerial = submitSerial;
     }
 
     void MQueue::pollCommittedCommandBuffers()
     {
         std::string messages;
-        for (auto entry = mCommittedCommandBuffers.begin(); entry != mCommittedCommandBuffers.end();)
+        for (auto it = mCommittedCommandBuffers.begin(); it != mCommittedCommandBuffers.end();)
         {
-            const MTL::CommandBufferStatus status = (*entry)->commandBuffer->status();
+            const MTL::CommandBufferStatus status = it->commandBuffer->status();
             if (status == MTL::CommandBufferStatusCompleted)
             {
-                entry = mCommittedCommandBuffers.erase(entry);
+                it = mCommittedCommandBuffers.erase(it);
                 continue;
             }
             if (status == MTL::CommandBufferStatusError)
             {
-                const auto *error = (*entry)->commandBuffer->error();
-                const char *localizedDescription = error != nullptr ? error->localizedDescription()->cString(NS::StringEncoding::UTF8StringEncoding) : "";
-                const char *debugDescription = error != nullptr ? error->debugDescription()->cString(NS::StringEncoding::UTF8StringEncoding) : "";
-                if (!messages.empty())
-                {
-                    messages += "; ";
-                }
-                messages += "Metal command buffer '";
-                messages += (*entry)->role;
-                messages += "' failed: ";
-                messages += localizedDescription != nullptr ? localizedDescription : "";
-                messages += " ";
-                messages += debugDescription != nullptr ? debugDescription : "";
-                const auto code = error != nullptr ? error->code() : MTL::CommandBufferErrorNone;
-                if (code == MTL::CommandBufferErrorTimeout || code == MTL::CommandBufferErrorPageFault || code == MTL::CommandBufferErrorDeviceRemoved)
-                {
-                    mDevice->getLostState().markLost(DeviceLostReason::GpuFault, messages.c_str());
-                    throw DeviceLostError(messages);
-                }
-                entry = mCommittedCommandBuffers.erase(entry);
+                appendCommandBufferError(*it, messages);
+                it = mCommittedCommandBuffers.erase(it);
                 continue;
             }
-            ++entry;
+            ++it;
         }
         mRetiredSubmitSerial = mCommittedCommandBuffers.empty()
             ? mLastCommittedSubmitSerial
-            : mCommittedCommandBuffers.front()->submitSerial - 1u;
+            : mCommittedCommandBuffers.front().submitSerial - 1u;
         mUploadAllocator.reclaim(mRetiredSubmitSerial);
         if (!messages.empty())
         {
-            throw std::runtime_error(messages);
+            GVM_FATAL(messages.c_str());
+        }
+    }
+
+    void MQueue::commitBindlessWaitIfNeeded()
+    {
+        if (mPendingBindlessWaitValue == 0u || !mBindlessSyncEvent)
+        {
+            return;
+        }
+        CommandEncoder waitEncoder = createCommandEncoder();
+        static_cast<MCommandEncoder *>(waitEncoder.get())->getNativeCommandEncoder()->encodeWait(mBindlessSyncEvent.get(), mPendingBindlessWaitValue);
+        waitEncoder->end();
+        commitCommandEncoder(waitEncoder, "bindless_wait", false);
+        mPendingBindlessWaitValue = 0u;
+    }
+
+    void MQueue::encodeBindlessSignalIfNeeded(const CommandEncoder &encoder)
+    {
+        auto *metalEnc = static_cast<MCommandEncoder *>(encoder.get());
+        if (metalEnc != nullptr && metalEnc->wroteBindlessTexture() && mBindlessSyncEvent)
+        {
+            const uint64_t barrierVal = mNextBindlessEventValue++;
+            metalEnc->getNativeCommandEncoder()->encodeSignalEvent(mBindlessSyncEvent.get(), barrierVal);
+            mPendingBindlessWaitValue = barrierVal;
         }
     }
 
     void MQueue::submitInternal(const eastl::vector<CommandEncoder> &encoders, const CommandEncoder &dependency, const CommandEncoder &completion)
     {
-        GVMCpuProbeScopeDetail(
-            mDevice,
-            QueueProbeCategory,
-            "MQueue::submitInternal",
+        GVMCpuProbeScopeDetail(mDevice, QueueProbeCategory, "MQueue::submitInternal",
             "queue={} user_encoders={} has_write={} has_readback={}",
-            mQueueName.c_str(),
-            encoders.size(),
-            mWriteBufferCommandEncoder != nullptr,
-            mReadbackCommandEncoder != nullptr);
+            mQueueName.c_str(), encoders.size(), mWriteBufferCommandEncoder != nullptr, mReadbackCommandEncoder != nullptr);
         mLastCommittedEncoder = nullptr;
         if (dependency)
         {
             commitCommandEncoder(dependency, "dependency", false);
         }
-
         if (mWriteBufferCommandEncoder != nullptr)
         {
-            if (mWriteBufferBlitPassEncoder != nullptr)
-            {
-                mWriteBufferBlitPassEncoder->end();
-                mWriteBufferBlitPassEncoder = nullptr;
-            }
-            if (mComputeCopyPassEncoder != nullptr)
-            {
-                mComputeCopyPassEncoder->end();
-                mComputeCopyPassEncoder = nullptr;
-            }
+            closeWritePasses();
+            commitBindlessWaitIfNeeded();
+            encodeBindlessSignalIfNeeded(mWriteBufferCommandEncoder);
             commitCommandEncoder(mWriteBufferCommandEncoder, "write", true);
         }
         for (const auto &encoder : encoders)
         {
+            commitBindlessWaitIfNeeded();
+            encodeBindlessSignalIfNeeded(encoder);
             commitCommandEncoder(encoder, "user", false);
         }
-
         if (mReadbackCommandEncoder != nullptr)
         {
-            if (mReadbackBlitPassEncoder != nullptr)
-            {
-                mReadbackBlitPassEncoder->end();
-            }
+            closeReadbackPass();
+            commitBindlessWaitIfNeeded();
             commitCommandEncoder(mReadbackCommandEncoder, "readback", true);
-            auto *nativeReadback = static_cast<MCommandEncoder *>(mReadbackCommandEncoder.get())->getNativeCommandEncoder();
-            for (auto &asyncReadback : mPendingAsyncReadbacks)
+            auto *nativeRb = static_cast<MCommandEncoder *>(mReadbackCommandEncoder.get())->getNativeCommandEncoder();
+            for (auto &asyncRb : mPendingAsyncReadbacks)
             {
-                asyncReadback->assignCommandBuffer(*nativeReadback);
+                asyncRb->assignCommandBuffer(*nativeRb);
             }
             mPendingAsyncReadbacks.clear();
         }
@@ -907,139 +701,83 @@ namespace GVM::RHI::Metal
 
     void MQueue::commitCommandEncoder(const CommandEncoder &encoder, const char *role, bool endEncoder)
     {
-        auto *metalEncoder = eastl::static_pointer_cast<MCommandEncoder>(encoder).get();
+        auto *metalEnc = static_cast<MCommandEncoder *>(encoder.get());
         if (endEncoder)
         {
-            metalEncoder->end();
+            metalEnc->end();
         }
-        trackCommittedCommandBuffer(*metalEncoder, role, mNextSubmitSerial);
-        metalEncoder->commit();
-        mLastCommittedEncoder = metalEncoder;
+        trackCommittedCommandBuffer(*metalEnc, role, mNextSubmitSerial);
+        metalEnc->commit();
+        mLastCommittedEncoder = metalEnc;
     }
 
-    void MQueue::finalizePendingReadbacks()
+    void MQueue::finalizePendingReadbacks(MTL::CommandBuffer *waitCommandBuffer)
     {
-        GVMCpuProbeScopeDetail(
-            mDevice,
-            QueueProbeCategory,
-            "MQueue::finalizePendingReadbacks",
-            "queue={} pending_buffer_readbacks={} pending_texture_readbacks={} has_last_committed_encoder={}",
-            mQueueName.c_str(),
-            mPendingBufferReadbacks.size(),
-            mPendingTextureReadbacks.size(),
-            mLastCommittedEncoder != nullptr);
+        GVMCpuProbeScopeDetail(mDevice, QueueProbeCategory, "MQueue::finalizePendingReadbacks",
+            "queue={} pending_buffer_readbacks={} pending_texture_readbacks={} has_wait_command_buffer={}",
+            mQueueName.c_str(), mPendingBufferReadbacks.size(), mPendingTextureReadbacks.size(), waitCommandBuffer != nullptr);
         if (mPendingBufferReadbacks.empty() && mPendingTextureReadbacks.empty())
         {
             return;
         }
-        GVMCpuProbeValueU64(mDevice, QueueProbeCategory, "metal_queue.readback.pending_buffer_count", mPendingBufferReadbacks.size());
-        GVMCpuProbeValueU64(mDevice, QueueProbeCategory, "metal_queue.readback.pending_texture_count", mPendingTextureReadbacks.size());
+        eastl::vector<PendingBufferReadback> pendingBuffers;
+        eastl::vector<PendingTextureReadback> pendingTextures;
+        pendingBuffers.swap(mPendingBufferReadbacks);
+        pendingTextures.swap(mPendingTextureReadbacks);
+        GVMCpuProbeValueU64(mDevice, QueueProbeCategory, "metal_queue.readback.pending_buffer_count", pendingBuffers.size());
+        GVMCpuProbeValueU64(mDevice, QueueProbeCategory, "metal_queue.readback.pending_texture_count", pendingTextures.size());
 
-        bool requiresHostCopy = false;
-        for (const auto &pending : mPendingBufferReadbacks)
+        bool needsHostCopy = false;
+        for (const auto &p : pendingBuffers)
         {
-            requiresHostCopy = requiresHostCopy || pending.destination != nullptr;
+            needsHostCopy |= p.destination != nullptr;
         }
-        for (const auto &pending : mPendingTextureReadbacks)
+        for (const auto &p : pendingTextures)
         {
-            requiresHostCopy = requiresHostCopy || pending.destination != nullptr;
+            needsHostCopy |= p.destination != nullptr;
         }
-        if (requiresHostCopy && mLastCommittedEncoder != nullptr)
+        if (needsHostCopy && waitCommandBuffer != nullptr)
         {
-            mLastCommittedEncoder->waitUntilCompleted();
-        }
-
-        for (auto &pending : mPendingBufferReadbacks)
-        {
-            Buffer sourceBuffer = pending.usesDirectMapping ? pending.source.buffer : pending.stagingBuffer;
-            if (pending.destination != nullptr)
+            waitCommandBuffer->waitUntilCompleted();
+            if (waitCommandBuffer->status() == MTL::CommandBufferStatusError)
             {
-                bool isMapped = false;
-                try
-                {
-                    sourceBuffer->map();
-                    isMapped = true;
-                    const void *mapped = sourceBuffer->getConstMappedRange(pending.source.offset, pending.size);
-                    if (mapped == nullptr)
-                    {
-                        throw std::runtime_error("MQueue::finalizePendingReadbacks received a null mapped pointer while resolving buffer readback.");
-                    }
-                    std::memcpy(pending.destination, mapped, pending.size);
-                    sourceBuffer->unmap();
-                    isMapped = false;
-                }
-                catch (...)
-                {
-                    if (isMapped)
-                    {
-                        sourceBuffer->unmap();
-                    }
-                    throw;
-                }
-            }
-
-            if (!pending.usesDirectMapping && !pending.stagingBuffer.isNull() && pending.destination != nullptr)
-            {
-                mDevice->freeBuffer(pending.stagingBuffer);
+                GVM_FATAL(commandBufferErrorText(
+                    waitCommandBuffer, "Metal command buffer failed before synchronous readback."));
             }
         }
-        mPendingBufferReadbacks.clear();
-
-        for (auto &pending : mPendingTextureReadbacks)
+        for (const auto &p : pendingBuffers)
         {
-            if (pending.destination == nullptr)
+            if (p.destination == nullptr)
             {
                 continue;
             }
-            bool isMapped = false;
-            try
-            {
-                pending.stagingBuffer->map();
-                isMapped = true;
-                const auto *mapped = static_cast<const uint8_t *>(pending.stagingBuffer->getConstMappedRange(0u, WholeMapSize));
-                if (mapped == nullptr)
-                {
-                    throw std::runtime_error("MQueue::finalizePendingReadbacks received a null mapped pointer while resolving texture readback.");
-                }
-
-                Detail::copyTextureRows(
-                    mapped,
-                    static_cast<uint8_t *>(pending.destination),
-                    pending.tightRowBytes,
-                    pending.stagingBytesPerRow,
-                    pending.stagingBytesPerImage,
-                    pending.destinationBytesPerRow,
-                    pending.destinationBytesPerImage,
-                    pending.rowCount,
-                    pending.depth);
-
-                pending.stagingBuffer->unmap();
-                isMapped = false;
-            }
-            catch (...)
-            {
-                if (isMapped)
-                {
-                    pending.stagingBuffer->unmap();
-                }
-                throw;
-            }
-            mDevice->freeBuffer(pending.stagingBuffer);
+            Private::MappedBufferScope mapped(p.usesDirectMapping ? p.source.buffer : p.stagingBuffer);
+            const void *ptr = mapped.getConstMappedRange(p.source.offset, p.size);
+            GVM_REQUIRE(ptr != nullptr, "MQueue::finalizePendingReadbacks received a null mapped pointer while resolving buffer readback.");
+            std::memcpy(p.destination, ptr, p.size);
         }
-        mPendingTextureReadbacks.clear();
+        for (const auto &p : pendingTextures)
+        {
+            if (p.destination == nullptr)
+            {
+                continue;
+            }
+            Private::MappedBufferScope mapped(p.stagingBuffer);
+            const auto *ptr = static_cast<const uint8_t *>(mapped.getConstMappedRange(0u, WholeMapSize));
+            GVM_REQUIRE(ptr != nullptr, "MQueue::finalizePendingReadbacks received a null mapped pointer while resolving texture readback.");
+            Detail::copyTextureRows(ptr, static_cast<uint8_t *>(p.destination), p.tightRowBytes,
+                p.stagingBytesPerRow, p.stagingBytesPerImage, p.destinationBytesPerRow, p.destinationBytesPerImage, p.rowCount, p.depth);
+        }
     }
 
     void MQueue::postSubmit()
     {
         mWriteBufferCommandEncoder = nullptr;
         mWriteBufferBlitPassEncoder = nullptr;
-
         mComputeCopyPassEncoder = nullptr;
-
         mReadbackCommandEncoder = nullptr;
         mReadbackBlitPassEncoder = nullptr;
         mLastCommittedEncoder = nullptr;
         ++mNextSubmitSerial;
     }
-
 } // namespace GVM::RHI::Metal

@@ -5,322 +5,231 @@
 #include "VKBuffer.hpp"
 #include "VKComputePassEncoder.hpp"
 #include "VKDevice.hpp"
-#include "VKLogging.hpp"
+#include "VKDiagnostics.hpp"
 #include "VKQuerySet.hpp"
 #include "VKQueue.hpp"
 #include "VKRenderPassEncoder.hpp"
 #include "VKTexture.hpp"
 
-#include <EASTL/string.h>
-
-#include <stdexcept>
+#include <EASTL/algorithm.h>
 
 namespace GVM::RHI::Vulkan
 {
+    namespace
+    {
+        /** Retains a handle in target once using a deduplication set and an optional last-seen cache pointer. */
+        template <typename Handle>
+        void retainUniqueHandle(
+            Handle handle,
+            eastl::unordered_set<const void *> &seen,
+            eastl::vector<Handle> &target,
+            const void **lastCached = nullptr)
+        {
+            const void *raw = handle.get();
+            if (raw == nullptr || (lastCached != nullptr && raw == *lastCached))
+            {
+                return;
+            }
+            if (lastCached != nullptr)
+            {
+                *lastCached = raw;
+            }
+            if (seen.insert(raw).second)
+            {
+                target.push_back(eastl::move(handle));
+            }
+        }
+    } // namespace
+
     VKCommandEncoder::~VKCommandEncoder()
     {
-        if (mDevice == nullptr || mSubmitted)
+        GVM_REQUIRE(!mHasOpenPass,
+            "VKCommandEncoder destroyed while a pass encoder is still open; call end() on the pass encoder before releasing the command encoder.");
+        if (mCommandContext)
         {
+            if (!mSubmitted)
+            {
+                if (auto pool = mCommandContextPool.lock())
+                {
+                    pool->recycle(eastl::move(mCommandContext));
+                }
+            }
             mCommandContext.reset();
-            return;
         }
-
-        releaseRetainedResourceReferences();
-
-        if (mQueue != nullptr)
+        mCommandBuffer = nullptr;
+        mTransientDescriptorAllocator.clear();
+        if (mArgumentStorage != nullptr)
         {
-            mQueue->recycleCommandBufferContext(eastl::move(mCommandContext));
+            mArgumentStorage->releasePagesNative();
         }
+        mDevice = nullptr;
+        mQueue = nullptr;
     }
 
     void VKCommandEncoder::init(VKQueue &queue, eastl::shared_ptr<VKCommandBufferContext> commandContext)
     {
         mQueue = &queue;
         mDevice = queue.getDevice();
-        if (mDevice == nullptr)
-        {
-            throw std::invalid_argument("VKCommandEncoder::init could not resolve the owning Vulkan device.");
-        }
-
+        GVM_REQUIRE(mDevice != nullptr, "VKCommandEncoder::init could not resolve the owning Vulkan device.");
+        mCommandContextPool = queue.getCommandContextPoolHandle();
         mCommandContext = eastl::move(commandContext);
-        if (!mCommandContext)
-        {
-            throw std::runtime_error("VKCommandEncoder::init could not acquire a pooled Vulkan command context.");
-        }
-
+        GVM_REQUIRE(static_cast<bool>(mCommandContext), "VKCommandEncoder::init could not acquire a pooled Vulkan command context.");
         mCommandBuffer = mCommandContext->commandBuffer;
         mDevice->setDebugObjectName(vk::ObjectType::eCommandBuffer, reinterpret_cast<uint64_t>(static_cast<VkCommandBuffer>(mCommandBuffer)), "GVM command buffer");
         mTaskDependencyResolver.init(queue);
         mTransientDescriptorAllocator.init(mDevice);
-        mPassSummaryCount = 0u;
-
         begin();
     }
 
-    VKTaskDependencyResolver &VKCommandEncoder::getTaskDependencyResolver()
+    VKTaskDependencyResolver &VKCommandEncoder::getTaskDependencyResolver() { return mTaskDependencyResolver; }
+    VKTransientDescriptorAllocator &VKCommandEncoder::getTransientDescriptorAllocator() { return mTransientDescriptorAllocator; }
+    vk::CommandBuffer VKCommandEncoder::getNativeCommandBuffer() const { return mCommandBuffer; }
+    bool VKCommandEncoder::isEnded() const { return mEnded; }
+    bool VKCommandEncoder::isSubmitted() const { return mSubmitted; }
+    VKQueue *VKCommandEncoder::getQueue() const { return mQueue; }
+    void VKCommandEncoder::begin() { mBegan = true; }
+    size_t VKCommandEncoder::getRetainedBufferCount() const { return mRetainedBuffers.size(); }
+    size_t VKCommandEncoder::getRetainedTextureCount() const { return mRetainedTextures.size(); }
+    const eastl::vector<QuerySet> &VKCommandEncoder::getRetainedQuerySets() const { return mRetainedQuerySets; }
+    const eastl::vector<Texture> &VKCommandEncoder::getRetainedTextures() const { return mRetainedTextures; }
+
+    void VKCommandEncoder::notifyPassEnded() noexcept
     {
-        return mTaskDependencyResolver;
+        mHasOpenPass = false;
     }
 
-    VKTransientDescriptorAllocator &VKCommandEncoder::getTransientDescriptorAllocator()
+    void VKCommandEncoder::ensureNativeBegun()
     {
-        return mTransientDescriptorAllocator;
-    }
-
-    vk::CommandBuffer VKCommandEncoder::getNativeCommandBuffer() const
-    {
-        return mCommandBuffer;
-    }
-
-    bool VKCommandEncoder::isEnded() const
-    {
-        return mEnded && mNativeEncoded;
-    }
-
-    bool VKCommandEncoder::isSubmitted() const
-    {
-        return mSubmitted;
-    }
-
-    VKQueue *VKCommandEncoder::getQueue() const
-    {
-        return mQueue;
-    }
-
-    void VKCommandEncoder::begin()
-    {
-        if (mBegan)
+        if (mNativeBegun)
         {
             return;
         }
-
-        mBegan = true;
+        vk::CommandBufferBeginInfo beginInfo = {};
+        beginInfo.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+        vkCheck(mCommandBuffer.begin(beginInfo), "vkBeginCommandBuffer");
+        mNativeBegun = true;
     }
 
     RenderPassEncoder VKCommandEncoder::beginRenderPass(const RenderPassDescriptor &pass)
     {
-        if (!(mDevice->getCapabilities().getQueueFamilyProperties()[mQueue->getQueueFamilyIndex()].queueFlags & vk::QueueFlagBits::eGraphics))
-        {
-            throw std::invalid_argument("The selected Vulkan queue cannot record render passes.");
-        }
-        beginPass("VKCommandEncoder::beginRenderPass");
+        GVM_REQUIRE(static_cast<bool>(mDevice->getCapabilities().getQueueFamilyProperties()[mQueue->getQueueFamilyIndex()].queueFlags & vk::QueueFlagBits::eGraphics),
+            "The selected Vulkan queue cannot record render passes.");
+        ensureCanBeginPass("VKCommandEncoder::beginRenderPass");
+        ensureNativeBegun();
         RenderPassEncoder encoder = new VKRenderPassEncoder();
-        try
-        {
-            static_cast<VKRenderPassEncoder *>(encoder.get())->init(mDevice, CommandEncoder(this), pass);
-        }
-        catch (...)
-        {
-            mHasOpenPass = false;
-            throw;
-        }
+        static_cast<VKRenderPassEncoder *>(encoder.get())->init(mDevice, this, pass);
+        mHasOpenPass = true;
         return encoder;
     }
 
     BlitPassEncoder VKCommandEncoder::beginBlitPass(const BlitPassDescriptor &pass)
     {
-        beginPass("VKCommandEncoder::beginBlitPass");
+        ensureCanBeginPass("VKCommandEncoder::beginBlitPass");
+        ensureNativeBegun();
         BlitPassEncoder encoder = new VKBlitPassEncoder();
-        static_cast<VKBlitPassEncoder *>(encoder.get())->init(mDevice, CommandEncoder(this), pass);
+        static_cast<VKBlitPassEncoder *>(encoder.get())->init(mDevice, this, pass);
+        mHasOpenPass = true;
         return encoder;
     }
 
     ComputePassEncoder VKCommandEncoder::beginComputePass(const ComputePassDescriptor &pass)
     {
-        if (!(mDevice->getCapabilities().getQueueFamilyProperties()[mQueue->getQueueFamilyIndex()].queueFlags & vk::QueueFlagBits::eCompute))
-        {
-            throw std::invalid_argument("Compute passes require a compute-capable queue family.");
-        }
-        beginPass("VKCommandEncoder::beginComputePass");
+        GVM_REQUIRE(static_cast<bool>(mDevice->getCapabilities().getQueueFamilyProperties()[mQueue->getQueueFamilyIndex()].queueFlags & vk::QueueFlagBits::eCompute),
+            "Compute passes require a compute-capable queue family.");
+        ensureCanBeginPass("VKCommandEncoder::beginComputePass");
+        ensureNativeBegun();
         ComputePassEncoder encoder = new VKComputePassEncoder();
-        static_cast<VKComputePassEncoder *>(encoder.get())->init(mDevice, CommandEncoder(this), pass);
+        static_cast<VKComputePassEncoder *>(encoder.get())->init(mDevice, this, pass);
+        mHasOpenPass = true;
         return encoder;
     }
 
     void VKCommandEncoder::resolveQuerySet(QuerySet querySet, uint32_t firstQuery, uint32_t queryCount, BufferRange destination)
     {
-        ensureRecordable("VKCommandEncoder::resolveQuerySet");
-        if (mEnded)
-        {
-            throw std::runtime_error("VKCommandEncoder::resolveQuerySet was called after the command encoder had already ended.");
-        }
-        if (mHasOpenPass)
-        {
-            throw std::logic_error("VKCommandEncoder::resolveQuerySet cannot be called while a pass encoder is open.");
-        }
+        ensureCanBeginPass("VKCommandEncoder::resolveQuerySet");
         if (queryCount == 0u)
         {
             return;
         }
-        if (querySet == nullptr)
-        {
-            throw std::invalid_argument("VKCommandEncoder::resolveQuerySet requires a valid query set.");
-        }
-        auto *vkQuerySet = dynamic_cast<VKQuerySet *>(querySet.get());
-        if (vkQuerySet == nullptr)
-        {
-            throw std::invalid_argument("VKCommandEncoder::resolveQuerySet received a non-Vulkan query set.");
-        }
-        if (vkQuerySet->getType() != QueryType::Timestamp)
-        {
-            throw std::invalid_argument("VKCommandEncoder::resolveQuerySet currently only supports timestamp query sets.");
-        }
-        if (firstQuery > vkQuerySet->getCount() || queryCount > (vkQuerySet->getCount() - firstQuery))
-        {
-            throw std::invalid_argument("VKCommandEncoder::resolveQuerySet query range exceeds the query set count.");
-        }
-        if (destination.buffer.isNull())
-        {
-            throw std::invalid_argument("VKCommandEncoder::resolveQuerySet requires a valid destination buffer.");
-        }
-        if ((destination.offset % sizeof(uint64_t)) != 0u)
-        {
-            throw std::invalid_argument("VKCommandEncoder::resolveQuerySet requires an 8-byte aligned destination offset.");
-        }
-
-        auto *destinationBuffer = dynamic_cast<VKBuffer *>(destination.buffer.get());
-        if (destinationBuffer == nullptr)
-        {
-            throw std::invalid_argument("VKCommandEncoder::resolveQuerySet received a non-Vulkan destination buffer.");
-        }
-        if ((destinationBuffer->getUsage() & BufferUsage::QueryResolve) == 0u)
-        {
-            throw std::invalid_argument("VKCommandEncoder::resolveQuerySet destination buffer must be created with BufferUsage::QueryResolve.");
-        }
-
+        auto *vkQuerySet = static_cast<VKQuerySet *>(querySet.get());
+        GVM_REQUIRE(vkQuerySet != nullptr && vkQuerySet->getType() == QueryType::Timestamp,
+            "VKCommandEncoder::resolveQuerySet requires a valid Vulkan timestamp query set.");
+        GVM_REQUIRE(firstQuery <= vkQuerySet->getCount() && queryCount <= (vkQuerySet->getCount() - firstQuery),
+            "VKCommandEncoder::resolveQuerySet query range exceeds the query set count.");
+        auto *destinationBuffer = static_cast<VKBuffer *>(destination.buffer.get());
+        GVM_REQUIRE(destinationBuffer != nullptr && (destinationBuffer->getUsage() & BufferUsage::QueryResolve) != 0u,
+            "VKCommandEncoder::resolveQuerySet requires a Vulkan destination buffer with BufferUsage::QueryResolve.");
+        GVM_REQUIRE((destination.offset % sizeof(uint64_t)) == 0u,
+            "VKCommandEncoder::resolveQuerySet requires an 8-byte aligned destination offset.");
         const uint64_t resolveBytes = static_cast<uint64_t>(queryCount) * sizeof(uint64_t);
         const uint64_t storageSize = destinationBuffer->getStorageSize();
-        if (destination.offset > storageSize)
-        {
-            throw std::invalid_argument("VKCommandEncoder::resolveQuerySet destination offset exceeds the buffer size.");
-        }
+        GVM_REQUIRE(destination.offset <= storageSize,
+            "VKCommandEncoder::resolveQuerySet destination offset exceeds the buffer size.");
         const uint64_t remainingSize = storageSize - destination.offset;
         const uint64_t destinationSize = destination.size == WholeSize ? remainingSize : destination.size;
-        if (destinationSize < resolveBytes || remainingSize < resolveBytes)
-        {
-            throw std::invalid_argument("VKCommandEncoder::resolveQuerySet destination buffer range is too small.");
-        }
+        GVM_REQUIRE(destinationSize >= resolveBytes && remainingSize >= resolveBytes,
+            "VKCommandEncoder::resolveQuerySet destination buffer range is too small.");
 
+        ensureNativeBegun();
         retainQuerySet(querySet);
         retainBuffer(destination.buffer);
-        mCommands.push_back(ResolveQueryCommand{querySet, firstQuery, queryCount, destination});
+        // Order prior vkCmdResetQueryPool/vkCmdWriteTimestamp2 and cover drivers that lower 64-bit query resolve via compute.
+        vk::MemoryBarrier2 queryBarrier = {};
+        queryBarrier.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
+        queryBarrier.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+        queryBarrier.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
+        queryBarrier.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+        vk::DependencyInfo queryDependency = {};
+        queryDependency.memoryBarrierCount = 1u;
+        queryDependency.pMemoryBarriers = &queryBarrier;
+        mCommandBuffer.pipelineBarrier2(queryDependency);
+        mTaskDependencyResolver.synchronizeBufferRange(mCommandBuffer, *destinationBuffer, destination.offset,
+            resolveBytes, vk::PipelineStageFlagBits2::eAllCommands,
+            vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eMemoryWrite);
+        mCommandBuffer.copyQueryPoolResults(vkQuerySet->getNativeQueryPool(),
+            firstQuery, queryCount, destinationBuffer->getNativeBuffer(), destination.offset, sizeof(uint64_t),
+            vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
     }
 
     void VKCommandEncoder::end()
     {
         ensureRecordable("VKCommandEncoder::end");
-        if (mHasOpenPass)
-        {
-            throw std::logic_error("VKCommandEncoder::end cannot close a command buffer while a pass encoder is still open.");
-        }
+        GVM_REQUIRE(!mHasOpenPass, "VKCommandEncoder::end cannot close a command buffer while a pass encoder is still open.");
         if (mEnded)
         {
             return;
         }
-
-        mEnded = true;
-        encodeNative();
-    }
-
-    void VKCommandEncoder::appendPass(RenderPassEncoder pass) { mCommands.push_back(pass); }
-    void VKCommandEncoder::appendPass(ComputePassEncoder pass) { mCommands.push_back(pass); }
-    void VKCommandEncoder::appendPass(BlitPassEncoder pass) { mCommands.push_back(pass); }
-
-    void VKCommandEncoder::encodeNative()
-    {
-        if (!mEnded || mSubmitted || mNativeEncodingFailed)
-        {
-            throw std::logic_error("Only a closed, unsubmitted command encoder can be lowered.");
-        }
-        if (mNativeEncoded)
-        {
-            return;
-        }
-        // A failed native recording is terminal for this encoder; its pool is reclaimed on abandonment.
-        mNativeEncodingFailed = true;
-        mTaskDependencyResolver.init(*mQueue);
-        vk::CommandBufferBeginInfo beginInfo = {};
-        beginInfo.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
-        mCommandBuffer.begin(beginInfo);
-        for (const auto &command : mCommands)
-        {
-            if (const auto *pass = eastl::get_if<RenderPassEncoder>(&command))
-            {
-                static_cast<VKRenderPassEncoder *>(pass->get())->encode(*this);
-            }
-            else if (const auto *pass = eastl::get_if<ComputePassEncoder>(&command))
-            {
-                static_cast<VKComputePassEncoder *>(pass->get())->encode(*this);
-            }
-            else if (const auto *pass = eastl::get_if<BlitPassEncoder>(&command))
-            {
-                static_cast<VKBlitPassEncoder *>(pass->get())->encode(*this);
-            }
-            else if (const auto *reset = eastl::get_if<ResetTimestampQueryRange>(&command))
-            {
-                mCommandBuffer.resetQueryPool(static_cast<VKQuerySet *>(reset->querySet.get())->getNativeQueryPool(), reset->firstIndex, reset->count);
-            }
-            else if (const auto *timestamp = eastl::get_if<TimestampCommand>(&command))
-            {
-                mCommandBuffer.writeTimestamp2(timestamp->stage, static_cast<VKQuerySet *>(timestamp->querySet.get())->getNativeQueryPool(), timestamp->index);
-            }
-            else
-            {
-                const auto &resolve = eastl::get<ResolveQueryCommand>(command);
-                auto &buffer = *static_cast<VKBuffer *>(resolve.destination.buffer.get());
-                // Order prior vkCmdResetQueryPool/vkCmdWriteTimestamp2 and cover drivers that lower 64-bit query resolve via compute.
-                vk::MemoryBarrier2 queryBarrier = {};
-                queryBarrier.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
-                queryBarrier.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
-                queryBarrier.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
-                queryBarrier.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
-                vk::DependencyInfo queryDependency = {};
-                queryDependency.memoryBarrierCount = 1u;
-                queryDependency.pMemoryBarriers = &queryBarrier;
-                mCommandBuffer.pipelineBarrier2(queryDependency);
-                mTaskDependencyResolver.synchronizeBufferRange(mCommandBuffer, buffer, resolve.destination.offset,
-                    uint64_t(resolve.count) * sizeof(uint64_t), vk::PipelineStageFlagBits2::eAllCommands,
-                    vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eMemoryWrite);
-                mCommandBuffer.copyQueryPoolResults(static_cast<VKQuerySet *>(resolve.querySet.get())->getNativeQueryPool(),
-                    resolve.first, resolve.count, buffer.getNativeBuffer(), resolve.destination.offset, sizeof(uint64_t),
-                    vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
-            }
-        }
+        ensureNativeBegun();
         mTaskDependencyResolver.finalize(mCommandBuffer);
-        mCommandBuffer.end();
-        mNativeEncoded = true;
-        mNativeEncodingFailed = false;
+        vkCheck(mCommandBuffer.end(), "vkEndCommandBuffer");
+        mEnded = true;
     }
 
-    void VKCommandEncoder::recordSubmissionBarriers(vk::CommandBuffer &commandBuffer,
-        const eastl::vector<vk::BufferMemoryBarrier2> &buffers, const eastl::vector<vk::ImageMemoryBarrier2> &images)
+    void VKCommandEncoder::recordSubmissionBarriers(
+        vk::CommandBuffer &commandBuffer,
+        const eastl::vector<vk::BufferMemoryBarrier2> &buffers,
+        const eastl::vector<vk::ImageMemoryBarrier2> &images)
     {
         if (!commandBuffer)
         {
-            vk::CommandBufferAllocateInfo allocation{};
-            allocation.commandPool = mCommandContext->commandPool.get();
-            allocation.level = vk::CommandBufferLevel::ePrimary;
-            allocation.commandBufferCount = 1;
-            commandBuffer = mDevice->getNativeDevice().allocateCommandBuffers(allocation).front();
+            vk::CommandBufferAllocateInfo allocation{mCommandContext->commandPool.get(), vk::CommandBufferLevel::ePrimary, 1u};
+            vkCheck(mDevice->getNativeDevice().allocateCommandBuffers(&allocation, &commandBuffer), "vkAllocateCommandBuffers");
         }
-        vk::CommandBufferBeginInfo begin{};
+        vk::CommandBufferBeginInfo begin = {};
         begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
-        commandBuffer.begin(begin);
-        vk::DependencyInfo dependency{};
+        vkCheck(commandBuffer.begin(begin), "vkBeginCommandBuffer");
+        vk::DependencyInfo dependency = {};
         dependency.bufferMemoryBarrierCount = static_cast<uint32_t>(buffers.size());
         dependency.pBufferMemoryBarriers = buffers.data();
         dependency.imageMemoryBarrierCount = static_cast<uint32_t>(images.size());
         dependency.pImageMemoryBarriers = images.data();
         commandBuffer.pipelineBarrier2(dependency);
-        commandBuffer.end();
+        vkCheck(commandBuffer.end(), "vkEndCommandBuffer");
     }
 
     void VKCommandEncoder::appendSubmissionCommands(VKResourceStateDB &state, eastl::vector<vk::CommandBuffer> &commands)
     {
-        if (!mNativeEncoded || mSubmitted)
-        {
-            throw std::logic_error("Submission reconciliation requires a lowered, unsubmitted encoder.");
-        }
+        GVM_REQUIRE(mEnded && !mSubmitted, "Submission reconciliation requires a closed, unsubmitted encoder.");
         eastl::vector<vk::BufferMemoryBarrier2> buffers;
         eastl::vector<vk::ImageMemoryBarrier2> images;
         mTaskDependencyResolver.prepareSubmission(state, buffers, images);
@@ -343,7 +252,8 @@ namespace GVM::RHI::Vulkan
             retainTexture(texture);
         }
         recordSubmissionBarriers(mCommandBuffer, release.buffers, release.images);
-        mEnded = mNativeEncoded = true;
+        mNativeBegun = true;
+        mEnded = true;
     }
 
     void VKCommandEncoder::appendPresentTransition(VKResourceStateDB &state, const VKTexture &texture, eastl::vector<vk::CommandBuffer> &commands)
@@ -357,188 +267,122 @@ namespace GVM::RHI::Vulkan
         }
     }
 
-    void VKCommandEncoder::retainBindGroup(BindGroup bindGroup)
+    void VKCommandEncoder::retainBindGroup(BindGroup g) { retainUniqueHandle(eastl::move(g), mRetainedHandleSet, mRetainedBindGroups, &mLastRetainedBindGroup); }
+    void VKCommandEncoder::retainRenderPipeline(RenderPipeline p) { retainUniqueHandle(eastl::move(p), mRetainedHandleSet, mRetainedRenderPipelines); }
+    void VKCommandEncoder::retainComputePipeline(ComputePipeline p) { retainUniqueHandle(eastl::move(p), mRetainedHandleSet, mRetainedComputePipelines); }
+    void VKCommandEncoder::retainNativeResource(eastl::shared_ptr<void> r)
     {
-        if (bindGroup != nullptr)
+        if (r)
         {
-            mRetainedBindGroups.push_back(bindGroup);
+            mRetainedNativeResources.push_back(eastl::move(r));
         }
     }
-
-    void VKCommandEncoder::retainRenderPipeline(RenderPipeline pipeline)
+    void VKCommandEncoder::retainBuffer(Buffer b)
     {
-        if (pipeline != nullptr)
+        if (mDevice != nullptr)
         {
-            mRetainedRenderPipelines.push_back(pipeline);
+            retainUniqueHandle(eastl::move(b), mRetainedHandleSet, mRetainedBuffers, &mLastRetainedBuffer);
         }
     }
-
-    void VKCommandEncoder::retainComputePipeline(ComputePipeline pipeline)
+    void VKCommandEncoder::retainTextureView(TextureView v)
     {
-        if (pipeline != nullptr)
+        if (mDevice != nullptr)
         {
-            mRetainedComputePipelines.push_back(pipeline);
+            retainUniqueHandle(eastl::move(v), mRetainedHandleSet, mRetainedTextureViews, &mLastRetainedTextureView);
         }
     }
 
     void VKCommandEncoder::retainQuerySet(QuerySet querySet)
     {
-        if (querySet != nullptr)
+        const void *raw = querySet.get();
+        if (raw == nullptr || mRetainedHandleSet.find(raw) != mRetainedHandleSet.end())
         {
-            if (querySet->getType() == QueryType::Timestamp &&
-                mDevice->getCapabilities().getQueueFamilyProperties()[mQueue->getQueueFamilyIndex()].timestampValidBits == 0)
-            {
-                throw std::invalid_argument("The selected Vulkan queue does not support timestamp queries.");
-            }
-            mRetainedQuerySets.push_back(querySet);
+            return;
         }
-    }
-
-    void VKCommandEncoder::retainNativeResource(eastl::shared_ptr<void> resource)
-    {
-        if (resource)
+        if (querySet->getType() == QueryType::Timestamp)
         {
-            mRetainedNativeResources.push_back(eastl::move(resource));
+            const TimestampQuerySupport queueSupport = mQueue->getTimestampQuerySupport();
+            GVM_REQUIRE(queueSupport.supported != False && queueSupport.validBits != 0u,
+                "The selected Vulkan queue does not support timestamp queries.");
         }
-    }
-
-    void VKCommandEncoder::notePassSummary()
-    {
-        ++mPassSummaryCount;
-    }
-
-    size_t VKCommandEncoder::getPassSummaryCount() const
-    {
-        return mPassSummaryCount;
-    }
-
-    size_t VKCommandEncoder::getRetainedBufferCount() const
-    {
-        return mRetainedBuffers.size();
-    }
-
-    size_t VKCommandEncoder::getRetainedTextureCount() const
-    {
-        return mRetainedTextures.size();
-    }
-
-    const eastl::vector<QuerySet> &VKCommandEncoder::getRetainedQuerySets() const
-    {
-        return mRetainedQuerySets;
-    }
-
-    const eastl::vector<Texture> &VKCommandEncoder::getRetainedTextures() const
-    {
-        return mRetainedTextures;
+        mRetainedHandleSet.insert(raw);
+        mRetainedQuerySets.push_back(eastl::move(querySet));
     }
 
     void VKCommandEncoder::releaseRetainedResourceReferences()
     {
-        for (const Buffer &buffer : mRetainedBuffers)
-        {
-            auto *bufferImpl = static_cast<VKBuffer *>(buffer.get());
-            if (bufferImpl != nullptr)
-            {
-                bufferImpl->releaseReference();
-            }
-        }
-        for (const Texture &texture : mRetainedTextures)
-        {
-            auto *textureImpl = static_cast<VKTexture *>(texture.get());
-            if (textureImpl != nullptr)
-            {
-                textureImpl->releaseReference();
-            }
-        }
-    }
-
-    void VKCommandEncoder::retainBuffer(Buffer buffer)
-    {
-        if (buffer.isNull() || mDevice == nullptr)
-        {
-            return;
-        }
-
-        static_cast<VKBuffer *>(buffer.get())->retainReference();
-        mRetainedBuffers.push_back(buffer);
+        mRetainedBuffers.clear();
+        mRetainedTextures.clear();
+        mRetainedTextureViews.clear();
+        mRetainedHandleSet.clear();
+        mLastRetainedBuffer = nullptr;
+        mLastRetainedTexture = nullptr;
+        mLastRetainedTextureView = nullptr;
+        mLastRetainedBindGroup = nullptr;
     }
 
     void VKCommandEncoder::retainTexture(Texture texture)
     {
-        if (texture.isNull() || mDevice == nullptr)
+        const void *raw = texture.get();
+        if (raw == nullptr || mDevice == nullptr || raw == mLastRetainedTexture)
         {
             return;
         }
-
-        auto *native = static_cast<VKTexture *>(texture.get());
-        if (native->isExternalImage() && mQueue != mDevice->getMainQueueImpl())
+        if (mRetainedHandleSet.find(raw) != mRetainedHandleSet.end())
         {
-            throw std::invalid_argument("External presentation images require the graphics queue.");
+            mLastRetainedTexture = raw;
+            return;
         }
-        native->retainReference();
-        mRetainedTextures.push_back(texture);
+        GVM_REQUIRE(!static_cast<VKTexture *>(texture.get())->isExternalImage() || mQueue == mDevice->getMainQueueImpl(),
+            "External presentation images require the graphics queue.");
+        mLastRetainedTexture = raw;
+        mRetainedHandleSet.insert(raw);
+        mRetainedTextures.push_back(eastl::move(texture));
     }
 
-    void VKCommandEncoder::notifyPassEnded()
+    void VKCommandEncoder::validateEndPassTimestamp(const PassTimestampWrites &timestampWrites) const
     {
-        mHasOpenPass = false;
+        GVM_REQUIRE(timestampWrites.querySet == nullptr || timestampWrites.endOfPassWriteIndex == QuerySetIndexUndefined ||
+            !hasWrittenTimestampQuery(timestampWrites.querySet, timestampWrites.endOfPassWriteIndex),
+            "VKCommandEncoder::writePassTimestamp cannot write the same query index twice in one command encoder.");
     }
 
     void VKCommandEncoder::writePassTimestamp(const PassTimestampWrites &timestampWrites, bool beginning, vk::PipelineStageFlagBits2 stage)
     {
-        if (timestampWrites.querySet == nullptr)
+        if (timestampWrites.querySet == nullptr ||
+            (timestampWrites.beginningOfPassWriteIndex == QuerySetIndexUndefined && timestampWrites.endOfPassWriteIndex == QuerySetIndexUndefined))
         {
             return;
         }
-
-        const uint32_t writeIndex = beginning
-            ? timestampWrites.beginningOfPassWriteIndex : timestampWrites.endOfPassWriteIndex;
-        if (timestampWrites.beginningOfPassWriteIndex == QuerySetIndexUndefined && timestampWrites.endOfPassWriteIndex == QuerySetIndexUndefined)
-        {
-            return;
-        }
-        if (writeIndex != QuerySetIndexUndefined && hasWrittenTimestampQuery(timestampWrites.querySet, writeIndex))
-        {
-            throw std::invalid_argument("VKCommandEncoder::writePassTimestamp cannot write the same query index twice in one command encoder.");
-        }
+        const uint32_t writeIndex = beginning ? timestampWrites.beginningOfPassWriteIndex : timestampWrites.endOfPassWriteIndex;
+        GVM_REQUIRE(writeIndex == QuerySetIndexUndefined || !hasWrittenTimestampQuery(timestampWrites.querySet, writeIndex),
+            "VKCommandEncoder::writePassTimestamp cannot write the same query index twice in one command encoder.");
+        auto *querySet = static_cast<VKQuerySet *>(timestampWrites.querySet.get());
         if (beginning)
         {
-            if (timestampWrites.beginningOfPassWriteIndex == timestampWrites.endOfPassWriteIndex)
+            GVM_REQUIRE(timestampWrites.beginningOfPassWriteIndex != timestampWrites.endOfPassWriteIndex,
+                "Pass timestamp begin and end indices must be distinct.");
+            const TimestampQuerySupport support = mQueue->getTimestampQuerySupport();
+            GVM_REQUIRE(support.supported != False && support.passTimestampWritesSupported != False && support.validBits != 0u,
+                "Pass timestamps are unsupported on the selected queue family.");
+            GVM_REQUIRE(querySet != nullptr && querySet->getType() == QueryType::Timestamp,
+                "Pass timestamps require a Vulkan timestamp query set.");
+            for (uint32_t index : {timestampWrites.beginningOfPassWriteIndex, timestampWrites.endOfPassWriteIndex})
             {
-                throw std::invalid_argument("Pass timestamp begin and end indices must be distinct.");
+                GVM_REQUIRE(index == QuerySetIndexUndefined || index < querySet->getCount(),
+                    "Pass timestamp index exceeds the query set count.");
             }
-            const TimestampQuerySupport support = mDevice->getTimestampQuerySupport();
-            if (support.supported == False || support.passTimestampWritesSupported == False ||
-                mDevice->getCapabilities().getQueueFamilyProperties()[mQueue->getQueueFamilyIndex()].timestampValidBits == 0)
-            {
-                throw std::runtime_error("Pass timestamps are unsupported on the selected queue family.");
-            }
-            auto *querySet = dynamic_cast<VKQuerySet *>(timestampWrites.querySet.get());
-            if (querySet == nullptr || querySet->getType() != QueryType::Timestamp)
-            {
-                throw std::invalid_argument("Pass timestamps require a Vulkan timestamp query set.");
-            }
-            const uint32_t indices[] = {timestampWrites.beginningOfPassWriteIndex, timestampWrites.endOfPassWriteIndex};
-            for (uint32_t index : indices)
-            {
-                if (index != QuerySetIndexUndefined && index >= querySet->getCount())
-                {
-                    throw std::invalid_argument("Pass timestamp index exceeds the query set count.");
-                }
-            }
+            ensureNativeBegun();
             resetPassTimestampQueriesIfNeeded(*querySet, timestampWrites.querySet, timestampWrites);
         }
         if (writeIndex == QuerySetIndexUndefined)
         {
             return;
         }
-
+        ensureNativeBegun();
         retainQuerySet(timestampWrites.querySet);
-        mCommands.push_back(TimestampCommand{timestampWrites.querySet, writeIndex, stage});
-        mWrittenTimestampQueries.push_back(WrittenTimestampQuery{
-            .querySet = timestampWrites.querySet.get(),
-            .index = writeIndex,
-        });
+        mCommandBuffer.writeTimestamp2(stage, querySet->getNativeQueryPool(), writeIndex);
+        mWrittenTimestampQueries.push_back(WrittenTimestampQuery{timestampWrites.querySet.get(), writeIndex});
     }
 
     VKArgumentAllocation VKCommandEncoder::allocateArguments(Arguments arguments)
@@ -570,11 +414,7 @@ namespace GVM::RHI::Vulkan
         {
             return;
         }
-
         releaseRetainedResourceReferences();
-        mCommands.clear();
-        mRetainedBuffers.clear();
-        mRetainedTextures.clear();
         mRetainedBindGroups.clear();
         mRetainedRenderPipelines.clear();
         mRetainedComputePipelines.clear();
@@ -584,9 +424,10 @@ namespace GVM::RHI::Vulkan
         {
             mArgumentStorage->complete();
         }
+        mTransientDescriptorAllocator.clear();
+        mTaskDependencyResolver.reset();
         mResetTimestampQueryRanges.clear();
         mWrittenTimestampQueries.clear();
-        mPassSummaryCount = 0u;
         mExecutionCompleted = true;
     }
 
@@ -598,92 +439,63 @@ namespace GVM::RHI::Vulkan
 
     void VKCommandEncoder::ensureRecordable(const char *apiName) const
     {
-        if (mNativeEncodingFailed)
-        {
-            throw std::logic_error((eastl::string(apiName) + " cannot reuse a failed native recording.").c_str());
-        }
-        if (!mBegan || mDevice == nullptr || mQueue == nullptr)
-        {
-            throw std::runtime_error((eastl::string(apiName) + " was called on an uninitialized Vulkan command encoder.").c_str());
-        }
+        (void)apiName;
+        GVM_REQUIRE(mBegan && mDevice != nullptr && mQueue != nullptr,
+            "Vulkan command encoder API was called on an uninitialized encoder.");
     }
 
-    void VKCommandEncoder::beginPass(const char *apiName)
+    void VKCommandEncoder::ensureCanBeginPass(const char *apiName) const
     {
         ensureRecordable(apiName);
-        if (mEnded)
-        {
-            throw std::runtime_error((eastl::string(apiName) + " was called after the command encoder had already ended.").c_str());
-        }
-        if (mHasOpenPass)
-        {
-            throw std::logic_error((eastl::string(apiName) + " cannot nest pass encoders.").c_str());
-        }
-        mHasOpenPass = true;
+        GVM_REQUIRE(!mEnded, "Vulkan command encoder API was called after end().");
+        GVM_REQUIRE(!mHasOpenPass, "Vulkan command encoder cannot nest pass encoders.");
     }
 
     void VKCommandEncoder::resetPassTimestampQueriesIfNeeded(VKQuerySet &vkQuerySet, QuerySet querySet, const PassTimestampWrites &timestampWrites)
     {
-        // Vulkan timestamp queries must be reset before writes. RHI keeps that reset implicit.
-        uint32_t pendingIndices[2] = {};
-        uint32_t pendingIndexCount = 0u;
-        const auto addPendingIndex = [&](uint32_t index) {
+        uint32_t pending[2] = {};
+        uint32_t pendingCount = 0u;
+        for (uint32_t index : {timestampWrites.beginningOfPassWriteIndex, timestampWrites.endOfPassWriteIndex})
+        {
             if (index == QuerySetIndexUndefined || hasResetTimestampQuery(querySet, index))
             {
-                return;
+                continue;
             }
-            if (hasWrittenTimestampQuery(querySet, index))
-            {
-                throw std::invalid_argument("VKCommandEncoder::resetPassTimestampQueriesIfNeeded cannot reset a timestamp query after it has been written.");
-            }
-            pendingIndices[pendingIndexCount++] = index;
-        };
-
-        addPendingIndex(timestampWrites.beginningOfPassWriteIndex);
-        addPendingIndex(timestampWrites.endOfPassWriteIndex);
-        if (pendingIndexCount == 0u)
+            GVM_REQUIRE(!hasWrittenTimestampQuery(querySet, index),
+                "VKCommandEncoder cannot reset a timestamp query after it has been written.");
+            pending[pendingCount++] = index;
+        }
+        if (pendingCount == 0u)
         {
             return;
         }
-        if (pendingIndexCount == 2u && pendingIndices[1] < pendingIndices[0])
+        if (pendingCount == 2u && pending[1] < pending[0])
         {
-            const uint32_t tmp = pendingIndices[0];
-            pendingIndices[0] = pendingIndices[1];
-            pendingIndices[1] = tmp;
+            eastl::swap(pending[0], pending[1]);
         }
-
-        uint32_t rangeFirst = pendingIndices[0];
-        uint32_t rangeCount = 1u;
-        const auto flushRange = [&]() {
-            mCommands.push_back(ResetTimestampQueryRange{querySet, rangeFirst, rangeCount});
-            mResetTimestampQueryRanges.push_back(ResetTimestampQueryRange{
-                .querySet = querySet,
-                .firstIndex = rangeFirst,
-                .count = rangeCount,
-            });
+        const auto emitReset = [&](uint32_t first, uint32_t count)
+        {
+            mCommandBuffer.resetQueryPool(vkQuerySet.getNativeQueryPool(), first, count);
+            mResetTimestampQueryRanges.push_back(ResetTimestampQueryRange{querySet, first, count});
         };
-
-        for (uint32_t i = 1u; i < pendingIndexCount; ++i)
+        if (pendingCount == 2u && pending[1] == pending[0] + 1u)
         {
-            if (pendingIndices[i] == rangeFirst + rangeCount)
-            {
-                ++rangeCount;
-                continue;
-            }
-            flushRange();
-            rangeFirst = pendingIndices[i];
-            rangeCount = 1u;
+            emitReset(pending[0], 2u);
         }
-        flushRange();
+        else
+        {
+            for (uint32_t i = 0u; i < pendingCount; ++i)
+            {
+                emitReset(pending[i], 1u);
+            }
+        }
     }
 
     bool VKCommandEncoder::hasResetTimestampQuery(const QuerySet &querySet, uint32_t index) const
     {
         for (const ResetTimestampQueryRange &range : mResetTimestampQueryRanges)
         {
-            const uint64_t firstIndex = range.firstIndex;
-            const uint64_t endIndex = firstIndex + range.count;
-            if (range.querySet == querySet && index >= firstIndex && index < endIndex)
+            if (range.querySet == querySet && index >= range.firstIndex && index < range.firstIndex + range.count)
             {
                 return true;
             }

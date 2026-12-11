@@ -1,38 +1,96 @@
 #include "VKSubmissionTimeline.hpp"
 #include "VKDevice.hpp"
+#include <EASTL/algorithm.h>
 #include <EASTL/fixed_vector.h>
 #include <EASTL/vector.h>
+#include <functional>
 
 namespace GVM::RHI::Vulkan
 {
-    VKHostTimelineState::VKHostTimelineState(vk::Device device, eastl::shared_ptr<DeviceLostState> lostState)
-        : mDevice(device), mLostState(eastl::move(lostState))
-    {
-        const auto typeInfo = vk::SemaphoreTypeCreateInfo{}
-            .setSemaphoreType(vk::SemaphoreType::eTimeline)
-            .setInitialValue(0);
-        mSemaphore = mDevice.createSemaphoreUnique(vk::SemaphoreCreateInfo{}.setPNext(&typeInfo));
-    }
-
-    VKHostTimelineState::~VKHostTimelineState()
-    {
-        close();
-    }
-
     namespace
     {
         constexpr uint64_t kMaxSemaphoreStep = 0x3FFFFFFFull;
+
+        /** Computes the steady-clock deadline for a bounded wait timeout, or max() for an infinite wait. */
+        std::chrono::steady_clock::time_point computeWaitDeadline(uint64_t timeoutNanoseconds, bool &outInfinite)
+        {
+            outInfinite = timeoutNanoseconds == std::numeric_limits<uint64_t>::max();
+            if (outInfinite)
+            {
+                return std::chrono::steady_clock::time_point::max();
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const uint64_t maxNs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::time_point::max() - now).count());
+            return now + std::chrono::nanoseconds(eastl::min(timeoutNanoseconds, maxNs));
+        }
+
+        /** Computes remaining nanoseconds before deadline; returns false when the deadline has already expired. */
+        bool computeRemainingWaitSlice(bool infinite, std::chrono::steady_clock::time_point deadline, uint64_t &outSliceNs)
+        {
+            if (infinite)
+            {
+                outSliceNs = std::numeric_limits<uint64_t>::max();
+                return true;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline)
+            {
+                return false;
+            }
+            outSliceNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count());
+            return true;
+        }
+
+        /** Checks whether any semaphore in the prefix has reached its required timeline value; fails fast on Vulkan errors. */
+        bool checkAnySignaled(
+            vk::Device device,
+            eastl::span<const vk::Semaphore> semaphores,
+            eastl::span<const uint64_t> values,
+            size_t count) noexcept
+        {
+            for (size_t i = 0; i < count; ++i)
+            {
+                const auto rv = device.getSemaphoreCounterValue(semaphores[i]);
+                vkCheck(rv.result, "vkGetSemaphoreCounterValue");
+                if (rv.value >= values[i])
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** Computes the bounded next wait step on a host timeline semaphore. */
+        uint64_t nextHostWaitStep(uint64_t current, uint64_t target)
+        {
+            return (target - current > kMaxSemaphoreStep) ? (current + kMaxSemaphoreStep) : target;
+        }
+    } // namespace
+
+    VKHostTimelineState::VKHostTimelineState(vk::Device device, uint64_t deviceId)
+        : mDevice(device), mDeviceId(deviceId)
+    {
+        const auto typeInfo = vk::SemaphoreTypeCreateInfo{}.setSemaphoreType(vk::SemaphoreType::eTimeline).setInitialValue(0);
+        mSemaphore = vkUnwrap(mDevice.createSemaphoreUnique(vk::SemaphoreCreateInfo{}.setPNext(&typeInfo)), "vkCreateSemaphore");
     }
+
+    VKHostTimelineState::~VKHostTimelineState() { close(); }
 
     void VKHostTimelineState::noteWaitTarget(uint64_t targetValue) const noexcept
     {
         uint64_t observed = mMaxWaitTarget.load(std::memory_order_seq_cst);
         while (observed < targetValue &&
-               !mMaxWaitTarget.compare_exchange_weak(
-                   observed, targetValue, std::memory_order_seq_cst, std::memory_order_seq_cst))
+               !mMaxWaitTarget.compare_exchange_weak(observed, targetValue, std::memory_order_seq_cst, std::memory_order_seq_cst))
         {
         }
     }
+
+    bool VKHostTimelineState::isClosed() const noexcept { return mClosed.load(std::memory_order_seq_cst); }
+    std::shared_mutex &VKHostTimelineState::lifetimeMutex() const noexcept { return mLifetimeMutex; }
+    vk::Semaphore VKHostTimelineState::nativeSemaphore() const noexcept { return mSemaphore.get(); }
+    uint64_t VKHostTimelineState::deviceId() const noexcept { return mDeviceId; }
+    uint64_t VKHostTimelineState::currentValue() const noexcept { return mCurrentValue.load(std::memory_order_acquire); }
 
     uint64_t VKHostTimelineState::signal() noexcept
     {
@@ -47,29 +105,8 @@ namespace GVM::RHI::Vulkan
         {
             return next;
         }
-        try
-        {
-            const auto signalInfo = vk::SemaphoreSignalInfo{}
-                .setSemaphore(mSemaphore.get())
-                .setValue(next);
-            mDevice.signalSemaphore(signalInfo);
-        }
-        catch (const vk::DeviceLostError &error)
-        {
-            if (mLostState)
-            {
-                mLostState->markLost(DeviceLostReason::GpuFault, error.what());
-            }
-        }
-        catch (...)
-        {
-        }
+        vkCheck(mDevice.signalSemaphore(vk::SemaphoreSignalInfo{}.setSemaphore(mSemaphore.get()).setValue(next)), "vkSignalSemaphore");
         return next;
-    }
-
-    uint64_t VKHostTimelineState::currentValue() const noexcept
-    {
-        return mCurrentValue.load(std::memory_order_acquire);
     }
 
     bool VKHostTimelineState::wait(uint64_t targetValue, uint64_t timeoutNanoseconds) const
@@ -82,11 +119,8 @@ namespace GVM::RHI::Vulkan
         {
             return false;
         }
-        const bool infinite = timeoutNanoseconds == std::numeric_limits<uint64_t>::max();
-        const auto bounded = eastl::min(timeoutNanoseconds, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
-        const auto deadline = infinite
-            ? std::chrono::steady_clock::time_point::max()
-            : (std::chrono::steady_clock::now() + std::chrono::nanoseconds(bounded));
+        bool infinite = false;
+        const auto deadline = computeWaitDeadline(timeoutNanoseconds, infinite);
 
         std::shared_lock lifetimeLock(mLifetimeMutex);
         for (;;)
@@ -96,51 +130,28 @@ namespace GVM::RHI::Vulkan
             {
                 return true;
             }
-            if (mLostState)
+            uint64_t sliceNs = 0u;
+            if (!computeRemainingWaitSlice(infinite, deadline, sliceNs))
             {
-                mLostState->throwIfLost("HostTimeline::wait");
+                return false;
             }
-            uint64_t sliceNs = std::numeric_limits<uint64_t>::max();
-            if (!infinite)
-            {
-                const auto now = std::chrono::steady_clock::now();
-                if (now >= deadline)
-                {
-                    return false;
-                }
-                sliceNs = static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count());
-            }
-            const uint64_t stepTarget =
-                (targetValue - current > kMaxSemaphoreStep) ? (current + kMaxSemaphoreStep) : targetValue;
+            const uint64_t stepTarget = nextHostWaitStep(current, targetValue);
             noteWaitTarget(stepTarget);
             if (mClosed.load(std::memory_order_seq_cst) || currentValue() >= targetValue)
             {
                 return true;
             }
-            try
+            const vk::Semaphore semaphore = mSemaphore.get();
+            const vk::Result waitResult = mDevice.waitSemaphores(vk::SemaphoreWaitInfo{}.setSemaphores(semaphore).setValues(stepTarget), sliceNs);
+            if (mClosed.load(std::memory_order_acquire) || currentValue() >= targetValue)
             {
-                const vk::Semaphore semaphore = mSemaphore.get();
-                const auto waitInfo = vk::SemaphoreWaitInfo{}.setSemaphores(semaphore).setValues(stepTarget);
-                const auto waitResult = mDevice.waitSemaphores(waitInfo, sliceNs);
-                if (mClosed.load(std::memory_order_acquire) || currentValue() >= targetValue)
-                {
-                    return true;
-                }
-                if (waitResult != vk::Result::eSuccess)
-                {
-                    return false;
-                }
+                return true;
             }
-            catch (const vk::DeviceLostError &error)
+            if (waitResult == vk::Result::eTimeout)
             {
-                lifetimeLock.unlock();
-                if (mLostState)
-                {
-                    mLostState->markLost(DeviceLostReason::GpuFault, error.what());
-                }
-                throw DeviceLostError(error.what());
+                return false;
             }
+            vkCheck(waitResult, "vkWaitSemaphores");
         }
     }
 
@@ -153,34 +164,22 @@ namespace GVM::RHI::Vulkan
         {
             std::shared_lock lifetimeLock(mLifetimeMutex);
             std::lock_guard signalLock(mSignalMutex);
-            const uint64_t current = mCurrentValue.load(std::memory_order_seq_cst);
-            const uint64_t maxWait = mMaxWaitTarget.load(std::memory_order_seq_cst);
-            const uint64_t wakeTarget = eastl::max(current + 1u, maxWait);
+            const uint64_t wakeTarget = eastl::max(mCurrentValue.load(std::memory_order_seq_cst) + 1u, mMaxWaitTarget.load(std::memory_order_seq_cst));
             mCurrentValue.store(wakeTarget, std::memory_order_release);
             if (mDevice && mSemaphore)
             {
-                try
+                const auto counter = mDevice.getSemaphoreCounterValue(mSemaphore.get());
+                if (counter.result == vk::Result::eSuccess)
                 {
-                    uint64_t signaled = mDevice.getSemaphoreCounterValue(mSemaphore.get());
+                    uint64_t signaled = counter.value;
                     while (signaled < wakeTarget)
                     {
-                        const uint64_t step = eastl::min(wakeTarget - signaled, kMaxSemaphoreStep);
-                        signaled += step;
-                        const auto signalInfo = vk::SemaphoreSignalInfo{}
-                            .setSemaphore(mSemaphore.get())
-                            .setValue(signaled);
-                        mDevice.signalSemaphore(signalInfo);
+                        signaled += eastl::min(wakeTarget - signaled, kMaxSemaphoreStep);
+                        if (mDevice.signalSemaphore(vk::SemaphoreSignalInfo{}.setSemaphore(mSemaphore.get()).setValue(signaled)) != vk::Result::eSuccess)
+                        {
+                            break;
+                        }
                     }
-                }
-                catch (const vk::DeviceLostError &error)
-                {
-                    if (mLostState)
-                    {
-                        mLostState->markLost(DeviceLostReason::GpuFault, error.what());
-                    }
-                }
-                catch (...)
-                {
                 }
             }
         }
@@ -190,58 +189,43 @@ namespace GVM::RHI::Vulkan
     }
 
     VKSubmissionTimeline::VKSubmissionTimeline(VKDevice &device)
-        : mDevice(device.getNativeDevice()), mLostState(device.getLostStateHandle())
+        : mDevice(device.getNativeDevice()), mDeviceId(device.getDeviceId())
     {
         const auto type = vk::SemaphoreTypeCreateInfo{}.setSemaphoreType(vk::SemaphoreType::eTimeline);
-        mSemaphore = mDevice.createSemaphoreUnique(vk::SemaphoreCreateInfo{}.setPNext(&type));
+        mSemaphore = vkUnwrap(mDevice.createSemaphoreUnique(vk::SemaphoreCreateInfo{}.setPNext(&type)), "vkCreateSemaphore");
     }
 
     VKSubmissionTimeline::~VKSubmissionTimeline() = default;
-
-    vk::Semaphore VKSubmissionTimeline::nativeSemaphore() const
-    {
-        return mSemaphore.get();
-    }
-
-    const eastl::shared_ptr<DeviceLostState> &VKSubmissionTimeline::deviceState() const
-    {
-        return mLostState;
-    }
+    vk::Semaphore VKSubmissionTimeline::nativeSemaphore() const { return mSemaphore.get(); }
+    uint64_t VKSubmissionTimeline::deviceId() const noexcept { return mDeviceId; }
+    bool VKSubmissionTimeline::isClosed() const noexcept { return mClosed.load(std::memory_order_acquire); }
 
     bool VKSubmissionTimeline::wait(uint64_t value, uint64_t timeoutNanoseconds) const
     {
         std::shared_lock lock(mMutex);
-        mLostState->throwIfLost("Submission::wait");
         if (!mSemaphore)
         {
-            if (value > mCompletedAtClose)
-            {
-                throw DeviceLostError("Queue closed before its accepted submission completed.");
-            }
+            GVM_REQUIRE(value <= mCompletedAtClose, "Queue closed before its accepted submission completed.");
             return true;
         }
-        try
+        if (timeoutNanoseconds == 0u)
         {
-            if (timeoutNanoseconds == 0u)
-            {
-                return mDevice.getSemaphoreCounterValue(mSemaphore.get()) >= value;
-            }
-            const auto semaphore = mSemaphore.get();
-            const auto waitInfo = vk::SemaphoreWaitInfo{}.setSemaphores(semaphore).setValues(value);
-            if (mDevice.waitSemaphores(waitInfo, timeoutNanoseconds) == vk::Result::eSuccess)
-            {
-                mLostState->throwIfLost("Submission::wait");
-                return true;
-            }
-            mLostState->throwIfLost("Submission::wait");
+            const auto counter = mDevice.getSemaphoreCounterValue(mSemaphore.get());
+            vkCheck(counter.result, "vkGetSemaphoreCounterValue");
+            return counter.value >= value;
+        }
+        const auto semaphore = mSemaphore.get();
+        const vk::Result waitResult = mDevice.waitSemaphores(vk::SemaphoreWaitInfo{}.setSemaphores(semaphore).setValues(value), timeoutNanoseconds);
+        if (waitResult == vk::Result::eSuccess)
+        {
+            return true;
+        }
+        if (waitResult == vk::Result::eTimeout)
+        {
             return false;
         }
-        catch (const vk::DeviceLostError &error)
-        {
-            lock.unlock();
-            mLostState->markLost(DeviceLostReason::GpuFault, error.what());
-            throw DeviceLostError(error.what());
-        }
+        vkCheck(waitResult, "vkWaitSemaphores");
+        return false;
     }
 
     bool VKSubmissionTimeline::waitAny(
@@ -254,7 +238,6 @@ namespace GVM::RHI::Vulkan
         {
             return hostTimelineState != nullptr ? hostTimelineState->wait(hostTargetValue, timeoutNanoseconds) : true;
         }
-
         eastl::fixed_vector<std::shared_lock<std::shared_mutex>, 4, true> timelineLocks;
         timelineLocks.reserve(sortedTargets.size());
         for (const auto &target : sortedTargets)
@@ -265,41 +248,32 @@ namespace GVM::RHI::Vulkan
         std::shared_lock<std::shared_mutex> hostTimelineLock;
         if (hostTimelineState != nullptr && hostTargetValue > 0u)
         {
-            if (hostTimelineState->currentValue() >= hostTargetValue ||
-                hostTimelineState->mClosed.load(std::memory_order_acquire))
+            if (hostTimelineState->currentValue() >= hostTargetValue || hostTimelineState->isClosed())
             {
                 return true;
             }
-            hostTimelineLock = std::shared_lock<std::shared_mutex>(hostTimelineState->mLifetimeMutex);
-            if (!hostTimelineState->mSemaphore || hostTimelineState->mClosed.load(std::memory_order_acquire) ||
-                hostTimelineState->currentValue() >= hostTargetValue)
+            hostTimelineLock = std::shared_lock<std::shared_mutex>(hostTimelineState->lifetimeMutex());
+            if (!hostTimelineState->nativeSemaphore() || hostTimelineState->isClosed() || hostTimelineState->currentValue() >= hostTargetValue)
             {
                 return true;
             }
         }
 
-        const auto &lostState = sortedTargets.front().timeline->mLostState;
-        if (hostTimelineState != nullptr && hostTargetValue > 0u && hostTimelineState->mLostState != lostState)
-        {
-            throw std::invalid_argument("RHI::waitAny HostTimeline must belong to the same device.");
-        }
-        lostState->throwIfLost("RHI::waitAny");
+        const uint64_t deviceId = sortedTargets.front().timeline->mDeviceId;
+        GVM_REQUIRE(hostTimelineState == nullptr || hostTargetValue == 0u || hostTimelineState->deviceId() == deviceId,
+            "RHI::waitAny HostTimeline must belong to the same device.");
 
         vk::Device nativeDevice = nullptr;
         eastl::fixed_vector<vk::Semaphore, 5, true> semaphores;
         eastl::fixed_vector<uint64_t, 5, true> values;
         for (const auto &target : sortedTargets)
         {
-            if (target.timeline->mLostState != lostState)
-            {
-                throw std::invalid_argument("RHI::waitAny submissions must belong to the same device.");
-            }
+            GVM_REQUIRE(target.timeline->mDeviceId == deviceId,
+                "RHI::waitAny submissions must belong to the same device.");
             if (!target.timeline->mSemaphore)
             {
-                if (target.value > target.timeline->mCompletedAtClose)
-                {
-                    throw DeviceLostError("Queue closed before its accepted submission completed.");
-                }
+                GVM_REQUIRE(target.value <= target.timeline->mCompletedAtClose,
+                    "Queue closed before its accepted submission completed.");
                 return true;
             }
             nativeDevice = target.timeline->mDevice;
@@ -307,127 +281,123 @@ namespace GVM::RHI::Vulkan
             values.push_back(target.value);
         }
 
-        try
+        if (timeoutNanoseconds == 0u)
         {
-            if (timeoutNanoseconds == 0u)
-            {
-                for (size_t i = 0; i < semaphores.size(); ++i)
-                {
-                    if (nativeDevice.getSemaphoreCounterValue(semaphores[i]) >= values[i])
-                    {
-                        return true;
-                    }
-                }
-                return false;
-            }
-
-            const bool infinite = timeoutNanoseconds == std::numeric_limits<uint64_t>::max();
-            const auto bounded = eastl::min(timeoutNanoseconds, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
-            const auto deadline = infinite
-                ? std::chrono::steady_clock::time_point::max()
-                : (std::chrono::steady_clock::now() + std::chrono::nanoseconds(bounded));
-            const size_t gpuCount = semaphores.size();
-
-            for (;;)
-            {
-                semaphores.resize(gpuCount);
-                values.resize(gpuCount);
-                if (hostTimelineState != nullptr && hostTargetValue > 0u)
-                {
-                    const uint64_t currentHost = hostTimelineState->currentValue();
-                    if (hostTimelineState->mClosed.load(std::memory_order_acquire) || currentHost >= hostTargetValue)
-                    {
-                        return true;
-                    }
-                    if (hostTimelineState->mSemaphore)
-                    {
-                        const uint64_t stepTarget =
-                            (hostTargetValue - currentHost > kMaxSemaphoreStep)
-                                ? (currentHost + kMaxSemaphoreStep)
-                                : hostTargetValue;
-                        hostTimelineState->noteWaitTarget(stepTarget);
-                        if (hostTimelineState->mClosed.load(std::memory_order_seq_cst) ||
-                            hostTimelineState->currentValue() >= hostTargetValue)
-                        {
-                            return true;
-                        }
-                        semaphores.push_back(hostTimelineState->mSemaphore.get());
-                        values.push_back(stepTarget);
-                    }
-                }
-
-                uint64_t sliceNs = std::numeric_limits<uint64_t>::max();
-                if (!infinite)
-                {
-                    const auto now = std::chrono::steady_clock::now();
-                    if (now >= deadline)
-                    {
-                        return false;
-                    }
-                    sliceNs = static_cast<uint64_t>(
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count());
-                }
-
-                const auto waitInfo = vk::SemaphoreWaitInfo{}
-                    .setFlags(vk::SemaphoreWaitFlagBits::eAny)
-                    .setSemaphores(semaphores)
-                    .setValues(values);
-                if (nativeDevice.waitSemaphores(waitInfo, sliceNs) == vk::Result::eSuccess)
-                {
-                    lostState->throwIfLost("RHI::waitAny");
-                    if (semaphores.size() == gpuCount ||
-                        hostTimelineState->mClosed.load(std::memory_order_acquire) ||
-                        hostTimelineState->currentValue() >= hostTargetValue)
-                    {
-                        return true;
-                    }
-                    for (size_t i = 0; i < gpuCount; ++i)
-                    {
-                        if (nativeDevice.getSemaphoreCounterValue(semaphores[i]) >= values[i])
-                        {
-                            return true;
-                        }
-                    }
-                    continue;
-                }
-                lostState->throwIfLost("RHI::waitAny");
-                return false;
-            }
+            return checkAnySignaled(nativeDevice, semaphores, values, semaphores.size());
         }
-        catch (const vk::DeviceLostError &error)
+
+        bool infinite = false;
+        const auto deadline = computeWaitDeadline(timeoutNanoseconds, infinite);
+        const size_t gpuCount = semaphores.size();
+        for (;;)
         {
-            hostTimelineLock = std::shared_lock<std::shared_mutex>{};
-            timelineLocks.clear();
-            lostState->markLost(DeviceLostReason::GpuFault, error.what());
-            throw DeviceLostError(error.what());
+            semaphores.resize(gpuCount);
+            values.resize(gpuCount);
+            if (hostTimelineState != nullptr && hostTargetValue > 0u)
+            {
+                const uint64_t currentHost = hostTimelineState->currentValue();
+                if (hostTimelineState->isClosed() || currentHost >= hostTargetValue)
+                {
+                    return true;
+                }
+                if (hostTimelineState->nativeSemaphore())
+                {
+                    const uint64_t stepTarget = nextHostWaitStep(currentHost, hostTargetValue);
+                    hostTimelineState->noteWaitTarget(stepTarget);
+                    if (hostTimelineState->isClosed() || hostTimelineState->currentValue() >= hostTargetValue)
+                    {
+                        return true;
+                    }
+                    semaphores.push_back(hostTimelineState->nativeSemaphore());
+                    values.push_back(stepTarget);
+                }
+            }
+
+            uint64_t sliceNs = 0u;
+            if (!computeRemainingWaitSlice(infinite, deadline, sliceNs))
+            {
+                return false;
+            }
+            const auto waitInfo = vk::SemaphoreWaitInfo{}.setFlags(vk::SemaphoreWaitFlagBits::eAny).setSemaphores(semaphores).setValues(values);
+            const vk::Result waitResult = nativeDevice.waitSemaphores(waitInfo, sliceNs);
+            if (waitResult == vk::Result::eSuccess)
+            {
+                if (semaphores.size() == gpuCount || hostTimelineState->isClosed() || hostTimelineState->currentValue() >= hostTargetValue)
+                {
+                    return true;
+                }
+                if (checkAnySignaled(nativeDevice, semaphores, values, gpuCount))
+                {
+                    return true;
+                }
+                continue;
+            }
+            if (waitResult != vk::Result::eTimeout)
+            {
+                vkCheck(waitResult, "vkWaitSemaphores");
+            }
+            return false;
         }
     }
 
     void VKSubmissionTimeline::close()
     {
-        eastl::string failure;
+        std::lock_guard lock(mMutex);
+        mClosed.store(true, std::memory_order_release);
+        if (mSemaphore)
         {
-            std::lock_guard lock(mMutex);
-            if (mSemaphore)
-            {
-                if (!mLostState->isLost())
-                {
-                    try
-                    {
-                        mCompletedAtClose = mDevice.getSemaphoreCounterValue(mSemaphore.get());
-                    }
-                    catch (const vk::DeviceLostError &error)
-                    {
-                        failure = error.what();
-                    }
-                }
-                mSemaphore.reset();
-                mDevice = nullptr;
-            }
-        }
-        if (!failure.empty())
-        {
-            mLostState->markLost(DeviceLostReason::GpuFault, failure);
+            const auto counter = mDevice.getSemaphoreCounterValue(mSemaphore.get());
+            vkCheck(counter.result, "vkGetSemaphoreCounterValue");
+            mCompletedAtClose = counter.value;
+            mSemaphore.reset();
+            mDevice = nullptr;
         }
     }
-}
+
+    VKSubmissionState::VKSubmissionState(eastl::shared_ptr<VKSubmissionTimeline> timeline, uint64_t value)
+        : mTimeline(eastl::move(timeline)), mValue(value) {}
+
+    uint64_t VKSubmissionState::timelineValue() const noexcept { return mValue; }
+    bool VKSubmissionState::wait(uint64_t timeoutNanoseconds) const { return mTimeline->wait(mValue, timeoutNanoseconds); }
+
+    bool VKSubmissionState::waitAny(
+        eastl::span<const Submission> submissions,
+        const Private::HostTimelineState *hostTimelineState,
+        uint64_t hostTargetValue,
+        uint64_t timeoutNanoseconds) const
+    {
+        const VKHostTimelineState *vkHostTimeline = nullptr;
+        if (hostTimelineState != nullptr && hostTargetValue > 0u)
+        {
+            vkHostTimeline = static_cast<const VKHostTimelineState *>(hostTimelineState);
+        }
+        eastl::fixed_vector<VKSubmissionTimeline::WaitTarget, 4, true> targets;
+        for (const auto &sub : submissions)
+        {
+            const auto *vkPeer = static_cast<const VKSubmissionState *>(Private::submissionStateOf(sub).get());
+            GVM_REQUIRE(vkPeer != nullptr, "RHI::waitAny submissions require valid Vulkan submission state.");
+            const VKSubmissionTimeline *tl = vkPeer->mTimeline.get();
+            auto existing = eastl::find_if(targets.begin(), targets.end(), [tl](const auto &t) { return t.timeline == tl; });
+            if (existing != targets.end())
+            {
+                existing->value = eastl::min(existing->value, vkPeer->mValue);
+            }
+            else
+            {
+                targets.push_back({tl, vkPeer->mValue});
+            }
+        }
+        eastl::sort(targets.begin(), targets.end(), [](const auto &a, const auto &b)
+        {
+            return std::less<const VKSubmissionTimeline *>{}(a.timeline, b.timeline);
+        });
+        return VKSubmissionTimeline::waitAny({targets.data(), targets.size()}, vkHostTimeline, hostTargetValue, timeoutNanoseconds);
+    }
+
+    vk::SemaphoreSubmitInfo VKSubmissionState::dependency(uint64_t deviceId) const
+    {
+        GVM_REQUIRE(mTimeline->deviceId() == deviceId, "Submission dependency belongs to a different device.");
+        return vk::SemaphoreSubmitInfo{}.setSemaphore(mTimeline->nativeSemaphore()).setValue(mValue)
+            .setStageMask(vk::PipelineStageFlagBits2::eAllCommands);
+    }
+} // namespace GVM::RHI::Vulkan

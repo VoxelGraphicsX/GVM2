@@ -4,11 +4,8 @@
 #include <CodeGen/UGLIR/UGLIRNameUtils.hpp>
 #include "../UGLC.Constants.hpp"
 
-#include "CPPHostClassValidator.hpp"
-#include "CPPGraphEntryEmitter.hpp"
 #include "CPPPixelLocalAnalysis.hpp"
 #include "CPPStaticShaderVariantCollector.hpp"
-#include "CPPVertexFormatTypeConvertor.hpp"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
@@ -16,18 +13,13 @@
 #include "clang/AST/Type.h"
 #include "clang/Lex/Lexer.h"
 #include "clang/Tooling/FixIt.h"
-#include <CodeGen/CodeWriter.hpp>
 #include <CodeGen/PixelLocalFieldAnalysis.hpp>
-#include <CodeGen/ShaderBackendRegistry.hpp>
-#include <CodeGen/ShaderBackendValidation.hpp>
 #include <CodeGen/ShaderBindGroupInfo.hpp>
-#include <CodeGen/ShaderSourceEmitter.hpp>
 #include <algorithm>
 #include <cctype>
 #include <functional>
 #include <optional>
 #include <sstream>
-#include <stdexcept>
 #include <unordered_set>
 #include <vector>
 
@@ -35,71 +27,42 @@ namespace UGLC::CodeGen::CPP
 {
     namespace
     {
-        bool shouldSkipNamespaceVisit(const clang::NamespaceDecl *decl, const clang::SourceManager &sourceManager)
-        {
-            if (decl == nullptr)
-            {
-                return true;
-            }
-
-            return decl->isAnonymousNamespace() || decl->isInline() || sourceManager.isInSystemHeader(decl->getLocation());
-        }
-
-        /** Converts a template argument spelling into a stable identifier-safe variant label component. */
-        std::string sanitizeVariantIdentifierComponent(const std::string &input)
-        {
-            std::string result;
-            result.reserve(input.size());
-            bool lastWasSeparator = false;
-            for (const unsigned char c : input)
-            {
-                if (std::isalnum(c) != 0)
-                {
-                    result.push_back(static_cast<char>(c));
-                    lastWasSeparator = false;
-                    continue;
-                }
-
-                if (!lastWasSeparator)
-                {
-                    result.push_back('_');
-                    lastWasSeparator = true;
-                }
-            }
-
-            while (!result.empty() && result.front() == '_')
-            {
-                result.erase(result.begin());
-            }
-            while (!result.empty() && result.back() == '_')
-            {
-                result.pop_back();
-            }
-            return result.empty() ? "Value" : result;
-        }
-
-        /** Stores generated host descriptor expressions for one bind-group resource field. */
-        struct BindGroupFieldCodegenInfo
-        {
-            BaseShaderResourceKind kind = BaseShaderResourceKind::UniformBuffer;
-            std::string bufferTypeExpr;
-            std::string bufferAccessExpr;
-            std::string textureSampleTypeExpr;
-            std::string viewDimensionExpr;
-            std::string storageTextureAccessExpr;
-            std::string storageTextureFormatExpr;
-            std::string samplerTypeExpr;
-            std::string bindGroupEntryTarget;
-        };
-
         /** Tracks which shader stages reference a bind group while inferring its visibility mask. */
         struct BindGroupStageUsage
         {
             bool usesVertex = false;
             bool usesFragment = false;
             bool usesCompute = false;
-            bool usesHull = false;
-            bool usesDomain = false;
+        };
+
+        /** Formats a bind-group stage usage bitmask expression. */
+        std::string formatBindGroupStageMask(const BindGroupStageUsage &usage)
+        {
+            std::vector<std::string> stages;
+            if (usage.usesVertex)
+            {
+                stages.emplace_back("GVM::RHI::ShaderStage::Vertex");
+            }
+            if (usage.usesFragment)
+            {
+                stages.emplace_back("GVM::RHI::ShaderStage::Fragment");
+            }
+            if (usage.usesCompute)
+            {
+                stages.emplace_back("GVM::RHI::ShaderStage::Compute");
+            }
+            if (stages.empty())
+            {
+                return "GVM::RHI::ShaderStage::Vertex | GVM::RHI::ShaderStage::Fragment | GVM::RHI::ShaderStage::Compute";
+            }
+            return stringJoin(stages, " | ");
+        }
+
+        /** Maps one UGL usage token name to its GVM::RHI spelling. */
+        struct CanonicalNameMapping
+        {
+            const char *uglName;
+            const char *rhiName;
         };
 
         /** Returns the component count of a DSL vector alias or its generated packed GLM representation. */
@@ -144,20 +107,7 @@ namespace UGLC::CodeGen::CPP
 
         bool isSupportedSwizzleCharacter(char c)
         {
-            switch (c)
-            {
-            case 'x':
-            case 'y':
-            case 'z':
-            case 'w':
-            case 'r':
-            case 'g':
-            case 'b':
-            case 'a':
-                return true;
-            default:
-                return false;
-            }
+            return c == 'x' || c == 'y' || c == 'z' || c == 'w' || c == 'r' || c == 'g' || c == 'b' || c == 'a';
         }
 
         bool shouldIgnoreShaderClassMethodForEntryValidation(const clang::CXXMethodDecl *method)
@@ -170,12 +120,12 @@ namespace UGLC::CodeGen::CPP
                    method->isMoveAssignmentOperator();
         }
 
-        void validateShaderClassEntryMethodListOrThrow(CPPVisitor &visitor,
-                                                       const clang::CXXRecordDecl *decl,
-                                                       const std::string &ownerKind,
-                                                       const std::vector<std::string> &allowedEntryNames,
-                                                       const std::vector<const clang::CXXMethodDecl *> &selectedEntryMethods,
-                                                       const std::string &rewriteTarget)
+        void validateShaderClassEntryMethodList(CPPVisitor &visitor,
+                                                const clang::CXXRecordDecl *decl,
+                                                const std::string &ownerKind,
+                                                const std::vector<std::string_view> &allowedEntryNames,
+                                                const std::vector<const clang::CXXMethodDecl *> &selectedEntryMethods,
+                                                std::string_view rewriteTarget)
         {
             if (decl == nullptr)
             {
@@ -208,11 +158,12 @@ namespace UGLC::CodeGen::CPP
                 const std::string methodName = method->getNameAsString();
                 const bool methodLooksLikeShaderEntry = std::find(allowedEntryNames.begin(), allowedEntryNames.end(), methodName) != allowedEntryNames.end();
                 const std::string methodRole = methodLooksLikeShaderEntry ? "helper overload" : "helper method";
-                visitor.throwCodegenError(method,
-                                          ownerKind + " \"" + decl->getQualifiedNameAsString()
-                                              + "\" cannot declare " + methodRole + " \"" + methodName
-                                              + "\". Only the selected constructor and shader entry methods are allowed. Move helper logic outside the shader class or inline it into "
-                                          + rewriteTarget + "().");
+                visitor.reportError(method,
+                                    ownerKind + " \"" + decl->getQualifiedNameAsString()
+                                        + "\" cannot declare " + methodRole + " \"" + methodName
+                                        + "\". Only the selected constructor and shader entry methods are allowed. Move helper logic outside the shader class or inline it into "
+                                    + std::string(rewriteTarget) + "().");
+                return;
             }
         }
 
@@ -271,24 +222,95 @@ namespace UGLC::CodeGen::CPP
             return "GVM::Core::Math::convertShaderSwizzle<" + typeName + ">(" + trimmedArgument + ")";
         }
 
+        /** Reports whether a qualified template or record name is a UGL host resource wrapper rewritten in C++ fields. */
+        bool isRewritableUGLHostResourceName(const std::string &qualifiedName)
+        {
+            static constexpr std::array<const char *, 8> kNames = {
+                "UGL::Buffer", "UGL::BufferRange", "UGL::Texture", "UGL::TextureView",
+                "UGL::RenderSet", "UGL::RenderSetView", "UGL::RenderSetUpdate", "UGL::Sampler"
+            };
+            return std::find(kNames.begin(), kNames.end(), qualifiedName) != kNames.end();
+        }
+
+        bool typeContainsRewritableUGLResourceHandle(const clang::ASTContext &context, clang::QualType type);
+
+        /** Recursively inspects one template argument (type or pack) for UGL host resource handles. */
+        bool templateArgContainsRewritableUGLResourceHandle(const clang::ASTContext &context, const clang::TemplateArgument &arg)
+        {
+            if (arg.getKind() == clang::TemplateArgument::Type)
+            {
+                return typeContainsRewritableUGLResourceHandle(context, arg.getAsType());
+            }
+            if (arg.getKind() == clang::TemplateArgument::Pack)
+            {
+                for (auto it = arg.pack_begin(); it != arg.pack_end(); ++it)
+                {
+                    if (templateArgContainsRewritableUGLResourceHandle(context, *it))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        /** Recursively checks whether a concrete or dependent field type mentions a UGL host resource handle. */
+        bool typeContainsRewritableUGLResourceHandle(const clang::ASTContext &context, clang::QualType type)
+        {
+            if (type.isNull())
+            {
+                return false;
+            }
+            if (const auto *arrayType = context.getAsArrayType(type))
+            {
+                return typeContainsRewritableUGLResourceHandle(context, arrayType->getElementType());
+            }
+            if (const auto *tst = type->getAs<clang::TemplateSpecializationType>())
+            {
+                if (const auto *templateDecl = tst->getTemplateName().getAsTemplateDecl();
+                    templateDecl != nullptr && isRewritableUGLHostResourceName(templateDecl->getQualifiedNameAsString()))
+                {
+                    return true;
+                }
+                for (const auto &arg : tst->template_arguments())
+                {
+                    if (templateArgContainsRewritableUGLResourceHandle(context, arg))
+                    {
+                        return true;
+                    }
+                }
+            }
+            if (const auto *recordDecl = type->getAsCXXRecordDecl())
+            {
+                if (isRewritableUGLHostResourceName(recordDecl->getQualifiedNameAsString()))
+                {
+                    return true;
+                }
+                if (const auto *specDecl = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(recordDecl))
+                {
+                    for (const auto &arg : specDecl->getTemplateArgs().asArray())
+                    {
+                        if (templateArgContainsRewritableUGLResourceHandle(context, arg))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
     } // namespace
 
 
     CPPVisitor::CPPVisitor(clang::Rewriter *Rewriter, clang::ASTContext *Context, ShaderSourcePipelineOptions shaderSourcePipelineOptions)
-        : BaseASTVisitor(Context, &mTypeConvertor, nullptr, &mFuncConvertor)
-        , mHostShaderOnlyGuard(*this)
-        , mRendererEmitter(*this)
-        , mShaderArtifactEmitter(*this)
-        , mHostClassValidator(std::make_unique<CPPHostClassValidator>(*this))
-        , mGraphEntryEmitter(std::make_unique<CPPGraphEntryEmitter>(*this))
+        : BaseASTVisitor(Context, &mTypeConvertor, &mFuncConvertor)
         , mShaderSourcePipelineOptions(shaderSourcePipelineOptions)
         , Rewriter(Rewriter)
     {
-        mEnableLineDirectiveInsertion = false;
     }
-    CPPVisitor::~CPPVisitor() = default;
 
-    std::optional<std::string> CPPVisitor::getErasedTemplateSpecializationName(const clang::ClassTemplateSpecializationDecl *decl, const AbstractTypeConvertor *typeConvertor) const
+    std::optional<std::string> CPPVisitor::getErasedTemplateSpecializationName(const clang::ClassTemplateSpecializationDecl *decl, const CPPTypeConvertor *typeConvertor) const
     {
         (void)typeConvertor;
         if (!shouldMaterializeTemplateSpecialization(decl))
@@ -306,389 +328,375 @@ namespace UGLC::CodeGen::CPP
         mShaderVariantRootSpecializations = collector.getShaderVariantRootSpecializations();
     }
 
-    bool CPPVisitor::functionRequiresDeletedHostDefinition(const clang::FunctionDecl *func)
+    std::string CPPVisitor::emitNestedRecords(const clang::CXXRecordDecl *decl, std::vector<clang::Decl *> *extraDecls)
     {
-        return mHostShaderOnlyGuard.functionRequiresDeletedDefinition(func);
-    }
-    std::string CPPVisitor::generateDeletedFunctionDeclaration(const clang::FunctionDecl *func, const std::string &funcNameOverride)
-    {
-        return mHostShaderOnlyGuard.generateDeletedFunctionDeclaration(func, funcNameOverride);
-    }
-    std::array<std::string, 3> CPPVisitor::getValidatedLocalWorkGroupSize(const clang::CXXRecordDecl *decl)
-    {
-        return mHostClassValidator->getValidatedLocalWorkGroupSize(decl);
-    }
-    bool CPPVisitor::isShaderClassBindGroupParamType(const clang::QualType &qt) const
-    {
-        return mHostClassValidator->isShaderClassBindGroupParamType(qt);
-    }
-    void CPPVisitor::validateShaderClassBindGroupSlots(const clang::CXXRecordDecl *decl, const clang::FunctionDecl *createFunc, const std::string &ownerKind)
-    {
-        mHostClassValidator->validateShaderClassBindGroupSlots(decl, createFunc, ownerKind);
-    }
-    std::string CPPVisitor::buildEmbeddedShaderArtifactMember(const std::string &memberName, const std::string &shaderHeaderVariableName, const clang::CXXRecordDecl *shaderClassDecl, const clang::FunctionDecl *entryFunction, const BindGroupInfoMap &bindGroupInfoMap, const std::vector<clang::Decl *> &extraDecls, UGLC::CodeGen::IShaderSourceEmitter &shaderSourceEmitter)
-    {
-        return mShaderArtifactEmitter.buildEmbeddedShaderArtifactMember(memberName,
-                                                                        shaderHeaderVariableName,
-                                                                        shaderClassDecl,
-                                                                        entryFunction,
-                                                                        bindGroupInfoMap,
-                                                                        extraDecls,
-                                                                        shaderSourceEmitter,
-                                                                        getCurrentTemplateSubstitutionContext());
-    }
-    int CPPVisitor::getValidatedVertexAttributeLocation(const clang::FieldDecl *fieldDecl, const std::string &renderClassName, const std::string &vertexInputTypeName)
-    {
-        return mHostClassValidator->getValidatedVertexAttributeLocation(fieldDecl, renderClassName, vertexInputTypeName);
-    }
-    std::vector<CPPVisitor::VertexAttributeLayoutInfo> CPPVisitor::getValidatedVertexAttributeLayout(const clang::ParmVarDecl *vertexInputParam, const std::string &renderClassName)
-    {
-        return mHostClassValidator->getValidatedVertexAttributeLayout(vertexInputParam, renderClassName);
-    }
-    bool CPPVisitor::isRenderVaryingSystemSemanticField(const clang::FieldDecl *fieldDecl) const
-    {
-        return mHostClassValidator->isRenderVaryingSystemSemanticField(fieldDecl);
-    }
-    int CPPVisitor::getValidatedRenderVaryingAttributeLocation(const clang::FieldDecl *fieldDecl, const std::string &renderClassName, const std::string &recordRole, const std::string &recordTypeName) const
-    {
-        return mHostClassValidator->getValidatedRenderVaryingAttributeLocation(fieldDecl, renderClassName, recordRole, recordTypeName);
-    }
-    std::unordered_map<int, CPPVisitor::RenderVaryingLayoutInfo> CPPVisitor::collectValidatedRenderVaryingLayoutOrThrow(const clang::CXXRecordDecl *recordDecl, const std::string &renderClassName, const std::string &recordRole, bool requirePosition) const
-    {
-        return mHostClassValidator->collectValidatedRenderVaryingLayout(recordDecl, renderClassName, recordRole, requirePosition);
-    }
-    void CPPVisitor::validateVertexFragmentVaryingContractOrThrow(const clang::CXXRecordDecl *vertexOutputRecord, const clang::CXXRecordDecl *fragmentInputRecord, const std::string &renderClassName) const
-    {
-        mHostClassValidator->validateVertexFragmentVaryingContract(vertexOutputRecord, fragmentInputRecord, renderClassName);
-    }
-    const clang::FunctionDecl *CPPVisitor::requireCreateMethodOrThrow(const clang::CXXRecordDecl *decl, const std::string &ownerKind) const
-    {
-        return mHostClassValidator->requireCreateMethod(decl, ownerKind);
-    }
-    const clang::FunctionDecl *CPPVisitor::requireRendererRenderMethodOrThrow(const clang::CXXRecordDecl *decl) const
-    {
-        return mHostClassValidator->requireRendererRenderMethod(decl);
-    }
-    void CPPVisitor::validateFrameBufferFieldsOrThrow(const clang::CXXRecordDecl *decl, const std::string &framebufferName) const
-    {
-        mHostClassValidator->validateFrameBufferFields(decl, framebufferName);
-    }
-    clang::QualType CPPVisitor::requireAttachmentTemplateTypeOrThrow(const clang::FieldDecl *fieldDecl, const std::string &ownerKind, const std::string &ownerName) const
-    {
-        return mHostClassValidator->requireAttachmentTemplateType(fieldDecl, ownerKind, ownerName);
-    }
-    void CPPVisitor::validateRenderTargetRecordOrThrow(const clang::CXXRecordDecl *recordDecl, const std::string &renderClassName) const
-    {
-        mHostClassValidator->validateRenderTargetRecord(recordDecl, renderClassName);
-    }
-    void CPPVisitor::validateRenderSetComponentFieldAttributesOrThrow(const clang::FieldDecl *fieldDecl, const std::string &renderSetName) const
-    {
-        mHostClassValidator->validateRenderSetComponentFieldAttributes(fieldDecl, renderSetName);
-    }
-    void CPPVisitor::validateRenderSetTextureResourceCountOrThrow(const clang::FieldDecl *fieldDecl, const std::string &renderSetName, int maxResourceCount) const
-    {
-        mHostClassValidator->validateRenderSetTextureResourceCount(fieldDecl, renderSetName, maxResourceCount);
-    }
-    bool CPPVisitor::VisitNamespaceDecl(clang::NamespaceDecl *decl)
-    {
-        auto diagnosticScope = scopeDiagnosticLocation(decl);
-        try
-        {
-            if (isFromExcludedFile(decl->getLocation()) || shouldSkipNamespaceVisit(decl, Context->getSourceManager()))
-            {
-                return true;
-            }
-            // Namespace emission is handled by the surrounding declaration walkers.
-            // Keep RecursiveASTVisitor traversing children here so namespace shape
-            // never depends on a confusing boolean shortcut in this callback.
-            return true;
-        }
-        catch (const std::exception &error)
-        {
-            rethrowCodegenError(error, decl);
-        }
-    }
-    bool CPPVisitor::VisitCXXRecordDecl(clang::CXXRecordDecl *decl)
-    {
-        auto diagnosticScope = scopeDiagnosticLocation(decl);
-        try
-        {
-            if (isFromExcludedFile(decl->getLocation()) || isTopLevel(decl) == false)
-            {
-                return true;
-            }
-            const bool isPartialSpec = llvm::isa<clang::ClassTemplatePartialSpecializationDecl>(decl);
-            const auto *fullSpec = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(decl);
-            if (fullSpec != nullptr && !isPartialSpec && !fullSpec->isExplicitSpecialization())
-            {
-                return true;
-            }
-            if (isPartialSpec || decl->getDescribedClassTemplate() != nullptr)
-            {
-                if (decl->isThisDeclarationADefinition() && !checkUGLDerivedClass(decl))
-                {
-                    for (const auto *field : decl->fields())
-                    {
-                        if (!field->getType()->isDependentType() &&
-                            !llvm::isa<clang::TypedefType>(field->getType().getTypePtr()) &&
-                            field->getTypeSourceInfo() != nullptr)
-                        {
-                            if (const auto *fieldRecord = field->getType()->getAsCXXRecordDecl())
-                            {
-                                const std::string qName = fieldRecord->getQualifiedNameAsString();
-                                if (qName == "UGL::Buffer" || qName == "UGL::BufferRange" ||
-                                    qName == "UGL::Texture" || qName == "UGL::TextureView")
-                                {
-                                    Rewriter->ReplaceText(
-                                        field->getTypeSourceInfo()->getTypeLoc().getSourceRange(),
-                                        generateTypeCanonicalName(field->getType()));
-                                }
-                            }
-                        }
-                    }
-                    if (const auto resources = mGraphEntryEmitter->emitTemplateResourceVisitor(*decl); !resources.empty())
-                    {
-                        Rewriter->InsertText(decl->getBraceRange().getEnd(), resources, false);
-                    }
-                }
-                return true;
-            }
-            if (checkUGLDerivedClass(decl) || recordUsesDirectShaderResourceHandles(decl) ||
-                (decl->isThisDeclarationADefinition() && isArgumentRecord(*decl)))
-            {
-                auto result = getLineDirective(decl->getBeginLoc()) + replaceUGLClass(decl); // generateRecordDefinition(decl);
-                if (const auto resources = mGraphEntryEmitter->emitResourceVisitor(*decl); !resources.empty())
-                {
-                    result.insert(result.rfind('}'), resources);
-                }
-
-                clang::SourceRange bodyRange = decl->getSourceRange();
-                Rewriter->ReplaceText(bodyRange, result);
-            }
-            else if (decl->isThisDeclarationADefinition())
-            {
-                for (const auto *field : decl->fields())
-                {
-                    if (!field->getType()->isDependentType() &&
-                        !llvm::isa<clang::TypedefType>(field->getType().getTypePtr()) &&
-                        field->getTypeSourceInfo() != nullptr)
-                    {
-                        if (const auto *fieldRecord = field->getType()->getAsCXXRecordDecl())
-                        {
-                            const std::string qName = fieldRecord->getQualifiedNameAsString();
-                            if (qName == "UGL::Buffer" || qName == "UGL::BufferRange" ||
-                                qName == "UGL::Texture" || qName == "UGL::TextureView")
-                            {
-                                Rewriter->ReplaceText(
-                                    field->getTypeSourceInfo()->getTypeLoc().getSourceRange(),
-                                    generateTypeCanonicalName(field->getType()));
-                            }
-                        }
-                    }
-                }
-                for (const auto *method : decl->methods())
-                {
-                    if (method->isUserProvided() && method->hasBody() && !method->isOutOfLine() &&
-                        mGraphEntryEmitter->isSubgraphMethod(*method))
-                    {
-                        Rewriter->ReplaceText(method->getSourceRange(), generateFunctionDefinition(method));
-                    }
-                }
-                if (const auto resources = mGraphEntryEmitter->emitResourceVisitor(*decl); !resources.empty())
-                {
-                    Rewriter->InsertText(decl->getBraceRange().getEnd(), resources, false);
-                }
-            }
-
-            return true;
-        }
-        catch (const std::exception &error)
-        {
-            rethrowCodegenError(error, decl);
-        }
-    }
-    bool CPPVisitor::TraverseClassTemplateDecl(clang::ClassTemplateDecl *decl)
-    {
-        auto diagnosticScope = scopeDiagnosticLocation(decl);
-        try
-        {
-            if (decl == nullptr || isFromExcludedFile(decl->getLocation()) || isTopLevel(decl) == false)
-            {
-                return clang::RecursiveASTVisitor<CPPVisitor>::TraverseClassTemplateDecl(decl);
-            }
-
-            clang::CXXRecordDecl *templatedDecl = decl->getTemplatedDecl();
-            if (shouldEmitUGLTemplateSpecializationBundle(templatedDecl))
-            {
-                auto result = getLineDirective(decl->getBeginLoc()) + replaceUGLTemplateSpecializationBundle(decl, templatedDecl);
-                Rewriter->ReplaceText(decl->getSourceRange(), result);
-                return true;
-            }
-            for (const auto *specializationDecl : decl->specializations())
-            {
-                if (shouldMaterializeTemplateSpecialization(specializationDecl))
-                {
-                    auto result = getLineDirective(decl->getBeginLoc()) + replacePlainTemplateSpecializationBundle(decl, templatedDecl);
-                    Rewriter->ReplaceText(decl->getSourceRange(), result);
-                    return true;
-                }
-            }
-
-            return clang::RecursiveASTVisitor<CPPVisitor>::TraverseClassTemplateDecl(decl);
-        }
-        catch (const std::exception &error)
-        {
-            rethrowCodegenError(error, decl);
-        }
-    }
-    bool CPPVisitor::VisitFunctionDecl(clang::FunctionDecl *decl)
-    {
-        auto diagnosticScope = scopeDiagnosticLocation(decl);
-        try
-        {
-            if (auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(decl);
-                method != nullptr && method->isOutOfLine() && method->hasBody() && !isFromExcludedFile(method->getLocation()) &&
-                (checkDerivedClassByName(method->getParent(), mUGLComputeClassBaseName) || checkDerivedClassByName(method->getParent(), mUGLRenderClassBaseName)) &&
-                (method->getNameAsString() == mUGLComputeShaderFunctionName || method->getNameAsString() == mUGLVertexShaderFunctionName ||
-                 method->getNameAsString() == mUGLFragmentShaderFunctionName))
-            {
-                auto range = method->getSourceRange();
-                if (method->getNumTemplateParameterLists() != 0)
-                {
-                    range.setBegin(method->getTemplateParameterList(0)->getTemplateLoc());
-                }
-                Rewriter->ReplaceText(range, "");
-                return true;
-            }
-            if (isFromExcludedFile(decl->getLocation()) || isTopLevel(decl) == false)
-            {
-                return true;
-            }
-
-            if (llvm::isa<clang::CXXMethodDecl>(decl) || llvm::isa<clang::CXXConstructorDecl>(decl) || llvm::isa<clang::CXXDestructorDecl>(decl))
-            {
-                return true;
-            }
-            auto result = generateFunctionDefinition(decl);
-            result += mGraphEntryEmitter->emitEntry(*decl);
-            clang::SourceRange bodyRange = decl->getSourceRange();
-            Rewriter->ReplaceText(bodyRange, result);
-
-            return true;
-        }
-        catch (const std::exception &error)
-        {
-            rethrowCodegenError(error, decl);
-        }
-    }
-
-    bool CPPVisitor::VisitVarDecl(clang::VarDecl *decl)
-    {
-        auto diagnosticScope = scopeDiagnosticLocation(decl);
-        try
-        {
-            if (isFromExcludedFile(decl->getLocation()))
-            {
-                return true;
-            }
-            CPPPixelLocalAnalysis(*this).validateAttachmentValueObjectVarOrThrow(decl);
-            // 我们只关心文件作用域或命名空间作用域的变量 (即全局变量)
-            if (decl->isFileVarDecl() || decl->isStaticDataMember())
-            {
-                auto result = translateVarDecl(decl); // + EOS();
-                clang::SourceRange bodyRange = decl->getSourceRange();
-                Rewriter->ReplaceText(bodyRange, result);
-            }
-            return true;
-        }
-        catch (const std::exception &error)
-        {
-            rethrowCodegenError(error, decl);
-        }
-    }
-    bool CPPVisitor::VisitTypedefNameDecl(clang::TypedefNameDecl *decl)
-    {
-        auto diagnosticScope = scopeDiagnosticLocation(decl);
-        try
-        {
-            if (isFromExcludedFile(decl->getLocation()))
-            {
-                return true;
-            }
-            /* std::string newName = decl->getNameAsString();
-            std::string oldName = decl->getUnderlyingType().getAsString();
-
-            std::string result;
-
-            if (llvm::isa<clang::TypeAliasDecl>(decl))
-            {
-                result += "using " + newName + " = " + oldName; //+ EOS();
-            }
-            else
-            {
-
-                result += "typedef " + oldName + " " + newName; //+ EOS();
-            } */
-            std::string result = BaseASTVisitor::VisitTypedefNameDecl(decl);
-            clang::SourceRange bodyRange = decl->getSourceRange();
-            Rewriter->ReplaceText(bodyRange, result);
-            return true;
-        }
-        catch (const std::exception &error)
-        {
-            rethrowCodegenError(error, decl);
-        }
-    }
-
-
-    void CPPVisitor::insertLineDirective(clang::SourceLocation loc) const
-    {
-        // 检查位置是否有效且不位于宏中
-        if (!loc.isValid() || loc.isMacroID())
-        {
-            return;
-        }
-        auto lineDirective = getLineDirective(loc);
-        if (lineDirective.empty() == false)
-        {
-            // 使用 Rewriter 在指定位置前插入指令
-            Rewriter->InsertText(loc, lineDirective, /*InsertAfter=*/false);
-        }
-    }
-
-    std::string CPPVisitor::replaceUGLFrameBufferClass(const clang::CXXRecordDecl *decl)
-    {
-        // 在 HLSL 中，class 和 struct 几乎没有区别，我们统一生成为 struct
-        std::string keyword = decl->isClass() ? "class" : "struct";
-        std::string emittedName = getRecordEmissionName(decl);
-        std::string name = getRecordVariantLabel(decl);
-        validateFrameBufferFieldsOrThrow(decl, name);
-
         std::string result;
-        result += mSpaceManager.getSpace() + keyword + " " + emittedName + NewLine();
-        result += enterScope();
-
         for (auto *innerDecl : decl->decls())
         {
             if (auto *nestedRecord = llvm::dyn_cast<clang::CXXRecordDecl>(innerDecl))
             {
                 if (shouldEmitNestedRecordDefinition(decl, nestedRecord))
                 {
-                    result += getLineDirective(nestedRecord->getBeginLoc());
+                    result += NewLine();
                     result += generateRecordDefinition(nestedRecord);
+                    if (extraDecls != nullptr)
+                    {
+                        extraDecls->emplace_back(innerDecl);
+                    }
                 }
             }
         }
+        return result;
+    }
 
+    void CPPVisitor::rewriteRewritableHostFields(const clang::CXXRecordDecl *decl)
+    {
+        for (const auto *field : decl->fields())
+        {
+            if (llvm::isa<clang::TypedefType>(field->getType().getTypePtr()) ||
+                field->getTypeSourceInfo() == nullptr ||
+                !typeContainsRewritableUGLResourceHandle(*Context, field->getType()))
+            {
+                continue;
+            }
+            clang::TypeLoc typeLoc = field->getTypeSourceInfo()->getTypeLoc();
+            clang::QualType rewrittenType = field->getType();
+            while (const auto arrayLoc = typeLoc.getAs<clang::ArrayTypeLoc>())
+            {
+                typeLoc = arrayLoc.getElementLoc();
+                if (const auto *arrayType = Context->getAsArrayType(rewrittenType))
+                {
+                    rewrittenType = arrayType->getElementType();
+                }
+            }
+            Rewriter->ReplaceText(
+                typeLoc.getUnqualifiedLoc().getSourceRange(),
+                generateTypeCanonicalName(rewrittenType, &mTypeConvertor));
+        }
+    }
+
+    std::string CPPVisitor::emitShaderClassCreatePrologue(
+        const std::string &name,
+        const clang::FunctionDecl *createFunc,
+        const BindGroupInfoMap &bindGroupInfoMap,
+        const std::string &argumentLayout,
+        const std::vector<std::pair<std::string, std::string>> &shaderModules)
+    {
+        std::string result;
+        if (argumentLayout.empty())
+        {
+            for (unsigned i = 0; i < createFunc->getNumParams(); ++i)
+            {
+                const clang::ParmVarDecl *param = createFunc->getParamDecl(i);
+                if (checkTypeCanonicalName(param->getType(), mUGLRenderSetName))
+                {
+                    result += mSpaceManager.getSpace() + "this->mRenderSet = " + param->getNameAsString() + EOS();
+                }
+                result += mSpaceManager.getSpace() + "this->" + param->getNameAsString() + " = " + param->getNameAsString() + EOS();
+            }
+        }
+        result += generateBindGoupAssign(bindGroupInfoMap);
+        for (const auto &[memberName, labelAndArtifact] : shaderModules)
+        {
+            const auto sep = labelAndArtifact.find('|');
+            const std::string label = labelAndArtifact.substr(0, sep);
+            const std::string artifact = labelAndArtifact.substr(sep + 1);
+            result += mSpaceManager.getSpace() + "this->" + memberName + " = this->mDevice->createShaderModule(UGLC::Generated::MakeShaderModuleDescriptor(\"" + label + "\", " + artifact + "))" + EOS();
+        }
+        const int bindGroupCount = getBindGroupCountFromInfoMap(bindGroupInfoMap, 0);
+        result += mSpaceManager.getSpace() + "eastl::vector<GVM::RHI::BindGroupLayout> bindGroupLayouts" + EOS();
+        if (argumentLayout.empty())
+        {
+            if (bindGroupCount > 0)
+            {
+                result += mSpaceManager.getSpace() + "bindGroupLayouts.resize(" + std::to_string(bindGroupCount) + ")" + EOS();
+            }
+            for (const auto &[index, b] : bindGroupInfoMap)
+            {
+                result += mSpaceManager.getSpace() + "bindGroupLayouts[" + std::to_string(index) + "] = " + b.name + "->mBindGroupLayout" + EOS();
+            }
+        }
+        result += mSpaceManager.getSpace() + "GVM::RHI::PipelineLayout pipelineLayout = this->mDevice->createPipelineLayout({.label = \"" + name + "PipelineLayout\", .bindGroupLayouts = bindGroupLayouts" + argumentLayout + "})" + EOS();
+        result += mSpaceManager.getSpace() + "this->pipelineDescriptor.label = \"" + name + "RenderPipeline\"" + EOS();
+        result += mSpaceManager.getSpace() + "this->pipelineDescriptor.layout = pipelineLayout" + EOS();
+        return result;
+    }
+
+    bool CPPVisitor::TraverseCXXRecordDecl(clang::CXXRecordDecl *decl)
+    {
+        if (hasError())
+        {
+            return false;
+        }
+        if (decl == nullptr)
+        {
+            return true;
+        }
+        if (!VisitCXXRecordDecl(decl) || hasError())
+        {
+            return false;
+        }
+        if (mReplacedWholeDecls.contains(decl))
+        {
+            return true;
+        }
+        // Traverse child declarations only when the record was not replaced as a single source range.
+        for (clang::Decl *child : decl->decls())
+        {
+            if (!TraverseDecl(child) || hasError())
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool CPPVisitor::VisitCXXRecordDecl(clang::CXXRecordDecl *decl)
+    {
+        if (hasError())
+        {
+            return false;
+        }
+        if (isFromExcludedFile(decl->getLocation()) || isTopLevel(decl) == false)
+        {
+            return true;
+        }
+        const bool isPartialSpec = llvm::isa<clang::ClassTemplatePartialSpecializationDecl>(decl);
+        const auto *fullSpec = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(decl);
+        if (fullSpec != nullptr && !isPartialSpec && !fullSpec->isExplicitSpecialization())
+        {
+            return true;
+        }
+        if (isPartialSpec || decl->getDescribedClassTemplate() != nullptr)
+        {
+            if (decl->isThisDeclarationADefinition() && !checkUGLDerivedClass(decl))
+            {
+                rewriteRewritableHostFields(decl);
+                if (hasError()) { return false; }
+                if (const auto resources = emitGraphTemplateResourceVisitor(*decl); !resources.empty())
+                {
+                    Rewriter->InsertText(decl->getBraceRange().getEnd(), resources, false);
+                }
+            }
+            return !hasError();
+        }
+        if (checkUGLDerivedClass(decl) || recordUsesDirectShaderResourceHandles(decl) ||
+            (decl->isThisDeclarationADefinition() && isArgumentRecord(*decl)))
+        {
+            auto result = NewLine() + replaceUGLClass(decl);
+            if (hasError()) { return false; }
+            if (const auto resources = emitGraphResourceVisitor(*decl); !resources.empty())
+            {
+                const size_t closeBrace = result.rfind('}');
+                if (closeBrace != std::string::npos)
+                {
+                    result.insert(closeBrace, resources);
+                }
+            }
+            if (hasError()) { return false; }
+            Rewriter->ReplaceText(decl->getSourceRange(), result);
+            mReplacedWholeDecls.insert(decl);
+        }
+        else if (decl->isThisDeclarationADefinition())
+        {
+            rewriteRewritableHostFields(decl);
+            if (hasError()) { return false; }
+            for (const auto *method : decl->methods())
+            {
+                if (method->isUserProvided() && method->hasBody() && !method->isOutOfLine() &&
+                    isGraphSubgraphMethod(*method))
+                {
+                    auto rewritten = generateFunctionDefinition(method);
+                    if (hasError()) { return false; }
+                    Rewriter->ReplaceText(method->getSourceRange(), rewritten);
+                    mReplacedWholeDecls.insert(method);
+                }
+            }
+            if (const auto resources = emitGraphResourceVisitor(*decl); !resources.empty())
+            {
+                Rewriter->InsertText(decl->getBraceRange().getEnd(), resources, false);
+            }
+        }
+        return !hasError();
+    }
+    bool CPPVisitor::TraverseClassTemplateDecl(clang::ClassTemplateDecl *decl)
+    {
+        if (hasError())
+        {
+            return false;
+        }
+        if (decl == nullptr || isFromExcludedFile(decl->getLocation()) || isTopLevel(decl) == false)
+        {
+            return clang::RecursiveASTVisitor<CPPVisitor>::TraverseClassTemplateDecl(decl);
+        }
+
+        clang::CXXRecordDecl *templatedDecl = decl->getTemplatedDecl();
+        if (shouldEmitUGLTemplateSpecializationBundle(templatedDecl))
+        {
+            auto result = NewLine() + replaceUGLTemplateSpecializationBundle(decl, templatedDecl);
+            if (hasError()) { return false; }
+            Rewriter->ReplaceText(decl->getSourceRange(), result);
+            return true;
+        }
+        for (const auto *specializationDecl : decl->specializations())
+        {
+            if (shouldMaterializeTemplateSpecialization(specializationDecl))
+            {
+                auto result = NewLine() + replacePlainTemplateSpecializationBundle(decl, templatedDecl);
+                if (hasError()) { return false; }
+                Rewriter->ReplaceText(decl->getSourceRange(), result);
+                return true;
+            }
+        }
+
+        return clang::RecursiveASTVisitor<CPPVisitor>::TraverseClassTemplateDecl(decl);
+    }
+    bool CPPVisitor::TraverseFunctionDecl(clang::FunctionDecl *decl)
+    {
+        if (hasError())
+        {
+            return false;
+        }
+        if (decl == nullptr || mReplacedWholeDecls.contains(decl))
+        {
+            return true;
+        }
+        if (!VisitFunctionDecl(decl) || hasError())
+        {
+            return false;
+        }
+        if (mReplacedWholeDecls.contains(decl))
+        {
+            return true;
+        }
+        return clang::RecursiveASTVisitor<CPPVisitor>::TraverseFunctionDecl(decl);
+    }
+
+    bool CPPVisitor::TraverseCXXMethodDecl(clang::CXXMethodDecl *decl)
+    {
+        if (hasError())
+        {
+            return false;
+        }
+        if (decl == nullptr || mReplacedWholeDecls.contains(decl))
+        {
+            return true;
+        }
+        if (!VisitFunctionDecl(decl) || hasError())
+        {
+            return false;
+        }
+        if (mReplacedWholeDecls.contains(decl))
+        {
+            return true;
+        }
+        return clang::RecursiveASTVisitor<CPPVisitor>::TraverseCXXMethodDecl(decl);
+    }
+
+    bool CPPVisitor::VisitFunctionDecl(clang::FunctionDecl *decl)
+    {
+        if (hasError())
+        {
+            return false;
+        }
+        if (mReplacedWholeDecls.contains(decl))
+        {
+            return true;
+        }
+        if (auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(decl);
+            method != nullptr && method->isOutOfLine() && method->hasBody() && !isFromExcludedFile(method->getLocation()) &&
+            (checkDerivedClassByName(method->getParent(), mUGLComputeClassBaseName) || checkDerivedClassByName(method->getParent(), mUGLRenderClassBaseName)) &&
+            (method->getNameAsString() == mUGLComputeShaderFunctionName || method->getNameAsString() == mUGLVertexShaderFunctionName ||
+             method->getNameAsString() == mUGLFragmentShaderFunctionName))
+        {
+            auto range = method->getSourceRange();
+            if (method->getNumTemplateParameterLists() != 0)
+            {
+                range.setBegin(method->getTemplateParameterList(0)->getTemplateLoc());
+            }
+            Rewriter->ReplaceText(range, "");
+            mReplacedWholeDecls.insert(decl);
+            return true;
+        }
+        if (isFromExcludedFile(decl->getLocation()) || isTopLevel(decl) == false)
+        {
+            return true;
+        }
+
+        if (llvm::isa<clang::CXXMethodDecl>(decl) || llvm::isa<clang::CXXConstructorDecl>(decl) || llvm::isa<clang::CXXDestructorDecl>(decl))
+        {
+            return true;
+        }
+        auto result = generateFunctionDefinition(decl);
+        if (hasError()) { return false; }
+        result += emitGraphEntry(*decl);
+        if (hasError()) { return false; }
+        clang::SourceRange bodyRange = decl->getSourceRange();
+        Rewriter->ReplaceText(bodyRange, result);
+        mReplacedWholeDecls.insert(decl);
+
+        return true;
+    }
+
+    bool CPPVisitor::VisitVarDecl(clang::VarDecl *decl)
+    {
+        if (hasError())
+        {
+            return false;
+        }
+        if (isFromExcludedFile(decl->getLocation()))
+        {
+            return true;
+        }
+        CPPPixelLocalAnalysis(*this).validateAttachmentValueObjectVar(decl);
+        if (hasError()) { return false; }
+        if (decl->isFileVarDecl() || decl->isStaticDataMember())
+        {
+            auto result = translateVarDecl(decl);
+            if (hasError()) { return false; }
+            clang::SourceRange bodyRange = decl->getSourceRange();
+            Rewriter->ReplaceText(bodyRange, result);
+        }
+        return !hasError();
+    }
+    bool CPPVisitor::VisitTypedefNameDecl(clang::TypedefNameDecl *decl)
+    {
+        if (hasError())
+        {
+            return false;
+        }
+        if (isFromExcludedFile(decl->getLocation()))
+        {
+            return true;
+        }
+        auto rewritten = BaseASTVisitor::VisitTypedefNameDecl(decl);
+        if (hasError()) { return false; }
+        Rewriter->ReplaceText(decl->getSourceRange(), rewritten);
+        return true;
+    }
+
+    std::string CPPVisitor::replaceUGLFrameBufferClass(const clang::CXXRecordDecl *decl)
+    {
+        const std::string keyword = decl->isClass() ? "class" : "struct";
+        const std::string name = getRecordVariantLabel(decl);
+        validateFrameBufferFields(decl, name);
+        if (hasError())
+        {
+            return {};
+        }
+
+        std::string result;
+        result += mSpaceManager.getSpace() + keyword + " " + name + NewLine();
+        result += enterScope();
+        result += emitNestedRecords(decl);
         result += generateRecordDataMembers(decl);
 
         {
             auto fields = getAllFieldFromRecord(decl);
             std::vector<clang::FieldDecl *> colorAttachmentFields;
             clang::FieldDecl *depthAttachmentField = nullptr;
-            for (size_t i = 0; i < fields.size(); ++i)
+            for (auto *f : fields)
             {
-                auto *f = fields[i];
                 if (checkTypeCanonicalName(f->getType(), mUGLColorAttachmentName) ||
                     checkTypeCanonicalName(f->getType(), mUGLPixelLocalColorAttachmentName))
                 {
@@ -699,7 +707,8 @@ namespace UGLC::CodeGen::CPP
                 {
                     if (depthAttachmentField != nullptr)
                     {
-                        throwCodegenError("FrameBuffer \"" + name + "\" can not contain more than one depth attachment.");
+                        reportError(f, "FrameBuffer \"" + name + "\" can not contain more than one depth attachment.");
+                        return {};
                     }
                     depthAttachmentField = f;
                 }
@@ -707,17 +716,13 @@ namespace UGLC::CodeGen::CPP
             result += mSpaceManager.getSpace() + "GVM::RHI::RenderPassDescriptor getRenderPassDescriptor() const" + NewLine();
             result += enterScope();
             result += mSpaceManager.getSpace() + "GVM::RHI::RenderPassDescriptor descriptor" + EOS();
-            result += mSpaceManager.getSpace() + "descriptor.colorAttachments = {";
-            for (size_t i = 0; i < colorAttachmentFields.size(); ++i)
+            std::vector<std::string> colorExprs;
+            colorExprs.reserve(colorAttachmentFields.size());
+            for (auto *colorField : colorAttachmentFields)
             {
-                const std::string color = colorAttachmentFields[i]->getNameAsString();
-                result += "(GVM::RHI::RenderPassColorAttachment)this->" + color;
-                if (i + 1 < colorAttachmentFields.size())
-                {
-                    result += ", ";
-                }
+                colorExprs.emplace_back("(GVM::RHI::RenderPassColorAttachment)this->" + colorField->getNameAsString());
             }
-            result += "}" + EOS();
+            result += mSpaceManager.getSpace() + "descriptor.colorAttachments = {" + stringJoin(colorExprs, ", ") + "}" + EOS();
             for (size_t i = 0; i < colorAttachmentFields.size(); ++i)
             {
                 auto *colorField = colorAttachmentFields[i];
@@ -754,126 +759,55 @@ namespace UGLC::CodeGen::CPP
     }
     std::string CPPVisitor::replaceUGLBindGroupClass(const clang::CXXRecordDecl *decl)
     {
-        CPPBindGroupTypeConvertor hbgTypeConvertor;
-        // 在 HLSL 中，class 和 struct 几乎没有区别，我们统一生成为 struct
-        std::string keyword = decl->isClass() ? "class" : "struct";
-        std::string emittedName = getRecordEmissionName(decl);
-        std::string name = getRecordVariantLabel(decl);
+        CPPTypeConvertor hbgTypeConvertor(true);
+        const std::string keyword = decl->isClass() ? "class" : "struct";
+        const std::string name = getRecordVariantLabel(decl);
 
-        std::string allStaticAsserts;
         std::string result;
-        result += mSpaceManager.getSpace() + keyword + " " + emittedName + ": public GVM::RHI::RefCountedObject" + NewLine();
+        result += mSpaceManager.getSpace() + keyword + " " + name + ": public GVM::RHI::RefCountedObject" + NewLine();
         result += enterScope();
-
-        for (auto *innerDecl : decl->decls())
-        {
-            if (auto *nestedRecord = llvm::dyn_cast<clang::CXXRecordDecl>(innerDecl))
-            {
-                if (shouldEmitNestedRecordDefinition(decl, nestedRecord))
-                {
-                    result += getLineDirective(nestedRecord->getBeginLoc());
-                    result += generateRecordDefinition(nestedRecord);
-                }
-            }
-        }
-
+        result += emitNestedRecords(decl);
         result += generateRecordDataMembers(decl, &hbgTypeConvertor);
+        result += mSpaceManager.getSpace() + "GVM::RHI::Device mDevice" + EOS();
+        result += mSpaceManager.getSpace() + "GVM::RHI::BindGroupLayout mBindGroupLayout" + EOS();
+        result += mSpaceManager.getSpace() + "GVM::RHI::BindGroup mBindGroup" + EOS();
         {
-
-            result += mSpaceManager.getSpace() + "GVM::RHI::Device mDevice" + EOS();
-            result += mSpaceManager.getSpace() + "GVM::RHI::BindGroupLayout mBindGroupLayout" + EOS();
-            result += mSpaceManager.getSpace() + "GVM::RHI::BindGroup mBindGroup" + EOS();
-        }
-        {
-
-            auto createFunc = requireCreateMethodOrThrow(decl, "BindGroup");
+            auto createFunc = requireCreateMethod(decl, "BindGroup");
+            if (createFunc == nullptr || hasError()) { return {}; }
             auto baseBindings = resolveBaseShaderResourceBindings(decl, createFunc);
+            if (hasError()) { return {}; }
             applyPreparedBindGroupBindings(*decl, baseBindings);
-            auto textureSampleTypeExpr = [](BaseShaderTextureSampleType sampleType) -> std::string {
-                switch (sampleType)
-                {
-                case BaseShaderTextureSampleType::Float:
-                    return "GVM::RHI::TextureSampleType::Float";
-                case BaseShaderTextureSampleType::Sint:
-                    return "GVM::RHI::TextureSampleType::Sint";
-                case BaseShaderTextureSampleType::Uint:
-                    return "GVM::RHI::TextureSampleType::Uint";
-                case BaseShaderTextureSampleType::Depth:
-                    return "GVM::RHI::TextureSampleType::Depth";
-                case BaseShaderTextureSampleType::None:
-                    break;
-                }
-                return {};
+            if (hasError()) { return {}; }
+            const auto textureSampleTypeExpr = [](BaseShaderTextureSampleType sampleType) -> const char * {
+                static constexpr std::array<const char *, 5> kNames = {
+                    "", "GVM::RHI::TextureSampleType::Float", "GVM::RHI::TextureSampleType::Sint",
+                    "GVM::RHI::TextureSampleType::Uint", "GVM::RHI::TextureSampleType::Depth"
+                };
+                const size_t idx = static_cast<size_t>(sampleType);
+                return idx < kNames.size() ? kNames[idx] : "";
             };
-            auto textureViewDimensionExpr = [](BaseShaderTextureDimension dimension) -> std::string {
-                switch (dimension)
-                {
-                case BaseShaderTextureDimension::Texture2D:
-                    return "GVM::RHI::TextureViewDimension::e2D";
-                case BaseShaderTextureDimension::Texture2DArray:
-                    return "GVM::RHI::TextureViewDimension::e2DArray";
-                case BaseShaderTextureDimension::Texture3D:
-                    return "GVM::RHI::TextureViewDimension::e3D";
-                case BaseShaderTextureDimension::None:
-                    break;
-                }
-                return {};
+            const auto textureViewDimensionExpr = [](BaseShaderTextureDimension dimension) -> const char * {
+                static constexpr std::array<const char *, 4> kNames = {
+                    "", "GVM::RHI::TextureViewDimension::e2D", "GVM::RHI::TextureViewDimension::e2DArray",
+                    "GVM::RHI::TextureViewDimension::e3D"
+                };
+                const size_t idx = static_cast<size_t>(dimension);
+                return idx < kNames.size() ? kNames[idx] : "";
             };
-            auto inferBindGroupFieldCodegenInfo = [&](const BaseShaderResourceBinding &baseBinding) -> BindGroupFieldCodegenInfo {
-                BindGroupFieldCodegenInfo info{};
-                info.kind = baseBinding.kind;
-
-                if (baseBinding.kind == BaseShaderResourceKind::UniformBuffer)
-                {
-                    info.bufferTypeExpr = "GVM::RHI::BufferBindingType::Uniform";
-                    info.bufferAccessExpr = "GVM::RHI::StorageBufferAccess::ReadOnly";
-                    info.bindGroupEntryTarget = "buffer";
-                    return info;
-                }
-
-                if (baseBinding.kind == BaseShaderResourceKind::StorageBuffer)
-                {
-                    info.bufferTypeExpr = "GVM::RHI::BufferBindingType::Storage";
-                    info.bufferAccessExpr = baseBinding.access == BaseShaderResourceAccess::ReadOnly ? "GVM::RHI::StorageBufferAccess::ReadOnly" : "GVM::RHI::StorageBufferAccess::ReadWrite";
-                    info.bindGroupEntryTarget = "buffer";
-                    return info;
-                }
-
-                if (baseBinding.kind == BaseShaderResourceKind::SampledTexture)
-                {
-                    info.viewDimensionExpr = textureViewDimensionExpr(baseBinding.dimension);
-                    info.textureSampleTypeExpr = textureSampleTypeExpr(baseBinding.sampleType);
-                    info.bindGroupEntryTarget = "textureView";
-                    return info;
-                }
-
-                if (baseBinding.kind == BaseShaderResourceKind::StorageTexture)
-                {
-                    info.viewDimensionExpr = textureViewDimensionExpr(baseBinding.dimension);
-                    info.storageTextureAccessExpr = "GVM::RHI::StorageTextureAccess::ReadWrite";
-                    info.storageTextureFormatExpr = generateTypeCanonicalName(baseBinding.elementType, &hbgTypeConvertor);
-                    info.bindGroupEntryTarget = "textureView";
-                    return info;
-                }
-
-                if (baseBinding.kind == BaseShaderResourceKind::Sampler)
-                {
-                    info.samplerTypeExpr = "GVM::RHI::SamplerBindingType::Filtering";
-                    info.bindGroupEntryTarget = "sampler";
-                    return info;
-                }
-
-                throwCodegenError("BindGroup \"" + name + "\" contains unsupported field type \"" + baseBinding.resourceTypeName + "\" on field \"" + baseBinding.fieldDecl->getNameAsString() + "\".");
-            };
-
-            std::vector<BindGroupFieldCodegenInfo> fieldInfos;
-            fieldInfos.reserve(baseBindings.size());
             for (const auto &baseBinding : baseBindings)
             {
-                fieldInfos.emplace_back(inferBindGroupFieldCodegenInfo(baseBinding));
+                if (baseBinding.kind != BaseShaderResourceKind::UniformBuffer &&
+                    baseBinding.kind != BaseShaderResourceKind::StorageBuffer &&
+                    baseBinding.kind != BaseShaderResourceKind::SampledTexture &&
+                    baseBinding.kind != BaseShaderResourceKind::StorageTexture &&
+                    baseBinding.kind != BaseShaderResourceKind::Sampler)
+                {
+                    reportError(baseBinding.fieldDecl, "BindGroup \"" + name + "\" contains unsupported field type \"" + baseBinding.resourceTypeName + "\" on field \"" + baseBinding.fieldDecl->getNameAsString() + "\".");
+                    return {};
+                }
             }
 
-            if (functionRequiresDeletedHostDefinition(createFunc))
+            if (functionRequiresDeletedDefinition(createFunc))
             {
                 result += generateDeletedFunctionDeclaration(createFunc, "create");
             }
@@ -881,77 +815,67 @@ namespace UGLC::CodeGen::CPP
             {
                 result += generateFunctionSignature(createFunc, "create", "const", &hbgTypeConvertor);
                 result += enterScope();
+                const auto sp = [&]() { return mSpaceManager.getSpace(); };
                 for (unsigned i = 0; i < createFunc->getNumParams(); ++i)
                 {
-                    const clang::ParmVarDecl *param = createFunc->getParamDecl(i);
-
-                    result += mSpaceManager.getSpace() + "this->" + param->getNameAsString() + " = " + param->getNameAsString() + EOS();
+                    const std::string paramName = createFunc->getParamDecl(i)->getNameAsString();
+                    result += sp() + "this->" + paramName + " = " + paramName + EOS();
                 }
                 result += generateFunctionBody(createFunc);
 
-
-                result += mSpaceManager.getSpace() + "GVM::RHI::BindGroupLayoutDescriptor bindGroupLayoutDescriptor" + EOS();
-                result += mSpaceManager.getSpace() + "bindGroupLayoutDescriptor.label = " + "\"" + name + "BindGroupLayout\"" + EOS();
-                result += mSpaceManager.getSpace() + "eastl::vector<GVM::RHI::BindGroupLayoutEntry> layoutEntry(" + std::to_string(baseBindings.size()) + ")" + EOS();
-                for (size_t entryIndex = 0; entryIndex < baseBindings.size(); ++entryIndex)
+                const std::string visibilityExpr = inferBindGroupVisibilityExpr(decl);
+                result += sp() + "GVM::RHI::BindGroupLayoutDescriptor bindGroupLayoutDescriptor" + EOS();
+                result += sp() + "bindGroupLayoutDescriptor.label = \"" + name + "BindGroupLayout\"" + EOS();
+                result += sp() + "eastl::vector<GVM::RHI::BindGroupLayoutEntry> layoutEntry(" + std::to_string(baseBindings.size()) + ")" + EOS();
+                for (size_t i = 0; i < baseBindings.size(); ++i)
                 {
-                    const auto *param = baseBindings[entryIndex].fieldDecl;
-                    const auto &fieldInfo = fieldInfos[entryIndex];
-                    result += mSpaceManager.getSpace() + "layoutEntry[" + std::to_string(entryIndex) + "].binding = " + std::to_string(baseBindings[entryIndex].bindingIndex) + EOS();
-                    result += mSpaceManager.getSpace() + "layoutEntry[" + std::to_string(entryIndex) + "].visibility = " + inferBindGroupVisibilityExpr(decl) + EOS();
-                    if (fieldInfo.kind == BaseShaderResourceKind::UniformBuffer || fieldInfo.kind == BaseShaderResourceKind::StorageBuffer)
+                    const auto &b = baseBindings[i];
+                    const std::string prefix = sp() + "layoutEntry[" + std::to_string(i) + "].";
+                    result += prefix + "binding = " + std::to_string(b.bindingIndex) + EOS();
+                    result += prefix + "visibility = " + visibilityExpr + EOS();
+                    if (b.kind == BaseShaderResourceKind::UniformBuffer || b.kind == BaseShaderResourceKind::StorageBuffer)
                     {
-                        result += mSpaceManager.getSpace() + "layoutEntry[" + std::to_string(entryIndex) + "].buffer.type = " + fieldInfo.bufferTypeExpr + EOS();
-                        result += mSpaceManager.getSpace() + "layoutEntry[" + std::to_string(entryIndex) + "].buffer.access = " + fieldInfo.bufferAccessExpr + EOS();
+                        const bool isUniform = b.kind == BaseShaderResourceKind::UniformBuffer;
+                        result += prefix + "buffer.type = " + (isUniform ? "GVM::RHI::BufferBindingType::Uniform" : "GVM::RHI::BufferBindingType::Storage") + EOS();
+                        result += prefix + "buffer.access = " + ((isUniform || b.access == BaseShaderResourceAccess::ReadOnly) ? "GVM::RHI::StorageBufferAccess::ReadOnly" : "GVM::RHI::StorageBufferAccess::ReadWrite") + EOS();
                     }
-                    else if (fieldInfo.kind == BaseShaderResourceKind::SampledTexture)
+                    else if (b.kind == BaseShaderResourceKind::SampledTexture)
                     {
-                        result += mSpaceManager.getSpace() + "layoutEntry[" + std::to_string(entryIndex) + "].texture.sampleType = " + fieldInfo.textureSampleTypeExpr + EOS();
-                        result += mSpaceManager.getSpace() + "layoutEntry[" + std::to_string(entryIndex) + "].texture.viewDimension = " + fieldInfo.viewDimensionExpr + EOS();
+                        result += prefix + "texture.sampleType = " + textureSampleTypeExpr(b.sampleType) + EOS();
+                        result += prefix + "texture.viewDimension = " + textureViewDimensionExpr(b.dimension) + EOS();
                     }
-                    else if (fieldInfo.kind == BaseShaderResourceKind::StorageTexture)
+                    else if (b.kind == BaseShaderResourceKind::StorageTexture)
                     {
-                        result += mSpaceManager.getSpace() + "layoutEntry[" + std::to_string(entryIndex) + "].storageTexture.access = " + fieldInfo.storageTextureAccessExpr + EOS();
-                        result += mSpaceManager.getSpace() + "layoutEntry[" + std::to_string(entryIndex) + "].storageTexture.viewDimension = " + fieldInfo.viewDimensionExpr + EOS();
-                        result += mSpaceManager.getSpace() + "layoutEntry[" + std::to_string(entryIndex) + "].storageTexture.format = " + fieldInfo.storageTextureFormatExpr + EOS();
-                    }
-                    else if (fieldInfo.kind == BaseShaderResourceKind::Sampler)
-                    {
-                        result += mSpaceManager.getSpace() + "layoutEntry[" + std::to_string(entryIndex) + "].sampler.type = " + fieldInfo.samplerTypeExpr + EOS();
+                        result += prefix + "storageTexture.access = GVM::RHI::StorageTextureAccess::ReadWrite" + EOS();
+                        result += prefix + "storageTexture.viewDimension = " + textureViewDimensionExpr(b.dimension) + EOS();
+                        result += prefix + "storageTexture.format = " + generateTypeCanonicalName(b.elementType, &hbgTypeConvertor) + EOS();
                     }
                     else
                     {
-                        throwCodegenError("BindGroup \"" + name + "\" contains unsupported field type \"" + generateTypeCanonicalName(param->getType()) + "\" on field \"" + param->getNameAsString() + "\".");
+                        result += prefix + "sampler.type = GVM::RHI::SamplerBindingType::Filtering" + EOS();
                     }
                 }
-                result += mSpaceManager.getSpace() + "bindGroupLayoutDescriptor.entries = layoutEntry" + EOS();
-                result += mSpaceManager.getSpace() + "this->mBindGroupLayout = this->mDevice->createBindGroupLayout(bindGroupLayoutDescriptor)" + EOS();
-                result += mSpaceManager.getSpace() + "GVM::RHI::BindGroupDescriptor bindGroupDescriptor" + EOS();
-                result += mSpaceManager.getSpace() + "bindGroupDescriptor.label = " + "\"" + name + "BindGroup\"" + EOS();
-                result += mSpaceManager.getSpace() + "bindGroupDescriptor.layout = this->mBindGroupLayout" + EOS();
-                result += mSpaceManager.getSpace() + "eastl::vector<GVM::RHI::BindGroupEntry> bindgroupEntry(" + std::to_string(baseBindings.size()) + ")" + EOS();
-                for (size_t entryIndex = 0; entryIndex < baseBindings.size(); ++entryIndex)
+                result += sp() + "bindGroupLayoutDescriptor.entries = layoutEntry" + EOS();
+                result += sp() + "this->mBindGroupLayout = this->mDevice->createBindGroupLayout(bindGroupLayoutDescriptor)" + EOS();
+                result += sp() + "GVM::RHI::BindGroupDescriptor bindGroupDescriptor" + EOS();
+                result += sp() + "bindGroupDescriptor.label = \"" + name + "BindGroup\"" + EOS();
+                result += sp() + "bindGroupDescriptor.layout = this->mBindGroupLayout" + EOS();
+                result += sp() + "eastl::vector<GVM::RHI::BindGroupEntry> bindgroupEntry(" + std::to_string(baseBindings.size()) + ")" + EOS();
+                for (size_t i = 0; i < baseBindings.size(); ++i)
                 {
-                    const auto *param = baseBindings[entryIndex].fieldDecl;
-                    const auto &fieldInfo = fieldInfos[entryIndex];
-                    result += mSpaceManager.getSpace() + "bindgroupEntry[" + std::to_string(entryIndex) + "].binding = " + std::to_string(baseBindings[entryIndex].bindingIndex) + EOS();
-                    if (fieldInfo.bindGroupEntryTarget.empty() == false)
-                    {
-                        result += mSpaceManager.getSpace() + "bindgroupEntry[" + std::to_string(entryIndex) + "]." + fieldInfo.bindGroupEntryTarget + " = " + param->getNameAsString() + EOS();
-                    }
-                    else
-                    {
-                        throwCodegenError("BindGroup \"" + name + "\" field \"" + param->getNameAsString() + "\" did not resolve to a bind group entry target.");
-                    }
+                    const auto &b = baseBindings[i];
+                    const char *target = (b.kind == BaseShaderResourceKind::UniformBuffer || b.kind == BaseShaderResourceKind::StorageBuffer)
+                        ? "buffer" : (b.kind == BaseShaderResourceKind::Sampler ? "sampler" : "textureView");
+                    result += sp() + "bindgroupEntry[" + std::to_string(i) + "].binding = " + std::to_string(b.bindingIndex) + EOS();
+                    result += sp() + "bindgroupEntry[" + std::to_string(i) + "]." + target + " = " + b.fieldDecl->getNameAsString() + EOS();
                 }
-                result += mSpaceManager.getSpace() + "bindGroupDescriptor.entries = bindgroupEntry" + EOS();
-                result += mSpaceManager.getSpace() + "this->mBindGroup = this->mDevice->createBindGroup(bindGroupDescriptor)" + EOS();
+                result += sp() + "bindGroupDescriptor.entries = bindgroupEntry" + EOS();
+                result += sp() + "this->mBindGroup = this->mDevice->createBindGroup(bindGroupDescriptor)" + EOS();
                 result += quitScope();
             }
         }
 
 
-        // 我们还需要处理成员函数
         for (auto *method : decl->methods())
         {
             if (checkAttibuteByName(method, mUGLCTORName) == false && method->hasBody())
@@ -959,172 +883,111 @@ namespace UGLC::CodeGen::CPP
                 result += generateFunctionDefinition(method);
             }
         }
-        result += allStaticAsserts;
         result += endClass();
         return result;
     }
     std::string CPPVisitor::replaceUGLRenderClass(const clang::CXXRecordDecl *decl)
     {
         CPPTypeConvertor hTypeConvertor(isArgumentRecord(*decl));
-        std::string keyword = decl->isClass() ? "class" : "struct";
-        std::string emittedName = getRecordEmissionName(decl);
-        std::string name = getRecordVariantLabel(decl);
+        const std::string keyword = decl->isClass() ? "class" : "struct";
+        const std::string name = getRecordVariantLabel(decl);
         const bool isPixelLocalRenderClass = checkDerivedClassByName(decl, mUGLPixelLocalRenderClassBaseName);
         std::string result;
-        result += mSpaceManager.getSpace() + keyword + " " + emittedName + " : public " + std::string(isPixelLocalRenderClass ? "GVM::Core::IPixelLocalRenderClass" : "GVM::Core::IRenderClass") + ", public GVM::RHI::RefCountedObject" + NewLine();
+        result += mSpaceManager.getSpace() + keyword + " " + name + " : public " + std::string(isPixelLocalRenderClass ? "GVM::Core::IPixelLocalRenderClass" : "GVM::Core::IRenderClass") + ", public GVM::RHI::RefCountedObject" + NewLine();
         result += enterScope();
 
-
         std::vector<clang::Decl *> extraDecls;
-
-        for (auto *innerDecl : decl->decls())
-        {
-            if (auto *nestedRecord = llvm::dyn_cast<clang::CXXRecordDecl>(innerDecl))
-            {
-                if (shouldEmitNestedRecordDefinition(decl, nestedRecord))
-                {
-                    result += getLineDirective(nestedRecord->getBeginLoc());
-                    result += generateRecordDefinition(nestedRecord);
-                    extraDecls.emplace_back(innerDecl);
-                }
-            }
-        }
-
+        result += emitNestedRecords(decl, &extraDecls);
         result += generateRecordDataMembers(decl, &hTypeConvertor);
         BindGroupInfoMap bindGroupInfoMap;
-        const ShaderBackendCapabilities &primaryBackendCapabilities = UGLC::CodeGen::getPrimaryShaderBackendCapabilities();
         auto shaderVertexFunc = getMethodFromClass(decl, mUGLVertexShaderFunctionName, makeVertexShaderMethodLookupOptions());
-        auto shaderHullFunc = getMethodFromClass(decl, mUGLHullShaderFunctionName, makeHullShaderMethodLookupOptions());
-        auto shaderDomainFunc = getMethodFromClass(decl, mUGLDomainShaderFunctionName, makeDomainShaderMethodLookupOptions());
+        if (hasError()) { return {}; }
         auto pixelMethod = getMethodFromClass(decl, mUGLPixelShaderFunctionName, makeFragmentShaderMethodLookupOptions(std::nullopt));
+        if (hasError()) { return {}; }
         auto rasterFragmentMethod = getMethodFromClass(decl, mUGLFragmentShaderFunctionName, makeFragmentShaderMethodLookupOptions(shaderVertexFunc != nullptr ? std::optional<clang::QualType>(shaderVertexFunc->getReturnType()) : std::nullopt));
-        auto createFunc = requireCreateMethodOrThrow(decl, "RenderClass");
-        validateShaderClassEntryMethodListOrThrow(*this,
-                                                  decl,
-                                                  isPixelLocalRenderClass ? "PixelLocalRenderClass" : "RenderClass",
-                                                  isPixelLocalRenderClass ? std::vector<std::string>{mUGLPixelShaderFunctionName}
-                                                                          : std::vector<std::string>{mUGLVertexShaderFunctionName,
-                                                                                                     mUGLFragmentShaderFunctionName,
-                                                                                                     mUGLHullShaderFunctionName,
-                                                                                                     mUGLDomainShaderFunctionName,
-                                                                                                     mUGLConstantsHullShaderFunctionName},
-                                                  isPixelLocalRenderClass ? std::vector<const clang::CXXMethodDecl *>{pixelMethod}
-                                                                          : std::vector<const clang::CXXMethodDecl *>{shaderVertexFunc,
-                                                                                                                       rasterFragmentMethod,
-                                                                                                                       shaderHullFunc,
-                                                                                                                       shaderDomainFunc},
-                                                  isPixelLocalRenderClass ? mUGLPixelShaderFunctionName : mUGLFragmentShaderFunctionName);
+        if (hasError()) { return {}; }
+        auto createFunc = requireCreateMethod(decl, "RenderClass");
+        if (createFunc == nullptr || hasError()) { return {}; }
+        validateShaderClassEntryMethodList(*this,
+                                           decl,
+                                           isPixelLocalRenderClass ? "PixelLocalRenderClass" : "RenderClass",
+                                           isPixelLocalRenderClass ? std::vector<std::string_view>{mUGLPixelShaderFunctionName}
+                                                                   : std::vector<std::string_view>{mUGLVertexShaderFunctionName,
+                                                                                              mUGLFragmentShaderFunctionName},
+                                           isPixelLocalRenderClass ? std::vector<const clang::CXXMethodDecl *>{pixelMethod}
+                                                                   : std::vector<const clang::CXXMethodDecl *>{shaderVertexFunc,
+                                                                                                               rasterFragmentMethod},
+                                           isPixelLocalRenderClass ? mUGLPixelShaderFunctionName : mUGLFragmentShaderFunctionName);
+        if (hasError()) { return {}; }
 
         {
             if (isPixelLocalRenderClass)
             {
-                if (shaderVertexFunc != nullptr || rasterFragmentMethod != nullptr || shaderHullFunc != nullptr || shaderDomainFunc != nullptr)
+                if (shaderVertexFunc != nullptr || rasterFragmentMethod != nullptr)
                 {
-                    throwCodegenError("PixelLocalRenderClass \"" + name + "\" is pixel-only. Use IRenderClass for raster vertex()/fragment() producers in pixelLocalPass(...).");
+                    reportError(decl, "PixelLocalRenderClass \"" + name + "\" is pixel-only. Use IRenderClass for raster vertex()/fragment() producers in pixelLocalPass(...).");
+                    return {};
                 }
                 if (pixelMethod == nullptr)
                 {
-                    throwCodegenError("PixelLocalRenderClass \"" + name + "\" must declare pixel(...).");
+                    reportError(decl, "PixelLocalRenderClass \"" + name + "\" must declare pixel(...).");
+                    return {};
                 }
             }
             else
             {
                 if (shaderVertexFunc == nullptr)
                 {
-                    throwCodegenError("RenderClass \"" + name + "\" is missing required shader entry method \"" + mUGLVertexShaderFunctionName + "(...)\".");
+                    reportError(decl, "RenderClass \"" + name + "\" is missing required shader entry method \"" + std::string(mUGLVertexShaderFunctionName) + "(...)\".");
+                    return {};
                 }
                 if (pixelMethod != nullptr)
                 {
-                    throwCodegenError("RenderClass \"" + name + "\" declares pixel-local entry \"pixel(...)\" but does not derive from UGL::IPixelLocalRenderClass.");
+                    reportError(pixelMethod, "RenderClass \"" + name + "\" declares pixel-local entry \"pixel(...)\" but does not derive from UGL::IPixelLocalRenderClass.");
+                    return {};
                 }
             }
             CPPPixelLocalAnalysis(*this).validateInputAndReadUsage(decl, isPixelLocalRenderClass ? pixelMethod : nullptr);
-
-            validateRenderStageSupportOrThrow(primaryBackendCapabilities, decl, shaderHullFunc, shaderDomainFunc);
-
-            // Reject unsupported or overflowing SlotN declarations before any
-            // bind-group map or shader text is emitted. This keeps invalid
-            // render signatures from degrading into a later Metal compile error.
+            if (hasError()) { return {}; }
             validateShaderClassBindGroupSlots(decl, createFunc, "RenderClass");
+            if (hasError()) { return {}; }
             bindGroupInfoMap = createBindGroupInfoMap(decl, 0);
+            if (hasError()) { return {}; }
         }
         if (shaderVertexFunc != nullptr)
         {
-            auto shaderEmitter = UGLC::CodeGen::createPrimaryShaderEmitter(this->Context, mShaderSourcePipelineOptions);
-            result += buildEmbeddedShaderArtifactMember("vertexShaderArtifact", shaderEmitter.preludeVariableName, decl, shaderVertexFunc, bindGroupInfoMap, extraDecls, *shaderEmitter.emitter);
+            result += buildEmbeddedShaderArtifactMember("vertexShaderArtifact", decl, shaderVertexFunc, bindGroupInfoMap, getCurrentTemplateSubstitutionContext());
+            if (hasError()) { return {}; }
         }
-        auto fragmentMethod = rasterFragmentMethod;
-        if (fragmentMethod == nullptr)
-        {
-            fragmentMethod = pixelMethod;
-        }
+        auto fragmentMethod = rasterFragmentMethod != nullptr ? rasterFragmentMethod : pixelMethod;
         const bool isPixelOnlyOperation = isPixelLocalRenderClass && pixelMethod != nullptr && fragmentMethod == pixelMethod;
         if (fragmentMethod != nullptr)
         {
-            auto shaderEmitter = UGLC::CodeGen::createPrimaryShaderEmitter(this->Context, mShaderSourcePipelineOptions);
-            result += buildEmbeddedShaderArtifactMember("fragmentShaderArtifact", shaderEmitter.preludeVariableName, decl, fragmentMethod, bindGroupInfoMap, extraDecls, *shaderEmitter.emitter);
-        }
-        if (isPixelLocalRenderClass && fragmentMethod == nullptr)
-        {
-            throwCodegenError("PixelLocalRenderClass \"" + name + "\" must declare pixel(...).");
+            result += buildEmbeddedShaderArtifactMember("fragmentShaderArtifact", decl, fragmentMethod, bindGroupInfoMap, getCurrentTemplateSubstitutionContext());
+            if (hasError()) { return {}; }
         }
 
         {
-
-            auto fields = getAllFieldFromRecord(decl);
-            if (functionRequiresDeletedHostDefinition(createFunc))
+            if (functionRequiresDeletedDefinition(createFunc))
             {
                 result += NewLine() + generateDeletedFunctionDeclaration(createFunc, "create");
             }
             else
             {
-                // Preserve the user-authored constructor body so it can run after
-                // the generated pipeline descriptor setup, but before pipeline creation.
                 const std::string userCreateBody = generateFunctionBody(createFunc);
-
-
+                const std::string argumentLayout = generateArgumentLayout(*decl);
                 result += NewLine() + generateFunctionSignature(createFunc, "create", "", &hTypeConvertor);
                 result += enterScope();
-                for (unsigned i = 0; i < createFunc->getNumParams(); ++i)
-                {
-                    const clang::ParmVarDecl *param = createFunc->getParamDecl(i);
-                    if (checkTypeCanonicalName(param->getType(), mUGLRenderSetName))
-                    {
-                        result += mSpaceManager.getSpace() + "this->mRenderSet = " + param->getNameAsString() + EOS();
-                    }
-
-                    if (generateArgumentLayout(*decl).empty())
-                    {
-                        result += mSpaceManager.getSpace() + "this->" + param->getNameAsString() + " = " + param->getNameAsString() + EOS();
-                    }
-                }
-
-                result += generateBindGoupAssign(bindGroupInfoMap);
-
-                int bindGroupCount = getBindGroupCountFromInfoMap(bindGroupInfoMap, 0);
+                std::vector<std::pair<std::string, std::string>> shaderModules;
                 if (shaderVertexFunc != nullptr)
                 {
-                    result += mSpaceManager.getSpace() + "this->vertexShader = this->mDevice->createShaderModule(UGLC::Generated::MakeShaderModuleDescriptor(\"" + name + "VertexShader\", vertexShaderArtifact))" + EOS();
+                    shaderModules.emplace_back("vertexShader", name + "VertexShader|vertexShaderArtifact");
                 }
-                // Fragment shader generation is intentionally optional so vertex-only
-                // render passes do not reference a nonexistent fragment module.
                 if (fragmentMethod != nullptr)
                 {
-                    result += mSpaceManager.getSpace() + "this->fragmentShader = this->mDevice->createShaderModule(UGLC::Generated::MakeShaderModuleDescriptor(\"" + name + "FragmentShader\", fragmentShaderArtifact))" + EOS();
+                    shaderModules.emplace_back("fragmentShader", name + "FragmentShader|fragmentShaderArtifact");
                 }
-                result += mSpaceManager.getSpace() + "eastl::vector<GVM::RHI::BindGroupLayout> bindGroupLayouts" + EOS();
-                ;
-                if (bindGroupCount > 0)
-                {
-                    result += mSpaceManager.getSpace() + "bindGroupLayouts.resize(" + std::to_string(bindGroupCount) + ")" + EOS();
-                }
-                for (const auto &[index, b] : bindGroupInfoMap)
-                {
-                    result += mSpaceManager.getSpace() + "bindGroupLayouts[" + std::to_string(index) + "] = " + b.name + "->mBindGroupLayout" + EOS();
-                }
-                result += mSpaceManager.getSpace() + "GVM::RHI::PipelineLayout pipelineLayout = this->mDevice->createPipelineLayout({.label = \"" + name + "PipelineLayout\", .bindGroupLayouts = bindGroupLayouts" + generateArgumentLayout(*decl) + "})" + EOS();
-                result += mSpaceManager.getSpace() + "this->pipelineDescriptor.label = \"" + name + "RenderPipeline\"" + EOS();
-                result += mSpaceManager.getSpace() + "this->pipelineDescriptor.layout = pipelineLayout" + EOS();
+                result += emitShaderClassCreatePrologue(name, createFunc, bindGroupInfoMap, argumentLayout, shaderModules);
                 result += mSpaceManager.getSpace() + "this->pipelineDescriptor.fragment = {}" + EOS();
                 result += mSpaceManager.getSpace() + "this->pipelineDescriptor.depthStencil = {}" + EOS();
                 result += mSpaceManager.getSpace() + "this->pipelineDescriptor.primitive.topology = GVM::RHI::PrimitiveTopology::TriangleList" + EOS();
@@ -1134,11 +997,8 @@ namespace UGLC::CodeGen::CPP
                 if (shaderVertexFunc != nullptr)
                 {
                     result += mSpaceManager.getSpace() + "GVM::RHI::VertexState vertexState = {.module = this->vertexShader, .entryPoint = \"vertexMain\"}" + EOS();
-
-                    auto vertexFunction = getMethodFromClass(decl, mUGLVertexShaderFunctionName, makeVertexShaderMethodLookupOptions());
-                    if (auto param = getParamFromFunctionWithAttribute(vertexFunction, getUGLAttributeVertexInputNameByIndex(0)))
+                    if (auto param = getParamFromFunctionWithAttribute(shaderVertexFunc, getUGLAttributeVertexInputNameByIndex(0)))
                     {
-                        CPPVertexFormatTypeConvertor vTypeConvertor;
                         bool pushedVertexInputContext = false;
                         if (const auto *vertexInputRecord = getUnqualifiedType(param->getType())->getAsCXXRecordDecl())
                         {
@@ -1150,22 +1010,30 @@ namespace UGLC::CodeGen::CPP
                             }
                         }
                         auto vertexLayoutInfos = getValidatedVertexAttributeLayout(param, name);
-                        int vertexArrayStride = 0;
-                        for (const auto &vertexLayoutInfo : vertexLayoutInfos)
+                        if (hasError())
                         {
-                            auto vertexField = vertexLayoutInfo.fieldDecl;
-                            vertexArrayStride += convertVertexFormatToStorageBytes(generateTypeCanonicalName(vertexField->getType()));
+                            if (pushedVertexInputContext) { popTemplateSubstitutionContext(); }
+                            return {};
                         }
+                        const std::string hostVertexTypeName = generateTypeCanonicalName(param->getType(), &hTypeConvertor);
                         result += mSpaceManager.getSpace() + "vertexState.buffers.resize(1)" + EOS();
-                        result += mSpaceManager.getSpace() + "vertexState.buffers[0].arrayStride = " + std::to_string(vertexArrayStride) + EOS();
+                        result += mSpaceManager.getSpace() + "vertexState.buffers[0].arrayStride = sizeof(" + hostVertexTypeName + ")" + EOS();
                         result += mSpaceManager.getSpace() + "vertexState.buffers[0].attributes.resize(" + std::to_string(vertexLayoutInfos.size()) + ")" + EOS();
 
                         for (size_t i = 0; i < vertexLayoutInfos.size(); ++i)
                         {
                             const auto &vertexLayoutInfo = vertexLayoutInfos[i];
                             auto vertexField = vertexLayoutInfo.fieldDecl;
-                            result += mSpaceManager.getSpace() + "vertexState.buffers[0].attributes[" + std::to_string(i) + "].format = " + generateTypeCanonicalName(vertexField->getType(), &vTypeConvertor) + EOS();
-                            result += mSpaceManager.getSpace() + "vertexState.buffers[0].attributes[" + std::to_string(i) + "].offset = offsetof(" + generateTypeCanonicalName(param->getType(), &hTypeConvertor) + ", " + vertexField->getNameAsString() + ")" + EOS();
+                            std::string formatError;
+                            const auto formatExpr = resolveHostVertexFormatExpr(generateTypeCanonicalName(vertexField->getType()), formatError);
+                            if (!formatExpr.has_value())
+                            {
+                                reportError(vertexField, formatError);
+                                if (pushedVertexInputContext) { popTemplateSubstitutionContext(); }
+                                return {};
+                            }
+                            result += mSpaceManager.getSpace() + "vertexState.buffers[0].attributes[" + std::to_string(i) + "].format = " + *formatExpr + EOS();
+                            result += mSpaceManager.getSpace() + "vertexState.buffers[0].attributes[" + std::to_string(i) + "].offset = offsetof(" + hostVertexTypeName + ", " + vertexField->getNameAsString() + ")" + EOS();
                             result += mSpaceManager.getSpace() + "vertexState.buffers[0].attributes[" + std::to_string(i) + "].shaderLocation = " + std::to_string(vertexLayoutInfo.shaderLocation) + EOS();
                         }
                         if (pushedVertexInputContext)
@@ -1196,7 +1064,7 @@ namespace UGLC::CodeGen::CPP
                                 continue;
                             }
 
-                            validateVertexFragmentVaryingContractOrThrow(vertexOutputRecord, fragmentInputRecord, name);
+                            validateVertexFragmentVaryingContract(vertexOutputRecord, fragmentInputRecord, name);
                         }
                     }
 
@@ -1213,12 +1081,18 @@ namespace UGLC::CodeGen::CPP
                             rtLayoutRecord = specializationDecl->getSpecializedTemplate()->getTemplatedDecl();
                             pushedRenderTargetContext = true;
                         }
-                        validateRenderTargetRecordOrThrow(rtLayoutRecord, name);
+                        validateRenderTargetRecord(rtLayoutRecord, name);
+                        if (hasError())
+                        {
+                            if (pushedRenderTargetContext) { popTemplateSubstitutionContext(); }
+                            return {};
+                        }
                         allFields = getAllFieldFromRecord(rtLayoutRecord);
                     }
                     else
                     {
-                        throwCodegenError("RenderClass \"" + name + "\"'s RT is not described in a structure.");
+                        reportError(fragmentMethod, "RenderClass \"" + name + "\"'s RT is not described in a structure.");
+                        return {};
                     }
                     CPPPixelLocalAnalysis pixelLocalAnalysis(*this);
                     const bool renderTargetUsesPixelLocalAttachments = pixelLocalAnalysis.renderTargetHasPixelLocalAttachment(rtLayoutRecord);
@@ -1232,67 +1106,67 @@ namespace UGLC::CodeGen::CPP
                     {
                         pixelLocalAnalysis.accumulateReadAccess(fragmentMethod, pixelLocalAttachmentAccess);
                         pixelLocalAnalysis.accumulateWriteAccess(rtLayoutRecord, renderTargetWriteAnalysis, isPixelOnlyOperation, pixelLocalAttachmentAccess);
-                        pixelLocalAnalysis.validateEntryAccessOrThrow(fragmentMethod, pixelLocalAttachmentAccess, renderTargetWriteAnalysis);
+                        pixelLocalAnalysis.validateEntryAccess(fragmentMethod, pixelLocalAttachmentAccess, renderTargetWriteAnalysis);
                     }
                     else if (renderTargetUsesPixelLocalAttachments)
                     {
                         pixelLocalAnalysis.accumulateWriteAccess(rtLayoutRecord, renderTargetWriteAnalysis, false, pixelLocalAttachmentAccess);
+                    }
+                    if (hasError())
+                    {
+                        if (pushedRenderTargetContext) { popTemplateSubstitutionContext(); }
+                        return {};
                     }
                     result += mSpaceManager.getSpace() + "GVM::RHI::FragmentState fragmentState" + EOS();
                     result += mSpaceManager.getSpace() + "fragmentState.module = this->fragmentShader" + EOS();
                     result += mSpaceManager.getSpace() + "fragmentState.entryPoint = \"fragmentMain\"" + EOS();
 
 
-                    int colorTargetCount = 0;
                     const clang::FieldDecl *depthAttachmentField = nullptr;
-                    for (size_t i = 0; i < allFields.size(); ++i)
+                    std::vector<clang::FieldDecl *> colorAttachmentFields;
+                    for (auto *field : allFields)
                     {
-                        auto field = allFields[i];
                         if (checkTypeCanonicalName(field->getType(), mUGLDepthAttachmentName) || checkTypeCanonicalName(field->getType(), mUGLPixelLocalDepthAttachmentName))
                         {
-                            if (depthAttachmentField != nullptr)
-                            {
-                                throwCodegenError("RenderClass \"" + name + "\" has more than one depth attachment in render target \"" + rtLayoutRecord->getQualifiedNameAsString() + "\".");
-                            }
-                            if (i + 1 != allFields.size())
-                            {
-                                throwCodegenError("RenderClass \"" + name + "\" requires depth attachment to be the last field in render target \"" + rtLayoutRecord->getQualifiedNameAsString() + "\".");
-                            }
                             depthAttachmentField = field;
-                            continue;
                         }
-
-                        colorTargetCount++;
+                        else
+                        {
+                            colorAttachmentFields.push_back(field);
+                        }
                     }
 
-                    result += mSpaceManager.getSpace() + "fragmentState.targets.resize(" + std::to_string(colorTargetCount) + ")" + EOS();
-                    int colorTargetIndex = 0;
-                    for (size_t i = 0; i < allFields.size(); ++i)
+                    result += mSpaceManager.getSpace() + "fragmentState.targets.resize(" + std::to_string(colorAttachmentFields.size()) + ")" + EOS();
+                    for (size_t colorTargetIndex = 0; colorTargetIndex < colorAttachmentFields.size(); ++colorTargetIndex)
                     {
-                        auto field = allFields[i];
-                        if (checkTypeCanonicalName(field->getType(), mUGLDepthAttachmentName) || checkTypeCanonicalName(field->getType(), mUGLPixelLocalDepthAttachmentName))
+                        auto *field = colorAttachmentFields[colorTargetIndex];
+                        const std::string targetPrefix = mSpaceManager.getSpace() + "fragmentState.targets[" + std::to_string(colorTargetIndex) + "].";
+                        const clang::QualType colorFormatType = requireAttachmentTemplateType(field, "RenderClass \"" + name + "\" render target", rtLayoutRecord->getQualifiedNameAsString());
+                        if (colorFormatType.isNull() || hasError())
                         {
-                            continue;
+                            return {};
                         }
-
-                        result += mSpaceManager.getSpace() + "fragmentState.targets[" + std::to_string(colorTargetIndex) + "].format = " + generateTypeCanonicalName(requireAttachmentTemplateTypeOrThrow(field, "RenderClass \"" + name + "\" render target", rtLayoutRecord->getQualifiedNameAsString()), &hTypeConvertor) + EOS();
+                        result += targetPrefix + "format = " + generateTypeCanonicalName(colorFormatType, &hTypeConvertor) + EOS();
                         if (checkTypeCanonicalName(field->getType(), mUGLPixelLocalColorAttachmentName))
                         {
-                            result += mSpaceManager.getSpace() + "fragmentState.targets[" + std::to_string(colorTargetIndex) + "].pixelLocal = true" + EOS();
+                            result += targetPrefix + "pixelLocal = true" + EOS();
                         }
-                        if (shouldConstrainPixelLocalColorWrites && renderTargetWriteAnalysis.fields.find(field->getNameAsString()) == renderTargetWriteAnalysis.fields.end())
+                        if (shouldConstrainPixelLocalColorWrites && !renderTargetWriteAnalysis.fields.contains(field->getNameAsString()))
                         {
-                            result += mSpaceManager.getSpace() + "fragmentState.targets[" + std::to_string(colorTargetIndex) + "].writeMask = GVM::RHI::ColorWriteMask::None" + EOS();
+                            result += targetPrefix + "writeMask = GVM::RHI::ColorWriteMask::None" + EOS();
                         }
-                        colorTargetIndex++;
                     }
                     result += mSpaceManager.getSpace() + "GVM::RHI::DepthStencilState depthStencilState = {}" + EOS();
                     if (depthAttachmentField != nullptr)
                     {
                         const bool isPixelLocalDepthAttachment = checkTypeCanonicalName(depthAttachmentField->getType(), mUGLPixelLocalDepthAttachmentName);
-                        const bool disableDepthStateForPixelOnlyPass = isPixelOnlyOperation;
-                        const std::string depthFormat = generateTypeCanonicalName(requireAttachmentTemplateTypeOrThrow(depthAttachmentField, "RenderClass \"" + name + "\" render target", rtLayoutRecord->getQualifiedNameAsString()), &hTypeConvertor);
-                        if (disableDepthStateForPixelOnlyPass)
+                        const clang::QualType depthFormatType = requireAttachmentTemplateType(depthAttachmentField, "RenderClass \"" + name + "\" render target", rtLayoutRecord->getQualifiedNameAsString());
+                        if (depthFormatType.isNull() || hasError())
+                        {
+                            return {};
+                        }
+                        const std::string depthFormat = generateTypeCanonicalName(depthFormatType, &hTypeConvertor);
+                        if (isPixelOnlyOperation)
                         {
                             result += mSpaceManager.getSpace() + "depthStencilState = {.format = " + depthFormat + "}" + EOS();
                         }
@@ -1318,12 +1192,6 @@ namespace UGLC::CodeGen::CPP
                         popTemplateSubstitutionContext();
                     }
                 }
-                if (getMethodFromClass(decl, mUGLDomainShaderFunctionName, makeDomainShaderMethodLookupOptions()) != nullptr)
-                {
-                    result += mSpaceManager.getSpace() + "GVM::RHI::TessellationState tessState = {}" + EOS();
-                    result += mSpaceManager.getSpace() + "tessState.maxTessellationFactor = 8" + EOS();
-                    result += mSpaceManager.getSpace() + "this->pipelineDescriptor.tessellation = tessState" + EOS();
-                }
                 result += userCreateBody;
                 if (shaderVertexFunc != nullptr || isPixelLocalRenderClass)
                 {
@@ -1337,7 +1205,7 @@ namespace UGLC::CodeGen::CPP
         // 我们还需要处理成员函数
         for (auto *method : decl->methods())
         {
-            if (checkAttibuteByName(method, mUGLCTORName) == false && method->hasBody() && checkFunctionName(method, mUGLFragmentShaderFunctionName) == false && checkFunctionName(method, mUGLPixelShaderFunctionName) == false && checkFunctionName(method, mUGLVertexShaderFunctionName) == false && checkFunctionName(method, mUGLHullShaderFunctionName) == false && checkFunctionName(method, mUGLDomainShaderFunctionName) == false && checkFunctionName(method, mUGLConstantsHullShaderFunctionName) == false)
+            if (checkAttibuteByName(method, mUGLCTORName) == false && method->hasBody() && checkFunctionName(method, mUGLFragmentShaderFunctionName) == false && checkFunctionName(method, mUGLPixelShaderFunctionName) == false && checkFunctionName(method, mUGLVertexShaderFunctionName) == false)
             {
                 result += generateFunctionDefinition(method);
             }
@@ -1348,119 +1216,69 @@ namespace UGLC::CodeGen::CPP
     }
     std::string CPPVisitor::replaceUGLComputeClass(const clang::CXXRecordDecl *decl)
     {
-        auto workGroupSize = getValidatedLocalWorkGroupSize(decl);
-        std::string workgroupX = workGroupSize[0];
-        std::string workgroupY = workGroupSize[1];
-        std::string workgroupZ = workGroupSize[2];
-        CPPTypeConvertor hTypeConvertor(isArgumentRecord(*decl));
-        std::string keyword = decl->isClass() ? "class" : "struct";
-        std::string emittedName = getRecordEmissionName(decl);
-        std::string name = getRecordVariantLabel(decl);
-        std::string result;
-        result += mSpaceManager.getSpace() + keyword + " " + emittedName + " : public GVM::Core::IComputeClass, public GVM::RHI::RefCountedObject" + NewLine();
-        result += enterScope();
-
-        for (auto *innerDecl : decl->decls())
+        const UGLIR::Reflection *classInterface = requirePreparedClassInterface(*decl);
+        if (classInterface == nullptr || hasError())
         {
-            if (auto *nestedRecord = llvm::dyn_cast<clang::CXXRecordDecl>(innerDecl))
-            {
-                if (shouldEmitNestedRecordDefinition(decl, nestedRecord))
-                {
-                    result += getLineDirective(nestedRecord->getBeginLoc());
-                    result += generateRecordDefinition(nestedRecord);
-                }
-            }
+            return {};
         }
-
+        const auto workGroupSize = classInterface->workgroupSize;
+        CPPTypeConvertor hTypeConvertor(isArgumentRecord(*decl));
+        const std::string keyword = decl->isClass() ? "class" : "struct";
+        const std::string name = getRecordVariantLabel(decl);
+        std::string result;
+        result += mSpaceManager.getSpace() + keyword + " " + name + " : public GVM::Core::IComputeClass, public GVM::RHI::RefCountedObject" + NewLine();
+        result += enterScope();
+        result += emitNestedRecords(decl);
         result += generateRecordDataMembers(decl, &hTypeConvertor);
-        auto createFunc = requireCreateMethodOrThrow(decl, "ComputeClass");
+        auto createFunc = requireCreateMethod(decl, "ComputeClass");
+        if (createFunc == nullptr || hasError()) { return {}; }
         auto compFunc = getMethodFromClass(decl, mUGLComputeShaderFunctionName, makeComputeShaderMethodLookupOptions());
-        validateShaderClassEntryMethodListOrThrow(*this,
-                                                  decl,
-                                                  "ComputeClass",
-                                                  std::vector<std::string>{mUGLComputeShaderFunctionName},
-                                                  std::vector<const clang::CXXMethodDecl *>{compFunc},
-                                                  mUGLComputeShaderFunctionName);
-        // Keep the missing-entry diagnostic at the front-end boundary so
-        // compute classes never reach backend codegen with null state.
+        if (hasError()) { return {}; }
+        validateShaderClassEntryMethodList(*this, decl, "ComputeClass",
+                                           std::vector<std::string_view>{mUGLComputeShaderFunctionName},
+                                           std::vector<const clang::CXXMethodDecl *>{compFunc},
+                                           mUGLComputeShaderFunctionName);
+        if (hasError()) { return {}; }
         if (compFunc == nullptr)
         {
-            throwCodegenError("ComputeClass \"" + name + "\" is missing required shader entry method \"" + mUGLComputeShaderFunctionName + "(...)\".");
+            reportError(decl, "ComputeClass \"" + name + "\" is missing required shader entry method \"" + std::string(mUGLComputeShaderFunctionName) + "(...)\".");
+            return {};
         }
-        // Bind groups use the fixed Metal buffer table, so the slot range maps
-        // directly to buffer(0) through buffer(7).
         validateShaderClassBindGroupSlots(decl, createFunc, "ComputeClass");
-        BindGroupInfoMap bindGroupInfoMap = createBindGroupInfoMap(decl, 0);
+        if (hasError()) { return {}; }
+        const BindGroupInfoMap bindGroupInfoMap = createBindGroupInfoMap(decl, 0);
+        if (hasError()) { return {}; }
 
+        result += buildEmbeddedShaderArtifactMember("computeShaderArtifact", decl, compFunc, bindGroupInfoMap, getCurrentTemplateSubstitutionContext());
+        if (hasError()) { return {}; }
+
+        if (functionRequiresDeletedDefinition(createFunc))
         {
-            auto shaderEmitter = UGLC::CodeGen::createPrimaryShaderEmitter(this->Context, mShaderSourcePipelineOptions);
-            result += buildEmbeddedShaderArtifactMember("computeShaderArtifact", shaderEmitter.preludeVariableName, decl, compFunc, bindGroupInfoMap, {}, *shaderEmitter.emitter);
+            result += NewLine() + generateDeletedFunctionDeclaration(createFunc, "create");
+        }
+        else
+        {
+            const std::string userCreateBody = generateFunctionBody(createFunc);
+            const std::string argumentLayout = generateArgumentLayout(*decl);
+            result += NewLine() + generateFunctionSignature(createFunc, "create", "", &hTypeConvertor);
+            result += enterScope();
+            result += emitShaderClassCreatePrologue(name, createFunc, bindGroupInfoMap, argumentLayout,
+                                                    {{"computeShader", name + "ComputeShader|computeShaderArtifact"}});
+            result += mSpaceManager.getSpace() + "GVM::RHI::ComputeStageDescriptor computeDesp{}" + EOS();
+            result += mSpaceManager.getSpace() + "computeDesp.module = this->computeShader" + EOS();
+            result += mSpaceManager.getSpace() + "computeDesp.entryPoint = \"" + std::string(ComputeShaderEntryName) + "\"" + EOS();
+            result += mSpaceManager.getSpace() + "computeDesp.workgroupX = " + std::to_string(workGroupSize[0]) + EOS();
+            result += mSpaceManager.getSpace() + "computeDesp.workgroupY = " + std::to_string(workGroupSize[1]) + EOS();
+            result += mSpaceManager.getSpace() + "computeDesp.workgroupZ = " + std::to_string(workGroupSize[2]) + EOS();
+            result += mSpaceManager.getSpace() + "this->pipelineDescriptor.compute = computeDesp" + EOS();
+            result += mSpaceManager.getSpace() + "this->workGroupX = " + std::to_string(workGroupSize[0]) + EOS();
+            result += mSpaceManager.getSpace() + "this->workGroupY = " + std::to_string(workGroupSize[1]) + EOS();
+            result += mSpaceManager.getSpace() + "this->workGroupZ = " + std::to_string(workGroupSize[2]) + EOS();
+            result += userCreateBody;
+            result += mSpaceManager.getSpace() + "this->pipeline = this->mDevice->createComputePipeline(this->pipelineDescriptor)" + EOS();
+            result += quitScope();
         }
 
-
-        {
-
-            auto fields = getAllFieldFromRecord(decl);
-            if (functionRequiresDeletedHostDefinition(createFunc))
-            {
-                result += NewLine() + generateDeletedFunctionDeclaration(createFunc, "create");
-            }
-            else
-            {
-                // Preserve the user-authored constructor body so it can run after
-                // the generated pipeline descriptor setup, but before pipeline creation.
-                const std::string userCreateBody = generateFunctionBody(createFunc);
-
-
-                result += NewLine() + generateFunctionSignature(createFunc, "create", "", &hTypeConvertor);
-                result += enterScope();
-                for (unsigned i = 0; i < createFunc->getNumParams(); ++i)
-                {
-                    const clang::ParmVarDecl *param = createFunc->getParamDecl(i);
-                    if (checkTypeCanonicalName(param->getType(), mUGLRenderSetName))
-                    {
-                        result += mSpaceManager.getSpace() + "this->mRenderSet = " + param->getNameAsString() + EOS();
-                    }
-
-                    if (generateArgumentLayout(*decl).empty())
-                    {
-                        result += mSpaceManager.getSpace() + "this->" + param->getNameAsString() + " = " + param->getNameAsString() + EOS();
-                    }
-                }
-                result += generateBindGoupAssign(bindGroupInfoMap);
-                result += mSpaceManager.getSpace() + "this->computeShader = this->mDevice->createShaderModule(UGLC::Generated::MakeShaderModuleDescriptor(\"" + name + "ComputeShader\", computeShaderArtifact))" + EOS();
-
-                int bindGroupCount = getBindGroupCountFromInfoMap(bindGroupInfoMap, 0);
-                result += mSpaceManager.getSpace() + "eastl::vector<GVM::RHI::BindGroupLayout> bindGroupLayouts(" + std::to_string(bindGroupCount) + ")" + EOS();
-                for (const auto &[index, b] : bindGroupInfoMap)
-                {
-                    result += mSpaceManager.getSpace() + "bindGroupLayouts[" + std::to_string(index) + "] = " + b.name + "->mBindGroupLayout" + EOS();
-                }
-                result += mSpaceManager.getSpace() + "GVM::RHI::PipelineLayout pipelineLayout = this->mDevice->createPipelineLayout({.label = \"" + name + "PipelineLayout\", .bindGroupLayouts = bindGroupLayouts" + generateArgumentLayout(*decl) + "})" + EOS();
-                result += mSpaceManager.getSpace() + "this->pipelineDescriptor.label = \"" + name + "RenderPipeline\"" + EOS();
-                result += mSpaceManager.getSpace() + "this->pipelineDescriptor.layout = pipelineLayout" + EOS();
-
-                result += mSpaceManager.getSpace() + "GVM::RHI::ComputeStageDescriptor computeDesp{}" + EOS();
-                result += mSpaceManager.getSpace() + "computeDesp.module = this->computeShader" + EOS();
-                result += mSpaceManager.getSpace() + "computeDesp.entryPoint = \"" + ComputeShaderEntryName + "\"" + EOS();
-                result += mSpaceManager.getSpace() + "computeDesp.workgroupX = " + workgroupX + EOS();
-                result += mSpaceManager.getSpace() + "computeDesp.workgroupY = " + workgroupY + EOS();
-                result += mSpaceManager.getSpace() + "computeDesp.workgroupZ = " + workgroupZ + EOS();
-                result += mSpaceManager.getSpace() + "this->pipelineDescriptor.compute = computeDesp" + EOS();
-
-                result += mSpaceManager.getSpace() + "this->workGroupX = " + workgroupX + EOS();
-                result += mSpaceManager.getSpace() + "this->workGroupY = " + workgroupY + EOS();
-                result += mSpaceManager.getSpace() + "this->workGroupZ = " + workgroupZ + EOS();
-
-
-                result += userCreateBody;
-                result += mSpaceManager.getSpace() + "this->pipeline = this->mDevice->createComputePipeline(this->pipelineDescriptor)" + EOS();
-                result += quitScope();
-            }
-        }
-
-
-        // 我们还需要处理成员函数
         for (auto *method : decl->methods())
         {
             if (checkAttibuteByName(method, mUGLCTORName) == false && method->hasBody() && checkFunctionName(method, mUGLComputeShaderFunctionName) == false)
@@ -1475,53 +1293,34 @@ namespace UGLC::CodeGen::CPP
     std::string CPPVisitor::replaceUGLRenderSetClass(const clang::CXXRecordDecl *decl)
     {
         std::string result;
-        std::string keyword = decl->isClass() ? "class" : "struct";
-        std::string emittedName = getRecordEmissionName(decl);
-        std::string name = getRecordVariantLabel(decl);
+        const std::string keyword = decl->isClass() ? "class" : "struct";
+        const std::string name = getRecordVariantLabel(decl);
 
         if (auto *templateDecl = decl->getDescribedClassTemplate())
         {
-            result += getLineDirective(templateDecl->getBeginLoc());
+            result += NewLine();
             result += generateTemplateParameters(templateDecl->getTemplateParameters());
         }
 
-
-        // 在 HLSL 中，class 和 struct 几乎没有区别，我们统一生成为 struct
-        result += mSpaceManager.getSpace() + keyword + " " + emittedName + ": public GVM::Core::RenderSet" + NewLine();
+        result += mSpaceManager.getSpace() + keyword + " " + name + ": public GVM::Core::RenderSet" + NewLine();
         result += enterScope();
-
-        for (auto *innerDecl : decl->decls())
-        {
-            if (auto *nestedRecord = llvm::dyn_cast<clang::CXXRecordDecl>(innerDecl))
-            {
-                if (shouldEmitNestedRecordDefinition(decl, nestedRecord))
-                {
-                    result += getLineDirective(nestedRecord->getBeginLoc());
-                    result += generateRecordDefinition(nestedRecord);
-                }
-            }
-        }
-
-
+        result += emitNestedRecords(decl);
         result += generateRecordDataMembers(decl);
 
         auto fields = getAllFieldFromRecord(decl);
         applyPreparedRenderSetFields(*decl, fields);
 
         auto formatFieldList = [&](const std::vector<clang::FieldDecl *> &fieldDecls) -> std::string {
-            std::string formatted;
-            for (size_t i = 0; i < fieldDecls.size(); ++i)
+            std::vector<std::string> quoted;
+            quoted.reserve(fieldDecls.size());
+            for (const auto *field : fieldDecls)
             {
-                if (i > 0)
-                {
-                    formatted += ", ";
-                }
-                formatted += "\"" + fieldDecls[i]->getNameAsString() + "\"";
+                quoted.emplace_back("\"" + field->getNameAsString() + "\"");
             }
-            return formatted;
+            return stringJoin(quoted, ", ");
         };
 
-        auto collectFieldsWithAttribute = [&](const std::string &attributeName) -> std::vector<clang::FieldDecl *> {
+        auto collectFieldsWithAttribute = [&](std::string_view attributeName) -> std::vector<clang::FieldDecl *> {
             std::vector<clang::FieldDecl *> matches;
             for (auto *field : fields)
             {
@@ -1533,34 +1332,42 @@ namespace UGLC::CodeGen::CPP
             return matches;
         };
 
-        auto requireSingleRenderSetBufferField = [&](const std::string &attributeName, const std::string &friendlyName) -> clang::FieldDecl * {
+        auto requireSingleRenderSetBufferField = [&](std::string_view attributeName, const std::string &friendlyName) -> clang::FieldDecl * {
             auto matches = collectFieldsWithAttribute(attributeName);
             if (matches.empty())
             {
-                throwCodegenError("RenderSet \"" + name + "\" requires exactly one [[" + attributeName + "]] field for its " + friendlyName + ".");
+                reportError(decl, "RenderSet \"" + name + "\" requires exactly one [[" + std::string(attributeName) + "]] field for its " + friendlyName + ".");
+                return nullptr;
             }
             if (matches.size() > 1)
             {
-                throwCodegenError("RenderSet \"" + name + "\" requires exactly one [[" + attributeName + "]] field for its " + friendlyName + ", but found " + std::to_string(matches.size()) + " candidates: " + formatFieldList(matches) + ".");
+                reportError(matches.front(), "RenderSet \"" + name + "\" requires exactly one [[" + std::string(attributeName) + "]] field for its " + friendlyName + ", but found " + std::to_string(matches.size()) + " candidates: " + formatFieldList(matches) + ".");
+                return nullptr;
             }
 
             clang::FieldDecl *fieldDecl = matches.front();
             if (!checkTypeCanonicalName(fieldDecl->getType(), mUGLRenderSetBufferComponentClassName))
             {
-                throwCodegenError("RenderSet \"" + name + "\" field \"" + fieldDecl->getNameAsString() + "\" annotated with [[" + attributeName + "]] must use UGL::BufferComponent<...>, but found \"" + generateTypeCanonicalName(fieldDecl->getType()) + "\".");
+                reportError(fieldDecl, "RenderSet \"" + name + "\" field \"" + fieldDecl->getNameAsString() + "\" annotated with [[" + std::string(attributeName) + "]] must use UGL::BufferComponent<...>, but found \"" + generateTypeCanonicalName(fieldDecl->getType()) + "\".");
+                return nullptr;
             }
 
             return fieldDecl;
         };
 
         auto vertexBufferDecl = requireSingleRenderSetBufferField(mUGLRenderSetVertexBuffer, "vertex buffer");
+        if (vertexBufferDecl == nullptr || hasError()) { return {}; }
         auto indexBufferDecl = requireSingleRenderSetBufferField(mUGLRenderSetIndexBuffer, "index buffer");
+        if (indexBufferDecl == nullptr || hasError()) { return {}; }
         if (vertexBufferDecl == indexBufferDecl)
         {
-            throwCodegenError("RenderSet \"" + name + "\" field \"" + vertexBufferDecl->getNameAsString() + "\" cannot declare both [[" + mUGLRenderSetVertexBuffer + "]] and [[" + mUGLRenderSetIndexBuffer + "]].");
+            reportError(vertexBufferDecl, "RenderSet \"" + name + "\" field \"" + vertexBufferDecl->getNameAsString() + "\" cannot declare both [[" + std::string(mUGLRenderSetVertexBuffer) + "]] and [[" + std::string(mUGLRenderSetIndexBuffer) + "]].");
+            return {};
         }
 
 
+        result += mSpaceManager.getSpace() + "public: static constexpr bool UGLHasVertexBuffer = " + (vertexBufferDecl != nullptr ? "true" : "false") + EOS();
+        result += mSpaceManager.getSpace() + "public: static constexpr bool UGLHasIndexBuffer = " + (indexBufferDecl != nullptr ? "true" : "false") + EOS();
         result += mSpaceManager.getSpace() + "public: GVM::RHI::BindGroupLayout mBindGroupLayout" + EOS();
         result += mSpaceManager.getSpace() + "void create(GVM::RHI::Device device)" + NewLine();
         result += enterScope();
@@ -1577,14 +1384,29 @@ namespace UGLC::CodeGen::CPP
 
         for (const auto *field : fields)
         {
-            validateRenderSetComponentFieldAttributesOrThrow(field, name);
+            validateRenderSetComponentFieldAttributes(field, name);
+            if (hasError()) { return {}; }
             RenderComponentCreateInfo info;
             if (checkTypeCanonicalName(field->getType(), mUGLRenderSetBufferComponentClassName))
             {
                 auto templateArgs = getTemplateArgumentsFromType(field->getType());
                 if (templateArgs.empty() || templateArgs.front().getAsType().isNull())
                 {
-                    throwCodegenError("RenderSet \"" + name + "\" buffer component field \"" + field->getNameAsString() + "\" requires UGL::BufferComponent<ElementType>.");
+                    reportError(field, "RenderSet \"" + name + "\" buffer component field \"" + field->getNameAsString() + "\" requires UGL::BufferComponent<ElementType>.");
+                    return {};
+                }
+                if (field == indexBufferDecl)
+                {
+                    const clang::QualType indexElementQt = templateArgs.front().getAsType().getCanonicalType().getUnqualifiedType();
+                    const uint64_t indexBitWidth = Context->getTypeSize(indexElementQt);
+                    if (!indexElementQt->isUnsignedIntegerType() ||
+                        indexElementQt->isBooleanType() ||
+                        indexElementQt->isCharType() ||
+                        (indexBitWidth != 16u && indexBitWidth != 32u))
+                    {
+                        reportError(field, "RenderSet \"" + name + "\" field \"" + field->getNameAsString() + "\" annotated with [[" + std::string(mUGLRenderSetIndexBuffer) + "]] must use a 16-bit or 32-bit unsigned integer element type (Uint16 / Uint32), but found element type \"" + generateTypeCanonicalName(templateArgs.front().getAsType()) + "\".");
+                        return {};
+                    }
                 }
                 info.type = RenderComponentType::BufferComponent;
                 info.typeName = translateTemplateArgument(templateArgs.front(), &mTypeConvertor);
@@ -1596,23 +1418,24 @@ namespace UGLC::CodeGen::CPP
                 auto templateArgs = getTemplateArgumentsFromType(field->getType());
                 if (templateArgs.size() < 2 || templateArgs.front().getAsType().isNull())
                 {
-                    throwCodegenError("RenderSet \"" + name + "\" texture component field \"" + field->getNameAsString() + "\" requires UGL::TextureComponent<ElementType, MaxResourceCount>.");
+                    reportError(field, "RenderSet \"" + name + "\" texture component field \"" + field->getNameAsString() + "\" requires UGL::TextureComponent<ElementType, MaxResourceCount>.");
+                    return {};
                 }
-                try
+                const auto maxCount = getIntValueFromTemplateArgument(templateArgs[1], field->getLocation());
+                if (!maxCount.has_value() || hasError())
                 {
-                    info.numElement = static_cast<int>(getIntValueFromTemplateArgument(templateArgs.at(1)));
+                    return {};
                 }
-                catch (const std::exception &ex)
-                {
-                    throwCodegenError("RenderSet \"" + name + "\" texture component field \"" + field->getNameAsString() + "\" has an invalid MaxResourceCount template argument: " + std::string(ex.what()));
-                }
-                validateRenderSetTextureResourceCountOrThrow(field, name, info.numElement);
+                info.numElement = static_cast<int>(*maxCount);
+                validateRenderSetTextureResourceCount(field, name, info.numElement);
+                if (hasError()) { return {}; }
                 info.typeName = "float4";
                 info.typeString = mUGLRenderSetTextureComponentName;
             }
             else
             {
-                throwCodegenError("RenderSet \"" + name + "\" contains unsupported component field \"" + field->getNameAsString() + "\" with type \"" + generateTypeCanonicalName(field->getType()) + "\". Supported component types are UGL::BufferComponent<T> and UGL::TextureComponent<T, MaxResourceCount>.");
+                reportError(field, "RenderSet \"" + name + "\" contains unsupported component field \"" + field->getNameAsString() + "\" with type \"" + generateTypeCanonicalName(field->getType()) + "\". Supported component types are UGL::BufferComponent<T> and UGL::TextureComponent<T, MaxResourceCount>.");
+                return {};
             }
             info.fieldDecl = field;
             info.varName = field->getNameAsString();
@@ -1643,18 +1466,26 @@ namespace UGLC::CodeGen::CPP
             }
             else
             {
-                throwCodegenError("RenderSet \"" + name + "\" failed to resolve generated component handle for field \"" + renderComponentCreateInfo.varName + "\".");
+                reportError(renderComponentCreateInfo.fieldDecl, "RenderSet \"" + name + "\" failed to resolve generated component handle for field \"" + renderComponentCreateInfo.varName + "\".");
+                return {};
             }
         }
         result += mSpaceManager.getSpace() + "this->mBindGroupLayout = this->getBindGroupLayout()" + EOS();
         result += quitScope();
         result += quitScope();
-
+        result += mSpaceManager.getSpace() + "/// Returns an immutable generation-frozen RenderSetView of this RenderSet." + NewLine();
+        result += mSpaceManager.getSpace() + "GVM::Core::RenderSetView<" + name + "> createView() const" + NewLine();
+        result += enterScope();
+        result += mSpaceManager.getSpace() + "return GVM::Core::RenderSetView<" + name + ">(this->createViewData())" + EOS();
+        result += quitScope();
+        result += mSpaceManager.getSpace() + "/// Drains pending updates into compute/blit tasks alongside the new RenderSetView." + NewLine();
+        result += mSpaceManager.getSpace() + "GVM::Core::RenderSetUpdate<" + name + "> prepareUpdate()" + NewLine();
+        result += enterScope();
+        result += mSpaceManager.getSpace() + "return this->prepareUpdateTyped<" + name + ">()" + EOS();
+        result += quitScope();
 
         mRenderSetComponentInfos.emplace(generateTypeCanonicalName(Context->getRecordType(decl), &mTypeConvertor), renderComponentCreateInfos);
 
-
-        // 我们还需要处理成员函数
         for (auto *method : decl->methods())
         {
             if (checkAttibuteByName(method, mUGLCTORName) == false && !method->isCopyAssignmentOperator() && !method->isMoveAssignmentOperator() && !llvm::isa<clang::CXXConstructorDecl>(method) && !llvm::isa<clang::CXXDestructorDecl>(method) && method->hasBody())
@@ -1663,12 +1494,7 @@ namespace UGLC::CodeGen::CPP
             }
         }
         result += endClass();
-
         return result;
-    }
-    std::string CPPVisitor::replaceUGLRendererClass(const clang::CXXRecordDecl *decl)
-    {
-        return mRendererEmitter.replaceRendererClass(decl);
     }
 
     std::string CPPVisitor::getPreparedRecordSymbolName(const clang::CXXRecordDecl &record) const
@@ -1681,7 +1507,7 @@ namespace UGLC::CodeGen::CPP
         return UGLIR::makeUGLIRRecordSymbolName(*concrete);
     }
 
-    const UGLIR::Reflection &CPPVisitor::requirePreparedClassInterface(const clang::CXXRecordDecl &record) const
+    const UGLIR::Reflection *CPPVisitor::requirePreparedClassInterface(const clang::CXXRecordDecl &record) const
     {
         const auto *prepared = mShaderSourcePipelineOptions.preparedShaders;
         const auto name = getPreparedRecordSymbolName(record);
@@ -1691,17 +1517,18 @@ namespace UGLC::CodeGen::CPP
             {
                 if (shader.module.reflection.shaderClassName == name)
                 {
-                    return shader.module.reflection;
+                    return &shader.module.reflection;
                 }
             }
         }
-        throwCodegenError("UGLIR host interface has no prepared shader class \"" + name + "\".");
+        reportError(&record, "UGLIR host interface has no prepared shader class \"" + name + "\".");
+        return nullptr;
     }
 
     void CPPVisitor::applyPreparedBindGroupBindings(const clang::CXXRecordDecl &record, std::vector<BaseShaderResourceBinding> &bindings)
     {
         const auto *prepared = mShaderSourcePipelineOptions.preparedShaders;
-        if (prepared == nullptr)
+        if (prepared == nullptr || hasError())
         {
             return;
         }
@@ -1741,15 +1568,18 @@ namespace UGLC::CodeGen::CPP
                         }
                         if (expectedKind != resource.kind || static_cast<uint32_t>(binding.bindingIndex) != resource.bindingIndex)
                         {
-                            throwCodegenError("UGLIR host resource interface differs for \"" + resource.name + "\".");
+                            reportError(binding.fieldDecl, "UGLIR host resource interface differs for \"" + resource.name + "\".");
+                            return;
                         }
                         if ((binding.access == BaseShaderResourceAccess::ReadOnly && resource.effectiveAccessMode() != UGLIR::AccessMode::Read) || (binding.access == BaseShaderResourceAccess::ReadWrite && resource.effectiveAccessMode() != UGLIR::AccessMode::ReadWrite))
                         {
-                            throwCodegenError("UGLIR host resource access differs for \"" + resource.name + "\".");
+                            reportError(binding.fieldDecl, "UGLIR host resource access differs for \"" + resource.name + "\".");
+                            return;
                         }
                         if ((binding.dimension == BaseShaderTextureDimension::Texture2D && resource.textureDimension != UGLIR::TextureDimension::Texture2D) || (binding.dimension == BaseShaderTextureDimension::Texture2DArray && resource.textureDimension != UGLIR::TextureDimension::Texture2DArray) || (binding.dimension == BaseShaderTextureDimension::Texture3D && resource.textureDimension != UGLIR::TextureDimension::Texture3D))
                         {
-                            throwCodegenError("UGLIR host texture dimension differs for \"" + resource.name + "\".");
+                            reportError(binding.fieldDecl, "UGLIR host texture dimension differs for \"" + resource.name + "\".");
+                            return;
                         }
                         binding.bindingIndex = static_cast<int>(resource.bindingIndex);
                         ++matched;
@@ -1758,7 +1588,7 @@ namespace UGLC::CodeGen::CPP
                 }
                 if (matched != bindings.size() || reflectedCount != bindings.size())
                 {
-                    throwCodegenError("UGLIR host resource count differs for \"" + typeName + "\".");
+                    reportError(&record, "UGLIR host resource count differs for \"" + typeName + "\".");
                 }
                 return;
             }
@@ -1769,7 +1599,7 @@ namespace UGLC::CodeGen::CPP
     void CPPVisitor::applyPreparedRenderSetFields(const clang::CXXRecordDecl &record, std::vector<clang::FieldDecl *> &fields)
     {
         const auto *prepared = mShaderSourcePipelineOptions.preparedShaders;
-        if (prepared == nullptr)
+        if (prepared == nullptr || hasError())
         {
             return;
         }
@@ -1795,7 +1625,8 @@ namespace UGLC::CodeGen::CPP
                         {
                             if (resource.resourceIndex != ordered.size() + 1u)
                             {
-                                throwCodegenError("UGLIR host RenderSet component order differs for \"" + typeName + "\".");
+                                reportError(field, "UGLIR host RenderSet component order differs for \"" + typeName + "\".");
+                                return;
                             }
                             ordered.push_back(field);
                             break;
@@ -1804,7 +1635,8 @@ namespace UGLC::CodeGen::CPP
                 }
                 if (ordered.size() != fields.size())
                 {
-                    throwCodegenError("UGLIR host RenderSet component count differs for \"" + typeName + "\".");
+                    reportError(&record, "UGLIR host RenderSet component count differs for \"" + typeName + "\".");
+                    return;
                 }
                 fields = std::move(ordered);
                 return;
@@ -1816,14 +1648,13 @@ namespace UGLC::CodeGen::CPP
     {
         BindGroupInfoMap bindGroupInfoMap;
 
-
         auto fields = getAllFieldFromRecord(decl);
         const clang::FieldDecl *renderSetField = nullptr;
         const bool usesRenderEntityBuiltins = classUsesRenderEntityBuiltins(*this, decl);
         std::unordered_map<int, const clang::FieldDecl *> usedSlotFields;
         for (size_t fieldIndex = 0; fieldIndex < fields.size(); ++fieldIndex)
         {
-            auto field = fields[fieldIndex]; // getFieldFromClassWithAttribute(decl, getUGLAttributeSlotNameByIndex(bindgroupIndex));
+            auto field = fields[fieldIndex];
 
             int bindGroupIndex = -1;
             std::vector<std::string> matchedSlotAttributes;
@@ -1838,7 +1669,8 @@ namespace UGLC::CodeGen::CPP
 
             if (matchedSlotAttributes.size() > 1)
             {
-                throwCodegenError("BindGroup field \"" + field->getQualifiedNameAsString() + "\" declares multiple [[SlotN]] attributes.");
+                reportError(field, "BindGroup field \"" + field->getQualifiedNameAsString() + "\" declares multiple [[SlotN]] attributes.");
+                return {};
             }
 
             if (!matchedSlotAttributes.empty())
@@ -1852,25 +1684,29 @@ namespace UGLC::CodeGen::CPP
                 const bool isRenderSetSlot = checkTypeCanonicalName(field->getType(), mUGLRenderSetName);
                 if (!isBindGroupSlot && !isRenderSetSlot)
                 {
-                    throwCodegenError("Shader class \"" + decl->getQualifiedNameAsString() + "\" field \"" + field->getNameAsString() + "\" uses [[Slot" + std::to_string(bindGroupIndex) + "]], but only UGL::BindGroup<T> and UGL::RenderSet<T> fields may declare [[SlotN]]. Found \"" + generateTypeCanonicalName(field->getType()) + "\".");
+                    reportError(field, "Shader class \"" + decl->getQualifiedNameAsString() + "\" field \"" + field->getNameAsString() + "\" uses [[Slot" + std::to_string(bindGroupIndex) + "]], but only UGL::BindGroup<T> and UGL::RenderSet<T> fields may declare [[SlotN]]. Found \"" + generateTypeCanonicalName(field->getType()) + "\".");
+                    return {};
                 }
 
                 if (auto iter = usedSlotFields.find(bindGroupIndex); iter != usedSlotFields.end())
                 {
-                    throwCodegenError("Shader class \"" + decl->getQualifiedNameAsString() + "\" reuses [[Slot" + std::to_string(bindGroupIndex) + "]] on both parameter \"" + iter->second->getNameAsString() + "\" and parameter \"" + field->getNameAsString() + "\".");
+                    reportError(field, "Shader class \"" + decl->getQualifiedNameAsString() + "\" reuses [[Slot" + std::to_string(bindGroupIndex) + "]] on both parameter \"" + iter->second->getNameAsString() + "\" and parameter \"" + field->getNameAsString() + "\".");
+                    return {};
                 }
 
                 const auto templateArgs = getTemplateArgumentsFromType(field->getType());
                 if (templateArgs.empty() || templateArgs.front().getKind() != clang::TemplateArgument::Type || templateArgs.front().getAsType().isNull())
                 {
-                    throwCodegenError("Shader class \"" + decl->getQualifiedNameAsString() + "\" field \"" + field->getNameAsString() + "\" requires a concrete type argument in \"" + generateTypeCanonicalName(field->getType()) + "\".");
+                    reportError(field, "Shader class \"" + decl->getQualifiedNameAsString() + "\" field \"" + field->getNameAsString() + "\" requires a concrete type argument in \"" + generateTypeCanonicalName(field->getType()) + "\".");
+                    return {};
                 }
 
                 const auto boundType = getUnqualifiedType(templateArgs.front().getAsType());
                 auto *boundTypeDecl = boundType->getAsCXXRecordDecl();
                 if (boundTypeDecl == nullptr)
                 {
-                    throwCodegenError("Shader class \"" + decl->getQualifiedNameAsString() + "\" field \"" + field->getNameAsString() + "\" requires a record type argument, but resolved \"" + generateTypeCanonicalName(boundType) + "\".");
+                    reportError(field, "Shader class \"" + decl->getQualifiedNameAsString() + "\" field \"" + field->getNameAsString() + "\" requires a record type argument, but resolved \"" + generateTypeCanonicalName(boundType) + "\".");
+                    return {};
                 }
 
                 ShaderBindGroupInfo bindGroupInfo;
@@ -1886,26 +1722,28 @@ namespace UGLC::CodeGen::CPP
                     {
                         if (usesRenderEntityBuiltins)
                         {
-                            throwCodegenError("Shader class \"" + decl->getQualifiedNameAsString() + "\" binds multiple UGL::RenderSet<T> fields with [[SlotN]] (\"" + renderSetField->getNameAsString() + "\" and \"" + field->getNameAsString() + "\"), but RenderEntity builtins require exactly one UGL::RenderSet<T> binding because InstanceID must be decoded through that RenderSet's RenderEntityCMDParams.");
+                            reportError(field, "Shader class \"" + decl->getQualifiedNameAsString() + "\" binds multiple UGL::RenderSet<T> fields with [[SlotN]] (\"" + renderSetField->getNameAsString() + "\" and \"" + field->getNameAsString() + "\"), but RenderEntity builtins require exactly one UGL::RenderSet<T> binding because InstanceID must be decoded through that RenderSet's RenderEntityCMDParams.");
+                            return {};
                         }
-                        throwCodegenError("Shader class \"" + decl->getQualifiedNameAsString() + "\" cannot declare more than one RenderSet field with [[SlotN]]. Found both \"" + renderSetField->getNameAsString() + "\" and \"" + field->getNameAsString() + "\".");
+                        reportError(field, "Shader class \"" + decl->getQualifiedNameAsString() + "\" cannot declare more than one RenderSet field with [[SlotN]]. Found both \"" + renderSetField->getNameAsString() + "\" and \"" + field->getNameAsString() + "\".");
+                        return {};
                     }
                     renderSetField = field;
                 }
                 else if (bindGroupInfo.typeDecl != nullptr)
                 {
-                    // Capture the bind-group's base resource view once at
-                    // the shader-class boundary so every backend can consume
-                    // the same ABI metadata instead of re-inferring it later.
                     bindGroupInfo.resourceBindings = resolveBaseShaderResourceBindings(bindGroupInfo.typeDecl);
+                    if (hasError()) { return {}; }
                     applyPreparedBindGroupBindings(*bindGroupInfo.typeDecl, bindGroupInfo.resourceBindings);
+                    if (hasError()) { return {}; }
                 }
 
                 if (mShaderSourcePipelineOptions.preparedShaders != nullptr)
                 {
-                    const auto &interface = requirePreparedClassInterface(*decl);
+                    const auto *interface = requirePreparedClassInterface(*decl);
+                    if (interface == nullptr || hasError()) { return {}; }
                     bool matched = false;
-                    for (const auto &group : interface.bindGroups)
+                    for (const auto &group : interface->bindGroups)
                     {
                         if (group.name != bindGroupInfo.name)
                         {
@@ -1913,7 +1751,8 @@ namespace UGLC::CodeGen::CPP
                         }
                         if (group.typeName != getPreparedRecordSymbolName(*boundTypeDecl) || group.isRenderSet != bindGroupInfo.isRenderSet || group.bindGroupIndex != static_cast<uint32_t>(bindGroupIndex))
                         {
-                            throwCodegenError("UGLIR host interface differs for bind group \"" + bindGroupInfo.name + "\".");
+                            reportError(field, "UGLIR host interface differs for bind group \"" + bindGroupInfo.name + "\".");
+                            return {};
                         }
                         bindGroupInfo.bindingIndex = static_cast<int>(group.bindGroupIndex) + bindgroupStartIndex;
                         matched = true;
@@ -1921,7 +1760,8 @@ namespace UGLC::CodeGen::CPP
                     }
                     if (!matched)
                     {
-                        throwCodegenError("UGLIR host interface has no prepared bind group \"" + bindGroupInfo.name + "\".");
+                        reportError(field, "UGLIR host interface has no prepared bind group \"" + bindGroupInfo.name + "\".");
+                        return {};
                     }
                 }
                 bindGroupInfoMap.emplace(bindGroupInfo.bindingIndex, bindGroupInfo);
@@ -1943,7 +1783,7 @@ namespace UGLC::CodeGen::CPP
         return count;
     }
 
-    std::string CPPVisitor::generateFunctionSignatureParam(const clang::ParmVarDecl *param, AbstractTypeConvertor *typeConvertor)
+    std::string CPPVisitor::generateFunctionSignatureParam(const clang::ParmVarDecl *param, CPPTypeConvertor *typeConvertor)
     {
         bool isRef = param->getType()->isReferenceType();
         std::string constSpecificer;
@@ -1952,7 +1792,7 @@ namespace UGLC::CodeGen::CPP
         std::string arraySpecifiers = generateDeclArraySpecifier(param->getOriginalType());
         std::string pointerSpecifier;
 
-        std::string attrs = generateAttributes(param, nullptr);
+        std::string attrs = generateAttributes(param);
         for (const auto *attribute : param->specific_attrs<clang::AnnotateAttr>())
         {
             if (attribute->getAnnotation().starts_with("Args"))
@@ -2000,19 +1840,14 @@ namespace UGLC::CodeGen::CPP
 
     std::string CPPVisitor::generateFunctionDefinition(const clang::FunctionDecl *func)
     {
-        if (const auto renderMethod = mGraphEntryEmitter->emitRenderMethod(*func))
+        if (const auto renderMethod = emitGraphRenderMethod(*func))
         {
             return *renderMethod;
         }
-        if (functionRequiresDeletedHostDefinition(func))
+        if (functionRequiresDeletedDefinition(func))
         {
             return generateDeletedFunctionDeclaration(func);
         }
-
-        // Keep host-visible bodies intact unless they depend on shader-only
-        // operations. In that case we emit a deleted declaration instead of a
-        // fake body so mere inclusion still succeeds, but real host calls fail
-        // at compile time.
         return BaseASTVisitor::generateFunctionDefinition(func);
     }
 
@@ -2097,7 +1932,7 @@ namespace UGLC::CodeGen::CPP
         }
         else if (checkDerivedClassByName(decl, mUGLAbstractRendererClassName))
         {
-            return replaceUGLRendererClass(decl);
+            return replaceRendererClass(decl);
         }
         else if (checkDerivedClassByName(decl, mUGLRenderSetBaseName))
         {
@@ -2107,177 +1942,126 @@ namespace UGLC::CodeGen::CPP
         {
             return replaceShaderResourceBehaviorRecordShell(decl);
         }
-        else
-        {
-
-            std::string res = generateRecordDefinition(decl);
-            std::string name = decl->getNameAsString();
-            if ((res.find("float") != res.npos || res.find("int") != res.npos || decl->getNumBases() == 0) && decl->isClass() == false)
-            {
-                // res += "static_assert(sizeof(" + name + ") % 16 == 0, \"" + name + " struct must be 16-byte aligned!\")";
-            }
-            return res;
-        }
+        return generateRecordDefinition(decl);
     }
 
     std::string CPPVisitor::translateCXXOperatorCallExprFuncCall(const clang::CXXOperatorCallExpr *E)
     {
-        // 第一个参数是被调用的对象
-        std::string Callee = TranslateExpr(E->getArg(0));
-        auto UGLRunClassDecl = getTemplateArgumentsFromType(E->getArg(0)->getType()).front().getAsType()->getAsCXXRecordDecl();
-        if (checkDerivedClassByName(UGLRunClassDecl, mUGLRenderClassBaseName) || checkDerivedClassByName(UGLRunClassDecl, mUGLPixelLocalRenderClassBaseName) || checkDerivedClassByName(UGLRunClassDecl, mUGLComputeClassBaseName))
+        std::string callee = TranslateExpr(E->getArg(0));
+        const auto templateArgs = getTemplateArgumentsFromType(E->getArg(0)->getType());
+        if (!templateArgs.empty() && templateArgs.front().getKind() == clang::TemplateArgument::Type)
         {
-            Callee += "->run";
-        }
-
-
-        // 拼接剩下的参数
-        std::string result = Callee + "(";
-        std::string Args;
-        for (unsigned i = 1; i < E->getNumArgs(); ++i)
-        { // 参数从 1 开始
-            Args += TranslateExpr(E->getArg(i));
-            if (i < E->getNumArgs() - 1)
+            if (auto *runClassDecl = templateArgs.front().getAsType()->getAsCXXRecordDecl();
+                runClassDecl != nullptr &&
+                (checkDerivedClassByName(runClassDecl, mUGLRenderClassBaseName) ||
+                 checkDerivedClassByName(runClassDecl, mUGLPixelLocalRenderClassBaseName) ||
+                 checkDerivedClassByName(runClassDecl, mUGLComputeClassBaseName)))
             {
-                Args += ", ";
+                callee += "->run";
             }
         }
-        result += Args + ")";
-        return result;
+        std::vector<std::string> args;
+        for (unsigned i = 1; i < E->getNumArgs(); ++i)
+        {
+            args.emplace_back(TranslateExpr(E->getArg(i)));
+        }
+        return callee + "(" + stringJoin(args, ", ") + ")";
     }
-    std::string convertBufferUsage(const std::string &canonicalName)
+
+    std::optional<std::string> convertBufferUsage(const std::string &canonicalName)
     {
-        std::string result;
-        if (canonicalName == "UGL::Vertex")
+        static constexpr std::array<CanonicalNameMapping, 10> kBufferUsages = {{
+            {"UGL::Vertex", "GVM::RHI::BufferUsage::Vertex"},
+            {"UGL::Index", "GVM::RHI::BufferUsage::Index"},
+            {"UGL::Uniform", "GVM::RHI::BufferUsage::Uniform"},
+            {"UGL::Storage", "GVM::RHI::BufferUsage::Storage"},
+            {"UGL::Indirect", "GVM::RHI::BufferUsage::Indirect"},
+            {"UGL::CopyDst", "GVM::RHI::BufferUsage::CopyDst"},
+            {"UGL::MapWrite", "GVM::RHI::BufferUsage::MapWrite"},
+            {"UGL::MapRead", "GVM::RHI::BufferUsage::MapRead"},
+            {"UGL::CopySrc", "GVM::RHI::BufferUsage::CopySrc"},
+            {"UGL::QueryResolve", "GVM::RHI::BufferUsage::QueryResolve"},
+        }};
+        for (const auto &entry : kBufferUsages)
         {
-            result = "GVM::RHI::BufferUsage::Vertex";
+            if (canonicalName == entry.uglName)
+            {
+                return std::string(entry.rhiName);
+            }
         }
-        else if (canonicalName == "UGL::Index")
-        {
-            result = "GVM::RHI::BufferUsage::Index";
-        }
-        else if (canonicalName == "UGL::Uniform")
-        {
-            result = "GVM::RHI::BufferUsage::Uniform";
-        }
-        else if (canonicalName == "UGL::Storage")
-        {
-            result = "GVM::RHI::BufferUsage::Storage";
-        }
-        else if (canonicalName == "UGL::Indirect")
-        {
-            result = "GVM::RHI::BufferUsage::Indirect";
-        }
-        else if (canonicalName == "UGL::CopyDst")
-        {
-            result = "GVM::RHI::BufferUsage::CopyDst";
-        }
-        else if (canonicalName == "UGL::MapWrite")
-        {
-            result = "GVM::RHI::BufferUsage::MapWrite";
-        }
-        else if (canonicalName == "UGL::MapRead")
-        {
-            result = "GVM::RHI::BufferUsage::MapRead";
-        }
-        else if (canonicalName == "UGL::CopySrc")
-        {
-            result = "GVM::RHI::BufferUsage::CopySrc";
-        }
-        else if (canonicalName == "UGL::QueryResolve")
-        {
-            result = "GVM::RHI::BufferUsage::QueryResolve";
-        }
-        else
-        {
-            throw std::runtime_error("Unknown buffer usage: " + canonicalName);
-        }
-        return result;
+        return std::nullopt;
     }
-    std::string convertTextureUsage(const std::string &canonicalName)
+
+    std::optional<std::string> convertTextureUsage(const std::string &canonicalName)
     {
-        std::string result;
-        if (canonicalName == "UGL::CopySrc")
+        static constexpr std::array<CanonicalNameMapping, 6> kTextureUsages = {{
+            {"UGL::CopySrc", "GVM::RHI::TextureUsage::CopySrc"},
+            {"UGL::CopyDst", "GVM::RHI::TextureUsage::CopyDst"},
+            {"UGL::TextureBinding", "GVM::RHI::TextureUsage::TextureBinding"},
+            {"UGL::StorageBinding", "GVM::RHI::TextureUsage::StorageBinding"},
+            {"UGL::RenderAttachment", "GVM::RHI::TextureUsage::RenderAttachment"},
+            {"UGL::PixelLocalAttachment", "GVM::RHI::TextureUsage::PixelLocalAttachment"},
+        }};
+        for (const auto &entry : kTextureUsages)
         {
-            result = "GVM::RHI::TextureUsage::CopySrc";
+            if (canonicalName == entry.uglName)
+            {
+                return std::string(entry.rhiName);
+            }
         }
-        else if (canonicalName == "UGL::CopyDst")
-        {
-            result = "GVM::RHI::TextureUsage::CopyDst";
-        }
-        else if (canonicalName == "UGL::TextureBinding")
-        {
-            result = "GVM::RHI::TextureUsage::TextureBinding";
-        }
-        else if (canonicalName == "UGL::StorageBinding")
-        {
-            result = "GVM::RHI::TextureUsage::StorageBinding";
-        }
-        else if (canonicalName == "UGL::RenderAttachment")
-        {
-            result = "GVM::RHI::TextureUsage::RenderAttachment";
-        }
-        else if (canonicalName == "UGL::PixelLocalAttachment")
-        {
-            result = "GVM::RHI::TextureUsage::PixelLocalAttachment";
-        }
-        else
-        {
-            throw std::runtime_error("Unknown texture usage: " + canonicalName);
-        }
-        return result;
+        return std::nullopt;
     }
-    std::string convertTextureDimension(const std::string &canonicalName)
+
+    std::optional<std::string> convertTextureDimension(const std::string &canonicalName, std::string &errorOut)
     {
-        std::string result;
         if (canonicalName == "UGL::TextureDimension::e1D")
         {
-            throw std::runtime_error(
+            errorOut =
                 "UGLC C++ codegen portable texture contract does not support UGL::TextureDimension::e1D. "
-                "GVM shader/resource binding currently only legalizes portable 2D/2DArray/3D shapes, so an e1D texture here indicates an unexpected type deduction or upstream descriptor bug.");
+                "GVM shader/resource binding currently only legalizes portable 2D/2DArray/3D shapes, so an e1D texture here indicates an unexpected type deduction or upstream descriptor bug.";
+            return std::nullopt;
         }
-        else if (canonicalName == "UGL::TextureDimension::e2D")
+        if (canonicalName == "UGL::TextureDimension::e2D")
         {
-            result = "GVM::RHI::TextureDimension::e2D";
+            return std::string("GVM::RHI::TextureDimension::e2D");
         }
-        else if (canonicalName == "UGL::TextureDimension::e3D")
+        if (canonicalName == "UGL::TextureDimension::e3D")
         {
-            result = "GVM::RHI::TextureDimension::e3D";
+            return std::string("GVM::RHI::TextureDimension::e3D");
         }
-        else
-        {
-            throw std::runtime_error("Unknown texture dimension: " + canonicalName);
-        }
-        return result;
+        errorOut = "Unknown texture dimension: " + canonicalName;
+        return std::nullopt;
     }
+
     std::string convertTextureFormat(const std::string &canonicalName)
     {
-        return "GVM::RHI" + canonicalName.substr(3);
-    }
-    int convertVertexFormatToStorageBytes(const std::string &canonicalName)
-    {
-        return getVertexFormatStorageBytes(canonicalName);
+        if (canonicalName.starts_with("UGL::"))
+        {
+            return "GVM::RHI" + canonicalName.substr(3);
+        }
+        return canonicalName;
     }
 
     std::string CPPVisitor::translateCXXOperatorCallExprBinaryOp(const clang::CXXOperatorCallExpr *E)
     {
-        std::string result;
-        auto op = E->getOperator();
-        // std::string typeName = generateTypeCanonicalName(E->getArg(0)->getType());
-
-        setResourceUseInfo(E->getArg(0)->getType());
-        result = translateExprAsGroupedInfixOperand(E->getArg(0)) + " "
-                 + clang::getOperatorSpelling(op) + " "
-                 + translateExprAsGroupedInfixOperand(E->getArg(1));
-        // Either side of the translated operator may consume these scratch
-        // descriptors, so clear both after emitting the expression.
-        mLastBufferInfo = {};
-        mLastTextureInfo = {};
+        const BufferUsageInfo savedBufferInfo = mLastBufferInfo;
+        const TextureUsageInfo savedTextureInfo = mLastTextureInfo;
+        const auto op = E->getOperator();
+        setResourceUseInfo(E->getArg(0)->getType(), E->getExprLoc());
+        std::string result = translateExprAsGroupedInfixOperand(E->getArg(0)) + " "
+                             + clang::getOperatorSpelling(op) + " "
+                             + translateExprAsGroupedInfixOperand(E->getArg(1));
+        mLastBufferInfo = savedBufferInfo;
+        mLastTextureInfo = savedTextureInfo;
         return result;
     }
     std::string CPPVisitor::translateCallExpr(const clang::CallExpr *E)
     {
-        CPPPixelLocalAnalysis(*this).validatePassExpressionOrThrow(E);
+        CPPPixelLocalAnalysis(*this).validatePassExpression(E);
+        if (hasError())
+        {
+            return {};
+        }
         const auto *callee = E->getDirectCallee();
         const auto resultType = generateTypeCanonicalName(E->getType(), &mTypeConvertor);
         // GLM's scalar math callbacks require native floating-point types. Preserve
@@ -2333,7 +2117,7 @@ namespace UGLC::CodeGen::CPP
     }
     std::string CPPVisitor::translateMemberExpr(const clang::MemberExpr *expression)
     {
-        if (const auto projection = mGraphEntryEmitter->translateProjection(*expression))
+        if (const auto projection = translateGraphProjection(*expression))
         {
             return *projection;
         }
@@ -2342,11 +2126,11 @@ namespace UGLC::CodeGen::CPP
 
     std::string CPPVisitor::translateCXXMemberCallExpr(const clang::CXXMemberCallExpr *E)
     {
-        if (const auto graphCall = mGraphEntryEmitter->translateCall(*E))
+        if (const auto graphCall = translateGraphCall(*E))
         {
             return *graphCall;
         }
-        if (llvm::isa<clang::CXXConversionDecl>(E->getMethodDecl()))
+        if (llvm::isa_and_nonnull<clang::CXXConversionDecl>(E->getMethodDecl()))
         {
             // 如果是，说明这是一个由编译器为实现类型转换而插入的隐式调用。
             // 我们不应该翻译 .operator Type()，而是直接翻译调用它的对象本身，
@@ -2355,56 +2139,77 @@ namespace UGLC::CodeGen::CPP
         }
 
         // 直接翻译“被调用者”的完整表达式
+        const BufferUsageInfo savedBufferInfo = mLastBufferInfo;
+        const TextureUsageInfo savedTextureInfo = mLastTextureInfo;
         std::string Callee = TranslateExpr(E->getCallee());
         clang::Expr *baseObjectExpr = E->getImplicitObjectArgument();
         const std::string methodName = E->getMethodDecl() != nullptr ? E->getMethodDecl()->getNameAsString() : "";
         const std::string implicitObjectTypeName = baseObjectExpr != nullptr ? generateTypeCanonicalName(baseObjectExpr->getType()) : "";
-        std::string result;
-        result += generateCXXMemberCallExpr(E, Callee);
         if (methodName == "createBuffer")
         {
             if (implicitObjectTypeName == mUGLDeviceImplName)
             {
-                if (this->mLastBufferInfo.typeName.empty())
+                if (savedBufferInfo.typeName.empty())
                 {
-                    throw std::runtime_error("cannot find bufferUsageInfo");
+                    reportError(E, "cannot find bufferUsageInfo");
+                    return {};
                 }
-                return Callee + "({.label=" + TranslateExpr(E->getArg(0)) + ", .usage = " + stringJoin(mLastBufferInfo.usageInfos, "|") + ", .size = uint64_t(" + TranslateExpr(E->getArg(1)) + ") * sizeof(" + mLastBufferInfo.typeName + ")})";
+                const std::string labelExpr = TranslateExpr(E->getArg(0));
+                const std::string countExpr = TranslateExpr(E->getArg(1));
+                mLastBufferInfo = {};
+                return Callee + "({.label=" + labelExpr + ", .usage = " + stringJoin(savedBufferInfo.usageInfos, "|") + ", .size = uint64_t(" + countExpr + ") * sizeof(" + savedBufferInfo.typeName + ")})";
             }
         }
         else if (methodName == "createTexture")
         {
-            // 处理 createTexture 的情况
             if (E->getNumArgs() < 3)
             {
-                throw std::runtime_error("createTexture requires at least 3 arguments");
+                reportError(E, "createTexture requires at least 3 arguments");
+                return {};
             }
-            std::string debugLabel = TranslateExpr(E->getArg(0));
             if (implicitObjectTypeName == mUGLDeviceImplName)
             {
-                if (this->mLastTextureInfo.typeName.empty())
+                if (savedTextureInfo.typeName.empty())
                 {
-                    throw std::runtime_error("cannot find LastTextureInfo");
+                    reportError(E, "cannot find LastTextureInfo");
+                    return {};
                 }
-                const std::string dimension = convertTextureDimension(mLastTextureInfo.dimensionCanonicalName);
-                std::string result;
-
+                const std::string debugLabel = TranslateExpr(E->getArg(0));
+                const std::string widthExpr = TranslateExpr(E->getArg(1));
+                const std::string heightExpr = TranslateExpr(E->getArg(2));
+                std::string dimensionError;
+                const auto dimension = convertTextureDimension(savedTextureInfo.dimensionCanonicalName, dimensionError);
+                if (!dimension.has_value())
+                {
+                    reportError(E, dimensionError);
+                    return {};
+                }
                 std::string depthExpr = "1u";
-                if (llvm::dyn_cast<clang::CXXDefaultArgExpr>(E->getArg(3)) == nullptr)
+                if (E->getNumArgs() > 3 && llvm::dyn_cast<clang::CXXDefaultArgExpr>(E->getArg(3)) == nullptr)
                 {
                     depthExpr = TranslateExpr(E->getArg(3));
                 }
 
-                result = Callee + "({.label=" + debugLabel + ", .usage = " + stringJoin(mLastTextureInfo.usageInfos, "|") + ", .dimension = " + dimension + ", .size = {.width = (uint32_t)" + TranslateExpr(E->getArg(1)) + ", .height = (uint32_t)" + TranslateExpr(E->getArg(2)) + ", .depth = (uint32_t)" + depthExpr + "}, .format = " + mLastTextureInfo.typeName;
-                if (llvm::dyn_cast<clang::CXXDefaultArgExpr>(E->getArg(4)) == nullptr)
+                auto formatCastOperand = [](const std::string &expr) -> std::string {
+                    const bool simpleToken = !expr.empty() && std::all_of(expr.begin(), expr.end(), [](unsigned char ch) {
+                        return std::isalnum(ch) != 0 || ch == '_';
+                    });
+                    return simpleToken ? expr : "(" + expr + ")";
+                };
+
+                std::string result = Callee + "({.label=" + debugLabel + ", .usage = " + stringJoin(savedTextureInfo.usageInfos, "|") + ", .dimension = " + *dimension + ", .size = {.width = (uint32_t)" + formatCastOperand(widthExpr) + ", .height = (uint32_t)" + formatCastOperand(heightExpr) + ", .depth = (uint32_t)" + formatCastOperand(depthExpr) + "}, .format = " + savedTextureInfo.typeName;
+                if (E->getNumArgs() > 4 && llvm::dyn_cast<clang::CXXDefaultArgExpr>(E->getArg(4)) == nullptr)
                 {
                     result += ", .mipLevelCount = " + TranslateExpr(E->getArg(4));
                 }
-                if (auto argStr = TranslateExpr(E->getArg(5)); argStr.empty() == false)
+                if (E->getNumArgs() > 5)
                 {
-                    result += ", .arrayLayerCount = " + argStr;
+                    if (auto argStr = TranslateExpr(E->getArg(5)); argStr.empty() == false)
+                    {
+                        result += ", .arrayLayerCount = " + argStr;
+                    }
                 }
-                if (mLastTextureInfo.usesPixelLocalAttachment && !mLastTextureInfo.usesPersistentTextureAccess)
+                if (savedTextureInfo.usesPixelLocalAttachment && !savedTextureInfo.usesPersistentTextureAccess)
                 {
                     result += ", .storageMode = GVM::RHI::TextureStorageMode::TransientAttachment";
                 }
@@ -2413,32 +2218,12 @@ namespace UGLC::CodeGen::CPP
                 return result;
             }
         }
-        else if (auto shaderOnlyOperation = mHostShaderOnlyGuard.describeTextureOperation(implicitObjectTypeName, methodName))
+        if (auto shaderOnlyOperation = describeShaderOnlyTextureOperation(implicitObjectTypeName, methodName))
         {
-            // These member calls only make sense inside generated GPU shaders.
-            // Keep the host header buildable, but route any attempted host-side
-            // execution into a single explicit fail-fast stub.
-            if (E->getType()->isVoidType())
-            {
-                return mHostShaderOnlyGuard.makeVoidCallExpr(*shaderOnlyOperation);
-            }
-
-            if (baseObjectExpr == nullptr)
-            {
-                throwCodegenError("Failed to lower shader-only operation \"" + *shaderOnlyOperation + "\" because its implicit object argument is missing.");
-            }
-
-            auto hostReturnType = mHostShaderOnlyGuard.inferTextureReturnType(baseObjectExpr->getType(), methodName);
-            if (!hostReturnType.has_value())
-            {
-                throwCodegenError("Failed to infer a host shader-only stub return type for \"" + *shaderOnlyOperation + "\" on object type \"" + implicitObjectTypeName + "\".");
-            }
-
-            return mHostShaderOnlyGuard.makeCallExpr(*hostReturnType, *shaderOnlyOperation);
+            reportError(E, "Shader-only operation \"" + *shaderOnlyOperation + "\" cannot be lowered into host C++ code.");
+            return {};
         }
-
-
-        return result;
+        return generateCXXMemberCallExpr(E, Callee);
     }
     bool CPPVisitor::checkUGLDerivedClass(const clang::CXXRecordDecl *decl) const
     {
@@ -2504,14 +2289,16 @@ namespace UGLC::CodeGen::CPP
             const std::string variantLabel = getRecordVariantLabel(specialization);
             if (!emittedVariantLabels.emplace(variantLabel).second)
             {
-                throwCodegenError(specialization, "UGL template \"" + primaryDecl->getQualifiedNameAsString() + "\" has multiple specializations that map to generated label \"" + variantLabel + "\".");
+                reportError(specialization, "UGL template \"" + primaryDecl->getQualifiedNameAsString() + "\" has multiple specializations that map to generated label \"" + variantLabel + "\".");
+                return {};
             }
 
             result += NewLine();
-            result += getLineDirective(specialization->getBeginLoc());
+            result += NewLine();
             pushTemplateSubstitutionContext(specialization);
             result += replaceUGLClass(primaryDecl);
             popTemplateSubstitutionContext();
+            if (hasError()) { return {}; }
         }
 
         return result;
@@ -2524,7 +2311,7 @@ namespace UGLC::CodeGen::CPP
                                                                            sourceManager,
                                                                            Context->getLangOpts());
         std::string result = originalSource.str();
-        if (const auto templateResources = mGraphEntryEmitter->emitTemplateResourceVisitor(*primaryDecl); !templateResources.empty())
+        if (const auto templateResources = emitGraphTemplateResourceVisitor(*primaryDecl); !templateResources.empty())
         {
             const auto closeBrace = result.rfind('}');
             if (closeBrace != std::string::npos)
@@ -2544,14 +2331,15 @@ namespace UGLC::CodeGen::CPP
             const std::string variantLabel = getRecordVariantLabel(specialization);
             if (!emittedVariantLabels.emplace(variantLabel).second)
             {
-                throwCodegenError(specialization, "Template \"" + primaryDecl->getQualifiedNameAsString() + "\" has multiple specializations that map to generated label \"" + variantLabel + "\".");
+                reportError(specialization, "Template \"" + primaryDecl->getQualifiedNameAsString() + "\" has multiple specializations that map to generated label \"" + variantLabel + "\".");
+                return {};
             }
 
             result += NewLine();
-            result += getLineDirective(specialization->getBeginLoc());
+            result += NewLine();
             pushTemplateSubstitutionContext(specialization);
             std::string specializedRecord = replacePlainTemplateSpecializationRecord(primaryDecl);
-            if (const auto specResources = mGraphEntryEmitter->emitResourceVisitor(*specialization); !specResources.empty())
+            if (const auto specResources = emitGraphResourceVisitor(*specialization); !specResources.empty())
             {
                 const auto closeBrace = specializedRecord.rfind('}');
                 if (closeBrace != std::string::npos)
@@ -2595,19 +2383,9 @@ namespace UGLC::CodeGen::CPP
 
         std::string result;
         const std::string keyword = primaryDecl->isClass() ? "class" : "struct";
-        result += mSpaceManager.getSpace() + keyword + " " + getRecordEmissionName(primaryDecl) + generateBaseClassInRecordDefinition(primaryDecl) + NewLine();
+        result += mSpaceManager.getSpace() + keyword + " " + getRecordVariantLabel(primaryDecl) + generateBaseClassInRecordDefinition(primaryDecl) + NewLine();
         result += enterScope();
-        for (auto *innerDecl : primaryDecl->decls())
-        {
-            if (auto *nestedRecord = llvm::dyn_cast<clang::CXXRecordDecl>(innerDecl))
-            {
-                if (shouldEmitNestedRecordDefinition(primaryDecl, nestedRecord))
-                {
-                    result += getLineDirective(nestedRecord->getBeginLoc());
-                    result += generateRecordDefinition(nestedRecord);
-                }
-            }
-        }
+        result += emitNestedRecords(primaryDecl);
         result += generateRecordDataMembers(primaryDecl);
         for (auto *method : primaryDecl->methods())
         {
@@ -2624,20 +2402,9 @@ namespace UGLC::CodeGen::CPP
     {
         std::string result;
         const std::string keyword = decl->isClass() ? "class" : "struct";
-        result += mSpaceManager.getSpace() + keyword + " " + getRecordEmissionName(decl) + generateBaseClassInRecordDefinition(decl) + NewLine();
+        result += mSpaceManager.getSpace() + keyword + " " + getRecordVariantLabel(decl) + generateBaseClassInRecordDefinition(decl) + NewLine();
         result += enterScope();
-
-        for (auto *innerDecl : decl->decls())
-        {
-            if (auto *nestedRecord = llvm::dyn_cast<clang::CXXRecordDecl>(innerDecl))
-            {
-                if (shouldEmitNestedRecordDefinition(decl, nestedRecord))
-                {
-                    result += getLineDirective(nestedRecord->getBeginLoc());
-                    result += generateRecordDefinition(nestedRecord);
-                }
-            }
-        }
+        result += emitNestedRecords(decl);
 
         const bool argumentValueRecord = isArgumentRecord(*decl);
         if (argumentValueRecord)
@@ -2653,7 +2420,6 @@ namespace UGLC::CodeGen::CPP
                 result += argumentValueRecord ? generateFunctionDefinition(method) : generateShaderResourceBehaviorShellMethod(method);
             }
         }
-
         result += endClass();
         return result;
     }
@@ -2740,25 +2506,6 @@ namespace UGLC::CodeGen::CPP
         return false;
     }
 
-    std::string CPPVisitor::getRecordEmissionName(const clang::CXXRecordDecl *decl)
-    {
-        if (const auto *specializationDecl = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(decl))
-        {
-            return getRecordVariantLabel(specializationDecl);
-        }
-
-        if (const auto *currentSpecialization = getCurrentTemplateSubstitutionContext())
-        {
-            if (currentSpecialization->getSpecializedTemplate() != nullptr &&
-                currentSpecialization->getSpecializedTemplate()->getTemplatedDecl()->getCanonicalDecl() == decl->getCanonicalDecl())
-            {
-                return getRecordVariantLabel(currentSpecialization);
-            }
-        }
-
-        return decl == nullptr ? "" : decl->getNameAsString();
-    }
-
     std::string CPPVisitor::getRecordVariantLabel(const clang::CXXRecordDecl *decl)
     {
         if (const auto *specializationDecl = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(decl))
@@ -2768,20 +2515,16 @@ namespace UGLC::CodeGen::CPP
             for (unsigned i = 0; i < templateArgs.size(); ++i)
             {
                 result += "__";
-                result += sanitizeVariantIdentifierComponent(translateTemplateArgument(templateArgs.get(i), &mTypeConvertor));
+                result += sanitizeTemplateSpecializationComponent(translateTemplateArgument(templateArgs.get(i), &mTypeConvertor));
             }
             return result;
         }
-
-        if (const auto *currentSpecialization = getCurrentTemplateSubstitutionContext())
+        if (const auto *currentSpecialization = getCurrentTemplateSubstitutionContext();
+            currentSpecialization != nullptr && currentSpecialization->getSpecializedTemplate() != nullptr &&
+            currentSpecialization->getSpecializedTemplate()->getTemplatedDecl()->getCanonicalDecl() == decl->getCanonicalDecl())
         {
-            if (currentSpecialization->getSpecializedTemplate() != nullptr &&
-                currentSpecialization->getSpecializedTemplate()->getTemplatedDecl()->getCanonicalDecl() == decl->getCanonicalDecl())
-            {
-                return getRecordVariantLabel(currentSpecialization);
-            }
+            return getRecordVariantLabel(currentSpecialization);
         }
-
         return decl == nullptr ? "" : decl->getNameAsString();
     }
 
@@ -2807,138 +2550,15 @@ namespace UGLC::CodeGen::CPP
                     }
                 }
             }
-            std::vector<std::string> stages;
-            if (usage.usesVertex)
-            {
-                stages.emplace_back("GVM::RHI::ShaderStage::Vertex");
-            }
-            if (usage.usesFragment)
-            {
-                stages.emplace_back("GVM::RHI::ShaderStage::Fragment");
-            }
-            if (usage.usesCompute)
-            {
-                stages.emplace_back("GVM::RHI::ShaderStage::Compute");
-            }
-            const auto visibility = stages.empty() ? "GVM::RHI::ShaderStage::Vertex | GVM::RHI::ShaderStage::Fragment | GVM::RHI::ShaderStage::Compute" : stringJoin(stages, " | ");
+            const auto visibility = formatBindGroupStageMask(usage);
             mBindGroupVisibilityExprCache.emplace(typeName, visibility);
             return visibility;
         }
-        const std::string bindGroupCanonicalName = getClassCanonicalName(bindGroupDecl);
-        if (mBindGroupVisibilityCacheReady == false)
-        {
-            auto makeVisibilityExpr = [](const BindGroupStageUsage &usage) {
-                std::vector<std::string> stageExprs;
-                if (usage.usesVertex)
-                {
-                    stageExprs.emplace_back("GVM::RHI::ShaderStage::Vertex");
-                }
-                if (usage.usesFragment)
-                {
-                    stageExprs.emplace_back("GVM::RHI::ShaderStage::Fragment");
-                }
-                if (usage.usesCompute)
-                {
-                    stageExprs.emplace_back("GVM::RHI::ShaderStage::Compute");
-                }
-                if (usage.usesHull)
-                {
-                    stageExprs.emplace_back("GVM::RHI::ShaderStage::Hull");
-                }
-                if (usage.usesDomain)
-                {
-                    stageExprs.emplace_back("GVM::RHI::ShaderStage::Domain");
-                }
-                if (stageExprs.empty())
-                {
-                    return std::string("GVM::RHI::ShaderStage::Vertex | GVM::RHI::ShaderStage::Fragment | GVM::RHI::ShaderStage::Compute");
-                }
-                return stringJoin(stageExprs, " | ");
-            };
-
-            std::unordered_map<std::string, BindGroupStageUsage> bindGroupStageUsageMap;
-            std::function<void(const clang::DeclContext *)> visitDeclContext;
-            visitDeclContext = [&](const clang::DeclContext *declContext) {
-                if (declContext == nullptr)
-                {
-                    return;
-                }
-
-                for (const auto *decl : declContext->decls())
-                {
-                    if (const auto *namedDecl = llvm::dyn_cast<clang::NamedDecl>(decl))
-                    {
-                        if (isFromExcludedFile(namedDecl->getLocation()))
-                        {
-                            continue;
-                        }
-                    }
-
-                    if (const auto *recordDecl = llvm::dyn_cast<clang::CXXRecordDecl>(decl))
-                    {
-                        if (recordDecl->isThisDeclarationADefinition())
-                        {
-                            const bool isRenderClass = checkDerivedClassByName(recordDecl, mUGLRenderClassBaseName) || checkDerivedClassByName(recordDecl, mUGLPixelLocalRenderClassBaseName);
-                            const bool isComputeClass = checkDerivedClassByName(recordDecl, mUGLComputeClassBaseName);
-                            if (isRenderClass || isComputeClass)
-                            {
-                                const BindGroupInfoMap bindGroupInfoMap = createBindGroupInfoMap(recordDecl, 0);
-                                for (const auto &[bindingIndex, bindGroupInfo] : bindGroupInfoMap)
-                                {
-                                    (void)bindingIndex;
-                                    if (bindGroupInfo.isRenderSet || bindGroupInfo.typeDecl == nullptr)
-                                    {
-                                        continue;
-                                    }
-
-                                    auto &usage = bindGroupStageUsageMap[getClassCanonicalName(bindGroupInfo.typeDecl)];
-                                    if (isComputeClass)
-                                    {
-                                        usage.usesCompute = true;
-                                    }
-                                    else
-                                    {
-                                        const auto *vertexMethod = getMethodFromClass(recordDecl, mUGLVertexShaderFunctionName, makeVertexShaderMethodLookupOptions());
-                                        usage.usesVertex = vertexMethod != nullptr || usage.usesVertex;
-                                        usage.usesFragment = getMethodFromClass(recordDecl, mUGLFragmentShaderFunctionName, makeFragmentShaderMethodLookupOptions(vertexMethod != nullptr ? std::optional<clang::QualType>(vertexMethod->getReturnType()) : std::nullopt)) != nullptr ||
-                                            getMethodFromClass(recordDecl, mUGLPixelShaderFunctionName, makeFragmentShaderMethodLookupOptions(std::nullopt)) != nullptr ||
-                                            usage.usesFragment;
-                                        usage.usesHull = getMethodFromClass(recordDecl, mUGLHullShaderFunctionName, makeHullShaderMethodLookupOptions()) != nullptr || usage.usesHull;
-                                        usage.usesDomain = getMethodFromClass(recordDecl, mUGLDomainShaderFunctionName, makeDomainShaderMethodLookupOptions()) != nullptr || usage.usesDomain;
-                                    }
-                                }
-                            }
-
-                            visitDeclContext(recordDecl);
-                        }
-                    }
-                    else if (const auto *nestedDeclContext = llvm::dyn_cast<clang::DeclContext>(decl))
-                    {
-                        visitDeclContext(nestedDeclContext);
-                    }
-                }
-            };
-
-            visitDeclContext(Context->getTranslationUnitDecl());
-
-            for (const auto &[name, usage] : bindGroupStageUsageMap)
-            {
-                mBindGroupVisibilityExprCache.emplace(name, makeVisibilityExpr(usage));
-            }
-            mBindGroupVisibilityCacheReady = true;
-        }
-
-        if (auto it = mBindGroupVisibilityExprCache.find(bindGroupCanonicalName); it != mBindGroupVisibilityExprCache.end())
-        {
-            return it->second;
-        }
-
         return "GVM::RHI::ShaderStage::Vertex | GVM::RHI::ShaderStage::Fragment | GVM::RHI::ShaderStage::Compute";
     }
     std::string CPPVisitor::generateBindGoupAssign(const BindGroupInfoMap &bmap)
     {
         std::string result;
-        const std::string target = "this->mSlotState->bindGroups.emplace(";
         for (const auto &[index, b] : bmap)
         {
             if (b.isRenderSet)
@@ -2947,13 +2567,13 @@ namespace UGLC::CodeGen::CPP
             }
             else
             {
-                result += mSpaceManager.getSpace() + target + std::to_string(index) + ", " + b.name + "->mBindGroup)" + EOS();
+                result += mSpaceManager.getSpace() + "this->mSlotState->bindGroups.emplace(" + std::to_string(index) + ", " + b.name + "->mBindGroup)" + EOS();
             }
         }
         return result;
     }
-    /** Preserves vector constructor lowering when source code uses a C-style cast. */
-    std::string CPPVisitor::translateCStyleCastExpr(const clang::CStyleCastExpr *expr)
+
+    std::optional<std::string> CPPVisitor::tryTranslateVectorCastConstruct(const clang::CastExpr *expr)
     {
         if (const auto *constructor = llvm::dyn_cast<clang::CXXConstructExpr>(expr->getSubExpr()->IgnoreParenCasts());
             constructor != nullptr && Context->hasSameType(constructor->getType(), expr->getType()) &&
@@ -2961,139 +2581,138 @@ namespace UGLC::CodeGen::CPP
         {
             return translateCXXConstructExprFunction(constructor);
         }
+        return std::nullopt;
+    }
+
+    std::string CPPVisitor::translateCStyleCastExpr(const clang::CStyleCastExpr *expr)
+    {
+        if (const auto translated = tryTranslateVectorCastConstruct(expr))
+        {
+            return *translated;
+        }
         return BaseASTVisitor::translateCStyleCastExpr(expr);
     }
 
-    /** Preserves vector constructor lowering when source code uses static_cast. */
     std::string CPPVisitor::translateCXXStaticCastExpr(const clang::CXXStaticCastExpr *expr)
     {
-        if (const auto *constructor = llvm::dyn_cast<clang::CXXConstructExpr>(expr->getSubExpr()->IgnoreParenCasts());
-            constructor != nullptr && Context->hasSameType(constructor->getType(), expr->getType()) &&
-            getUGLVectorComponentCount(generateTypeCanonicalName(expr->getType(), &mTypeConvertor)).has_value())
+        if (const auto translated = tryTranslateVectorCastConstruct(expr))
         {
-            return translateCXXConstructExprFunction(constructor);
+            return *translated;
         }
         return BaseASTVisitor::translateCXXStaticCastExpr(expr);
     }
 
     std::string CPPVisitor::translateCXXConstructExprFunction(const clang::CXXConstructExpr *E)
     {
-        // 场景4：处理函数式初始化，例如 `T t(...)`
-        // 经过前面几种情况的排除，剩下的必然是需要添加类型名的函数式初始化
         const std::string typeName = generateTypeCanonicalName(E->getType(), &mTypeConvertor);
-        std::string result;
-        result += typeName;
-
-        result += "(";
-
-        // 先收集所有有效的参数字符串，再用逗号拼接
         std::vector<std::string> argStrs;
         for (unsigned i = 0; i < E->getNumArgs(); ++i)
         {
-            std::string argStr = TranslateExpr(E->getArg(i));
-            if (!argStr.empty())
+            if (std::string argStr = TranslateExpr(E->getArg(i)); !argStr.empty())
             {
-                argStrs.push_back(argStr);
+                argStrs.push_back(std::move(argStr));
             }
         }
-
         if (argStrs.size() == 1)
         {
-            if (const std::optional<int> componentCount = getUGLVectorComponentCount(typeName))
+            if (const std::optional<int> componentCount = getUGLVectorComponentCount(typeName);
+                componentCount.has_value() && llvm::isa<clang::MemberExpr>(E->getArg(0)->IgnoreParenImpCasts()))
             {
-                const clang::Expr *constructorArgument = E->getArg(0)->IgnoreParenImpCasts();
-                if (llvm::isa<clang::MemberExpr>(constructorArgument))
+                if (auto expanded = materializeSingleSwizzleConstructorArgument(typeName, argStrs.front(), *componentCount))
                 {
-                    if (std::optional<std::string> expandedConstructor =
-                            materializeSingleSwizzleConstructorArgument(typeName, argStrs.front(), *componentCount))
-                    {
-                        return *expandedConstructor;
-                    }
+                    return *expanded;
                 }
             }
         }
-
-        for (size_t i = 0; i < argStrs.size(); ++i)
-        {
-            result += argStrs[i];
-            if (i < argStrs.size() - 1)
-            {
-                result += ", ";
-            }
-        }
-
-        result += ")";
-        return result;
+        return typeName + "(" + stringJoin(argStrs, ", ") + ")";
     }
 
-    /**
-     * @brief 使用纯字符串操作提取 Slot 数字
-     */
-    int CPPVisitor::getAttributeNumber(const std::string &input, const std::string &keyword) const
+    int CPPVisitor::getAttributeNumber(std::string_view input, std::string_view keyword) const
     {
-
-
-        // 1. 查找关键字位置
-        size_t pos = input.find(keyword);
-        if (pos == std::string::npos)
+        const size_t pos = input.find(keyword);
+        if (pos == std::string_view::npos)
         {
             return -1;
         }
-
-        // 2. 计算数字开始的索引
-        size_t numStartIdx = pos + keyword.length();
-
-        // 3. 边界检查：
-        //    a. 确保 Slot 不是字符串的结尾 (例如 "xx Slot")
-        //    b. 确保 Slot 后面紧跟的确实是数字 (防止 "SlotABC")
-        if (numStartIdx >= input.length() || !std::isdigit(input[numStartIdx]))
+        const size_t numStartIdx = pos + keyword.length();
+        if (numStartIdx >= input.length() || !std::isdigit(static_cast<unsigned char>(input[numStartIdx])))
         {
             return -1;
         }
-
-        // 4. 解析数字
-        // &input[numStartIdx] 获取从数字开始的 C 风格字符串指针 (const char*)
-        // endPtr 用于存储数字解析结束后的位置 (这里我们不需要，传 nullptr 也可以，但在严谨代码中可用于检查)
-        char *endPtr = nullptr;
-
-        // 使用 strtol (String to Long)
-        // 参数1: 字符串起始地址
-        // 参数2: 更新后的结束地址指针 (可选)
-        // 参数3: 进制 (10进制)
-        long result = std::strtol(&input[numStartIdx], &endPtr, 10);
-
-        // 5. 再次验证 (可选，但在专业代码中推荐)
-        // 检查 endPtr 是否确实移动了，且 result 没有因为溢出等原因出错
-        // 这里简单处理：只要解析出了数字即可
-
-        return static_cast<int>(result);
+        int result = 0;
+        for (size_t i = numStartIdx; i < input.length() && std::isdigit(static_cast<unsigned char>(input[i])); ++i)
+        {
+            result = result * 10 + static_cast<int>(input[i] - '0');
+        }
+        return result;
     }
 
     std::string CPPVisitor::translateVarDecl(const clang::VarDecl *VD)
     {
-        CPPPixelLocalAnalysis(*this).validateAttachmentValueObjectVarOrThrow(VD);
-
-        std::string staticSpecifier = VD->getStorageClass() == clang::SC_Static ? "static " : "";
-        std::string constSpecifier = VD->getType().isConstQualified() ? "const " : "";
-        std::string constexprSpecifier = VD->isConstexpr() ? "constexpr" : "";
-        std::string result; // = staticSpecifier + constexprSpecifier + constSpecifier + generateTypeCanonicalName(VD->getType(), mDefaultTypeConvertor) + " " + VD->getNameAsString() + generateDeclArraySpecifier(VD->getType());
-
-        setResourceUseInfo(VD->getType());
-
-        result = BaseASTVisitor::translateVarDecl(VD);
+        CPPPixelLocalAnalysis(*this).validateAttachmentValueObjectVar(VD);
+        if (hasError()) { return {}; }
+        setResourceUseInfo(VD->getType(), VD->getLocation());
+        if (hasError()) { return {}; }
+        std::string result = BaseASTVisitor::translateVarDecl(VD);
         mLastTextureInfo = {};
         mLastBufferInfo = {};
         return result;
     }
 
-    /*  std::string CPPVisitor::translateBinaryOperator(const clang::BinaryOperator *E)
-     {
-         const auto LHS = E->getLHS();
-         if(LHS.)
-         std::string L = TranslateExpr(E->getLHS());
-         std::string R = TranslateExpr(E->getRHS());
-         return L + " " + E->getOpcodeStr().str() + " " + R;
-     } */
+    void CPPVisitor::setResourceUseInfo(const clang::QualType &qt, clang::SourceLocation location)
+    {
+        mLastBufferInfo = {};
+        mLastTextureInfo = {};
+        const std::string typeName = generateTypeCanonicalName(qt);
+        if (typeName.starts_with("UGL::Buffer<"))
+        {
+            const auto templates = getTemplateArgumentsFromType(qt);
+            if (templates.size() > 1 && templates[1].getKind() == clang::TemplateArgument::Type && !templates[1].getAsType().isNull())
+            {
+                for (const auto &t : getTemplateArgumentsFromType(templates[1].getAsType()))
+                {
+                    const std::string usageName = translateTemplateArgument(t, &mTypeConvertor);
+                    const auto converted = convertBufferUsage(usageName);
+                    if (!converted.has_value())
+                    {
+                        reportError(location, "Unknown buffer usage: " + usageName);
+                        return;
+                    }
+                    mLastBufferInfo.usageInfos.emplace_back(*converted);
+                }
+                mLastBufferInfo.typeName = translateTemplateArgument(templates.front(), &mTypeConvertor);
+            }
+        }
+        else if (typeName.starts_with("UGL::Texture<"))
+        {
+            const auto templates = getTemplateArgumentsFromType(qt);
+            if (templates.size() > 2 && templates[1].getKind() == clang::TemplateArgument::Type && !templates[1].getAsType().isNull())
+            {
+                for (const auto &t : getTemplateArgumentsFromType(templates[1].getAsType()))
+                {
+                    const std::string usageName = translateTemplateArgument(t, &mTypeConvertor);
+                    if (usageName == "UGL::PixelLocalAttachment")
+                    {
+                        mLastTextureInfo.usesPixelLocalAttachment = true;
+                    }
+                    else if (usageName == "UGL::TextureBinding" || usageName == "UGL::StorageBinding" ||
+                             usageName == "UGL::CopySrc" || usageName == "UGL::CopyDst")
+                    {
+                        mLastTextureInfo.usesPersistentTextureAccess = true;
+                    }
+                    const auto converted = convertTextureUsage(usageName);
+                    if (!converted.has_value())
+                    {
+                        reportError(location, "Unknown texture usage: " + usageName);
+                        return;
+                    }
+                    mLastTextureInfo.usageInfos.emplace_back(*converted);
+                }
+                mLastTextureInfo.typeName = translateTemplateArgument(templates.front(), &mTypeConvertor);
+                mLastTextureInfo.dimensionCanonicalName = translateTemplateArgument(templates[2], &mTypeConvertor);
+            }
+        }
+    }
 
     bool CPPVisitor::isArgumentRecord(const clang::CXXRecordDecl &record) const
     {
@@ -3123,13 +2742,13 @@ namespace UGLC::CodeGen::CPP
         return false;
     }
 
-    std::string CPPVisitor::generateRecordFieldDecl(const clang::FieldDecl *decl, AbstractTypeConvertor *typeConvertor)
+    std::string CPPVisitor::generateRecordFieldDecl(const clang::FieldDecl *decl, CPPTypeConvertor *typeConvertor)
     {
         CPPTypeConvertor argumentTypes(true);
         const auto *record = llvm::dyn_cast<clang::CXXRecordDecl>(decl->getParent());
         auto result = BaseASTVisitor::generateRecordFieldDecl(decl,
             record != nullptr && isArgumentRecord(*record) ? &argumentTypes : typeConvertor);
-        if (record != nullptr && mGraphEntryEmitter->isRenderRecord(*record))
+        if (record != nullptr && isGraphRenderRecord(*record))
         {
             const auto access = decl->getAccess();
             result = std::string(access == clang::AS_public ? "public: " : access == clang::AS_protected ? "protected: " : "private: ") + result;
@@ -3143,7 +2762,12 @@ namespace UGLC::CodeGen::CPP
         {
             return {};
         }
-        const auto &reflection = requirePreparedClassInterface(record);
+        const auto *reflectionPtr = requirePreparedClassInterface(record);
+        if (reflectionPtr == nullptr || hasError())
+        {
+            return {};
+        }
+        const auto &reflection = *reflectionPtr;
         const auto &layout = reflection.arguments;
         if (!layout.enabled)
         {
@@ -3153,7 +2777,7 @@ namespace UGLC::CodeGen::CPP
         std::string resources;
         for (const auto &resource : reflection.resources)
         {
-            if (resource.kind == UGLIR::ResourceKind::InputAttachment)
+            if (!UGLIR::isArgumentBackedResource(resource))
             {
                 continue;
             }
@@ -3163,10 +2787,12 @@ namespace UGLC::CodeGen::CPP
                 visibility += stage == UGLIR::ShaderStage::Compute ? " | GVM::RHI::ShaderStage::Compute" :
                     stage == UGLIR::ShaderStage::Vertex ? " | GVM::RHI::ShaderStage::Vertex" : " | GVM::RHI::ShaderStage::Fragment";
             }
-            if (resource.kind == UGLIR::ResourceKind::UniformBuffer || resource.kind == UGLIR::ResourceKind::StorageBuffer)
+            if (resource.kind == UGLIR::ResourceKind::UniformBuffer ||
+                resource.kind == UGLIR::ResourceKind::StorageBuffer ||
+                UGLIR::isBindlessTextureHandleBufferResource(resource))
             {
                 const auto bindingType = resource.kind == UGLIR::ResourceKind::UniformBuffer ? "Uniform" :
-                    resource.effectiveAccessMode() == UGLIR::AccessMode::ReadWrite ? "Storage" : "ReadOnlyStorage";
+                    (resource.kind == UGLIR::ResourceKind::StorageBuffer && resource.effectiveAccessMode() == UGLIR::AccessMode::ReadWrite) ? "Storage" : "ReadOnlyStorage";
                 buffers += "{.addressOffset = " + std::to_string(resource.argumentAddressOffset) + ", .lengthOffset = " +
                     std::to_string(resource.argumentLengthOffset) + ", .type = GVM::RHI::BufferBindingType::" + bindingType + ", .visibility = " + visibility + "},";
                 continue;
@@ -3197,7 +2823,8 @@ namespace UGLC::CodeGen::CPP
             }
             resources += "}},";
         }
-        return ", .arguments = {.byteSize = " + std::to_string(layout.byteSize) + ", .buffers = {" + buffers + "}, .resources = {" + resources + "}}";
+        return ", .arguments = {.byteSize = " + std::to_string(layout.byteSize) + ", .buffers = {" + buffers + "}, .resources = {" + resources + "}" +
+            (layout.usesBindlessResourceTable ? ", .usesBindlessResourceTable = true" : "") + "}";
     }
 
     std::string CPPVisitor::generateArgumentMethods(const clang::CXXRecordDecl &record)
@@ -3206,9 +2833,18 @@ namespace UGLC::CodeGen::CPP
         {
             return {};
         }
-        const auto &reflection = requirePreparedClassInterface(record);
+        const auto *reflectionPtr = requirePreparedClassInterface(record);
+        if (reflectionPtr == nullptr || hasError())
+        {
+            return {};
+        }
+        const auto &reflection = *reflectionPtr;
         const auto &layout = reflection.arguments;
-        const auto *create = requireCreateMethodOrThrow(&record, "Args shader class");
+        const auto *create = requireCreateMethod(&record, "Args shader class");
+        if (create == nullptr || hasError())
+        {
+            return {};
+        }
         if (!layout.enabled && create->getNumParams() != 0)
         {
             return {};
@@ -3216,16 +2852,19 @@ namespace UGLC::CodeGen::CPP
         CPPTypeConvertor argumentTypes(true);
         const bool compute = checkDerivedClassByName(&record, mUGLComputeClassBaseName);
         const bool pixelLocal = checkDerivedClassByName(&record, mUGLPixelLocalRenderClassBaseName);
-        std::string parameters;
+        std::vector<std::string> paramDecls;
+        std::vector<std::string> ctorInits;
+        std::vector<std::string> callArgList;
         for (const auto *parameter : create->parameters())
         {
-            if (!parameters.empty())
-            {
-                parameters += ", ";
-            }
-            parameters += generateTypeCanonicalName(parameter->getType().getUnqualifiedType(), &argumentTypes) + " " + parameter->getNameAsString();
+            const std::string paramName = parameter->getNameAsString();
+            paramDecls.emplace_back(generateTypeCanonicalName(parameter->getType().getUnqualifiedType(), &argumentTypes) + " " + paramName);
+            ctorInits.emplace_back(paramName + "(" + paramName + ")");
+            callArgList.emplace_back(paramName);
         }
-        const std::string creationParameters = parameters;
+        const std::string creationParameters = stringJoin(paramDecls, ", ");
+        const std::string callArguments = stringJoin(callArgList, ", ");
+        std::string parameters = creationParameters;
         if (!parameters.empty() && !pixelLocal)
         {
             parameters += ", ";
@@ -3234,39 +2873,82 @@ namespace UGLC::CodeGen::CPP
             "uint32_t __ugl_vertexCount, uint32_t __ugl_instanceCount, uint32_t __ugl_firstVertex, uint32_t __ugl_firstInstance";
         const std::string method = compute ? "dispatchThreads" : "draw";
         const std::string taskType = compute ? "GVM::Core::ComputePassTaskDescriptor" : "GVM::Core::RenderPassTaskDescriptor";
-        std::string constructor = "\npublic:\n    /// Initializes creation inputs and builds the native pipeline once; invocation arguments remain explicit.\n    " + getRecordEmissionName(&record) + "(GVM::RHI::Device __ugl_device, " + creationParameters + ")\n        : ";
-        std::string callArguments;
-        for (const auto *parameter : create->parameters())
+        std::vector<std::string> renderSetViewPaths;
+        for (const auto &resource : reflection.resources)
         {
-            if (!callArguments.empty())
+            if (UGLIR::isArgumentBackedResource(resource) &&
+                !resource.ownerParamPath.empty() &&
+                std::find(renderSetViewPaths.begin(), renderSetViewPaths.end(), resource.ownerParamPath) == renderSetViewPaths.end())
             {
-                constructor += ", ";
-                callArguments += ", ";
+                renderSetViewPaths.push_back(resource.ownerParamPath);
             }
-            const auto name = parameter->getNameAsString();
-            constructor += name + "(" + name + ")";
-            callArguments += name;
         }
-        constructor += "\n    {\n        this->mDevice = __ugl_device;\n        this->create(" + callArguments + ");\n    }\n";
-        std::string capture;
-        const auto bufferCount = std::count_if(reflection.resources.begin(), reflection.resources.end(), [](const auto &resource)
+        const auto isRenderSetViewSubResource = [](const UGLIR::ResourceBinding &resource) -> bool
         {
-            return resource.kind == UGLIR::ResourceKind::UniformBuffer || resource.kind == UGLIR::ResourceKind::StorageBuffer;
-        });
-        const auto resourceCount = std::count_if(reflection.resources.begin(), reflection.resources.end(), [](const auto &resource)
+            return UGLIR::isArgumentBackedResource(resource) && !resource.ownerParamPath.empty();
+        };
+        const auto emitArgumentBufferExpr = [&](const UGLIR::ResourceBinding &resource) -> std::string
         {
-            return resource.kind == UGLIR::ResourceKind::Texture || resource.kind == UGLIR::ResourceKind::StorageTexture ||
-                resource.kind == UGLIR::ResourceKind::Sampler;
-        });
+            if (!isRenderSetViewSubResource(resource))
+            {
+                return resource.name;
+            }
+            const std::string &owner = resource.ownerParamPath;
+            switch (resource.resourceRole)
+            {
+            case UGLIR::ResourceRole::AccessBounds: return owner + ".accessBoundsBufferRange()";
+            case UGLIR::ResourceRole::BufferIndexTable:
+            case UGLIR::ResourceRole::TextureIndexTable: return owner + ".componentIndexBufferRange(" + std::to_string(resource.resourceIndex - 1u) + "u)";
+            case UGLIR::ResourceRole::BufferValue: return owner + ".componentDataBufferRange(" + std::to_string(resource.resourceIndex - 1u) + "u)";
+            case UGLIR::ResourceRole::TextureValue: return owner + ".componentBindlessHandleBufferRange(" + std::to_string(resource.resourceIndex - 1u) + "u)";
+            case UGLIR::ResourceRole::DrawInfo: return owner + ".entityInfoBufferRange()";
+            case UGLIR::ResourceRole::CommandParams: return owner + ".commandParamsBufferRange()";
+            default: return resource.name;
+            }
+        };
+        const bool emitDeviceConstructor = layout.enabled || create->getNumParams() == 0u;
+        const std::string recordName = getRecordVariantLabel(&record);
+        std::string constructor = "\npublic:\n    static constexpr size_t UGLConstructorArgumentCount = " + std::to_string(create->getNumParams()) + "u;\n";
+        if (emitDeviceConstructor)
+        {
+            if (!layout.enabled)
+            {
+                constructor += "    " + recordName + "() = default;\n";
+            }
+            constructor += "    /// Initializes creation inputs and builds the native pipeline once; invocation arguments remain explicit.\n    " +
+                recordName + "(GVM::RHI::Device __ugl_device" + (creationParameters.empty() ? "" : ", " + creationParameters) + ")";
+            if (!ctorInits.empty())
+            {
+                constructor += "\n        : " + stringJoin(ctorInits, ", ");
+            }
+            constructor += "\n    {\n        this->mDevice = __ugl_device;\n        this->create(" + callArguments + ");\n    }\n";
+        }
+        std::vector<std::string> bufferExprs;
+        std::vector<std::string> resourceExprs;
+        for (const auto &resource : reflection.resources)
+        {
+            if (!UGLIR::isArgumentBackedResource(resource))
+            {
+                continue;
+            }
+            if (resource.kind == UGLIR::ResourceKind::UniformBuffer ||
+                resource.kind == UGLIR::ResourceKind::StorageBuffer ||
+                UGLIR::isBindlessTextureHandleBufferResource(resource))
+            {
+                bufferExprs.emplace_back(emitArgumentBufferExpr(resource));
+            }
+            else if (resource.kind == UGLIR::ResourceKind::Texture ||
+                     resource.kind == UGLIR::ResourceKind::StorageTexture ||
+                     resource.kind == UGLIR::ResourceKind::Sampler)
+            {
+                const std::string alternative = resource.kind == UGLIR::ResourceKind::Sampler ? "GVM::RHI::Sampler" : "GVM::RHI::TextureView";
+                resourceExprs.emplace_back("GVM::RHI::ArgumentResource(eastl::in_place_type<" + alternative + ">, " + resource.name + ")");
+            }
+        }
         const uint32_t valueBytes = std::max<uint32_t>(layout.byteSize, 8u);
-        if (layout.byteSize <= 4096u)
-        {
-            capture += "        uint8_t __ugl_values[" + std::to_string(valueBytes) + "] = {};\n";
-        }
-        else
-        {
-            capture += "        eastl::vector<uint8_t> __ugl_values(" + std::to_string(valueBytes) + ", 0);\n";
-        }
+        std::string capture = layout.byteSize <= 4096u
+            ? "        uint8_t __ugl_values[" + std::to_string(valueBytes) + "] = {};\n"
+            : "        eastl::vector<uint8_t> __ugl_values(" + std::to_string(valueBytes) + ", 0);\n";
         const UGLIR::Module *module = nullptr;
         for (const auto &shader : mShaderSourcePipelineOptions.preparedShaders->shaders)
         {
@@ -3293,48 +2975,32 @@ namespace UGLC::CodeGen::CPP
                 capture += "        UGLC::Generated::WriteArgumentScalar(__ugl_values, " + std::to_string(field.offset + index * 4) + ", " + source + ");\n";
             }
         }
-        if (bufferCount != 0)
+        if (!bufferExprs.empty())
         {
-            capture += "        const GVM::RHI::BufferRange __ugl_buffers[] = {";
-            bool first = true;
-            for (const auto &resource : reflection.resources)
-            {
-                if (resource.kind != UGLIR::ResourceKind::UniformBuffer && resource.kind != UGLIR::ResourceKind::StorageBuffer)
-                {
-                    continue;
-                }
-                capture += std::string(first ? "" : ", ") + resource.name;
-                first = false;
-            }
-            capture += "};\n";
+            capture += "        const GVM::RHI::BufferRange __ugl_buffers[] = {" + stringJoin(bufferExprs, ", ") + "};\n";
         }
-        if (resourceCount != 0)
+        if (!resourceExprs.empty())
         {
-            capture += "        const GVM::RHI::ArgumentResource __ugl_resources[] = {";
-            bool first = true;
-            for (const auto &resource : reflection.resources)
-            {
-                if (resource.kind != UGLIR::ResourceKind::Texture && resource.kind != UGLIR::ResourceKind::StorageTexture &&
-                    resource.kind != UGLIR::ResourceKind::Sampler)
-                {
-                    continue;
-                }
-                const std::string alternative = resource.kind == UGLIR::ResourceKind::Sampler ? "GVM::RHI::Sampler" : "GVM::RHI::TextureView";
-                capture += std::string(first ? "" : ", ") + "GVM::RHI::ArgumentResource(eastl::in_place_type<" + alternative + ">, " + resource.name + ")";
-                first = false;
-            }
-            capture += "};\n";
+            capture += "        const GVM::RHI::ArgumentResource __ugl_resources[] = {" + stringJoin(resourceExprs, ", ") + "};\n";
         }
         capture += "        GVM::RHI::ArgumentsDescriptor __ugl_descriptor;\n        __ugl_descriptor.layout = this->pipelineDescriptor.layout;\n        __ugl_descriptor.values = __ugl_values;\n";
-        if (bufferCount != 0)
+        if (!bufferExprs.empty())
         {
             capture += "        __ugl_descriptor.buffers = __ugl_buffers;\n";
         }
-        if (resourceCount != 0)
+        if (!resourceExprs.empty())
         {
             capture += "        __ugl_descriptor.resources = __ugl_resources;\n";
         }
-        std::string result = layout.enabled ? constructor : "";
+        if (!renderSetViewPaths.empty())
+        {
+            for (const auto &ownerPath : renderSetViewPaths)
+            {
+                capture += "        GVM_REQUIRE(" + ownerPath + ".isValid(), \"Shader invocation requires a valid RenderSetView.\");\n";
+                capture += "        GVM_REQUIRE(" + ownerPath + ".device() != nullptr && " + ownerPath + ".device() == this->mDevice, \"RenderSet requires the same RHI device as the executing shader.\");\n";
+            }
+        }
+        std::string result = constructor;
         const std::vector<std::string> operations = compute ? std::vector<std::string>{"dispatchThreads", "dispatchWorkgroupsIndirect"} : pixelLocal ? std::vector<std::string>{"draw"} :
             std::vector<std::string>{"draw", "drawIndexed", "drawIndirect", "drawIndexedIndirect", "drawIndirectCount", "drawIndexedIndirectCount"};
         for (const auto &operation : operations)
@@ -3353,7 +3019,7 @@ namespace UGLC::CodeGen::CPP
                 if (!compute)
                 {
                     controls += counted ? ", GVM::RHI::BufferRange __ugl_indirectCountBuffer, uint32_t __ugl_maxDrawCount, uint32_t __ugl_stride = 0" :
-                        ", uint32_t __ugl_indirectCommandCount, uint32_t __ugl_stride";
+                        ", uint32_t __ugl_indirectCommandCount, uint32_t __ugl_stride = 0";
                 }
             }
             else if (!pixelLocal)
@@ -3368,9 +3034,6 @@ namespace UGLC::CodeGen::CPP
             if (snapshotRequired)
             {
                 result += capture;
-            }
-            if (snapshotRequired)
-            {
                 result += "        auto __ugl_arguments = this->mDevice->createArguments(__ugl_descriptor);\n";
             }
             result += "        auto __ugl_pipeline = this->pipeline;\n";
@@ -3382,8 +3045,16 @@ namespace UGLC::CodeGen::CPP
             if (layout.enabled || reflection.resources.empty())
             {
                 result += "        __ugl_task.resources.complete = true;\n";
+                for (const auto &ownerPath : renderSetViewPaths)
+                {
+                    result += "        " + ownerPath + ".appendPassReadAccesses(__ugl_task.resources);\n";
+                }
                 for (const auto &resource : reflection.resources)
                 {
+                    if (!UGLIR::isArgumentBackedResource(resource) || isRenderSetViewSubResource(resource))
+                    {
+                        continue;
+                    }
                     const bool buffer = resource.kind == UGLIR::ResourceKind::UniformBuffer || resource.kind == UGLIR::ResourceKind::StorageBuffer;
                     const bool texture = resource.kind == UGLIR::ResourceKind::Texture || resource.kind == UGLIR::ResourceKind::StorageTexture;
                     if (buffer || texture)
@@ -3410,9 +3081,19 @@ namespace UGLC::CodeGen::CPP
             {
                 result += "        __ugl_task.phaseRequirement = GVM::Core::RenderPassPhaseRequirement::PixelLocalOnly;\n";
             }
+            std::string lambdaCapture = "=";
+            for (size_t ownerIndex = 0u; ownerIndex < renderSetViewPaths.size(); ++ownerIndex)
+            {
+                lambdaCapture += ", __ugl_view_" + std::to_string(ownerIndex) + " = " + renderSetViewPaths[ownerIndex];
+            }
             result += std::string("        __ugl_task.") + (compute ? "dispatchFn" : "drawFn") +
-                " = [=](" + (compute ? "GVM::RHI::ComputePassEncoder" : "GVM::RHI::RenderPassEncoder") +
-                " __ugl_pass)\n        {\n            __ugl_pass->setPipeline(__ugl_pipeline);\n";
+                " = [" + lambdaCapture + "](" + (compute ? "GVM::RHI::ComputePassEncoder" : "GVM::RHI::RenderPassEncoder") +
+                " __ugl_pass)\n        {\n";
+            for (size_t ownerIndex = 0u; ownerIndex < renderSetViewPaths.size(); ++ownerIndex)
+            {
+                result += "            (void)__ugl_view_" + std::to_string(ownerIndex) + ";\n";
+            }
+            result += "            __ugl_pass->setPipeline(__ugl_pipeline);\n";
             if (snapshotRequired)
             {
                 result += "            __ugl_pass->setArguments(__ugl_arguments);\n";

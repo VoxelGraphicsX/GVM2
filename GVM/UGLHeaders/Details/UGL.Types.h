@@ -1,11 +1,8 @@
 #pragma once
 // clang-format off
-#include <cmath>
 #include <cstdint>
-#include <algorithm>
 #include <concepts>
-#include <initializer_list>
-#include <type_traits> // For std::enable_if_t and std::is_integral_v
+#include <type_traits>
 
 // =================================================================================================
 //
@@ -59,57 +56,47 @@ namespace detail {
         SrcT* data_ptr;
 
     public:
-        // 赋值运算符
-        Swizzle& operator=(const DestVecT& rhs) {
-            int i = 0;
-            (void)std::initializer_list<int>{(data_ptr[Indices] = static_cast<SrcT>(rhs[i++]), 0)...};
-            return *this;
-        }
+        Swizzle& operator=(const DestVecT& rhs);
+        operator DestVecT() const;
 
-        // 类型转换运算符 (读取)
-        operator DestVecT() const {
-            return DestVecT{static_cast<typename DestVecT::value_type>(data_ptr[Indices])...};
-        }
-
-        // --- 所有复合赋值运算符 ---
-        Swizzle& operator+=(const DestVecT& rhs) { int i = 0; (void)std::initializer_list<int>{(data_ptr[Indices] += static_cast<SrcT>(rhs[i++]), 0)...}; return *this; }
-        Swizzle& operator-=(const DestVecT& rhs) { int i = 0; (void)std::initializer_list<int>{(data_ptr[Indices] -= static_cast<SrcT>(rhs[i++]), 0)...}; return *this; }
-        Swizzle& operator*=(const DestVecT& rhs) { int i = 0; (void)std::initializer_list<int>{(data_ptr[Indices] *= static_cast<SrcT>(rhs[i++]), 0)...}; return *this; }
-        Swizzle& operator/=(const DestVecT& rhs) { int i = 0; (void)std::initializer_list<int>{(data_ptr[Indices] /= static_cast<SrcT>(rhs[i++]), 0)...}; return *this; }
-        Swizzle& operator+=(const SrcT& s) { (void)std::initializer_list<int>{(data_ptr[Indices] += s, 0)...}; return *this; }
-        Swizzle& operator-=(const SrcT& s) { (void)std::initializer_list<int>{(data_ptr[Indices] -= s, 0)...}; return *this; }
-        Swizzle& operator*=(const SrcT& s) { (void)std::initializer_list<int>{(data_ptr[Indices] *= s, 0)...}; return *this; }
-        Swizzle& operator/=(const SrcT& s) { (void)std::initializer_list<int>{(data_ptr[Indices] /= s, 0)...}; return *this; }
+        Swizzle& operator+=(const DestVecT& rhs);
+        Swizzle& operator-=(const DestVecT& rhs);
+        Swizzle& operator*=(const DestVecT& rhs);
+        Swizzle& operator/=(const DestVecT& rhs);
+        Swizzle& operator+=(const SrcT& s);
+        Swizzle& operator-=(const SrcT& s);
+        Swizzle& operator*=(const SrcT& s);
+        Swizzle& operator/=(const SrcT& s);
 
         template <typename V = DestVecT, typename = std::enable_if_t<std::is_integral_v<typename V::value_type>>>
-        Swizzle& operator%=(const DestVecT& rhs) { int i = 0; (void)std::initializer_list<int>{(data_ptr[Indices] %= static_cast<SrcT>(rhs[i++]), 0)...}; return *this; }
+        Swizzle& operator%=(const DestVecT& rhs);
         template <typename S = SrcT, typename = std::enable_if_t<std::is_integral_v<S>>>
-        Swizzle& operator%=(const S& s) { (void)std::initializer_list<int>{(data_ptr[Indices] %= s, 0)...}; return *this; }
+        Swizzle& operator%=(const S& s);
 
         template <typename V = DestVecT, typename = std::enable_if_t<std::is_integral_v<typename V::value_type>>>
-        Swizzle& operator&=(const DestVecT& rhs) { int i = 0; (void)std::initializer_list<int>{(data_ptr[Indices] &= static_cast<SrcT>(rhs[i++]), 0)...}; return *this; }
+        Swizzle& operator&=(const DestVecT& rhs);
         template <typename S = SrcT, typename = std::enable_if_t<std::is_integral_v<S>>>
-        Swizzle& operator&=(const S& s) { (void)std::initializer_list<int>{(data_ptr[Indices] &= s, 0)...}; return *this; }
+        Swizzle& operator&=(const S& s);
 
         template <typename V = DestVecT, typename = std::enable_if_t<std::is_integral_v<typename V::value_type>>>
-        Swizzle& operator|=(const DestVecT& rhs) { int i = 0; (void)std::initializer_list<int>{(data_ptr[Indices] |= static_cast<SrcT>(rhs[i++]), 0)...}; return *this; }
+        Swizzle& operator|=(const DestVecT& rhs);
         template <typename S = SrcT, typename = std::enable_if_t<std::is_integral_v<S>>>
-        Swizzle& operator|=(const S& s) { (void)std::initializer_list<int>{(data_ptr[Indices] |= s, 0)...}; return *this; }
+        Swizzle& operator|=(const S& s);
 
         template <typename V = DestVecT, typename = std::enable_if_t<std::is_integral_v<typename V::value_type>>>
-        Swizzle& operator^=(const DestVecT& rhs) { int i = 0; (void)std::initializer_list<int>{(data_ptr[Indices] ^= static_cast<SrcT>(rhs[i++]), 0)...}; return *this; }
+        Swizzle& operator^=(const DestVecT& rhs);
         template <typename S = SrcT, typename = std::enable_if_t<std::is_integral_v<S>>>
-        Swizzle& operator^=(const S& s) { (void)std::initializer_list<int>{(data_ptr[Indices] ^= s, 0)...}; return *this; }
+        Swizzle& operator^=(const S& s);
 
         template <typename V = DestVecT, typename = std::enable_if_t<std::is_integral_v<typename V::value_type>>>
-        Swizzle& operator<<=(const DestVecT& rhs) { int i = 0; (void)std::initializer_list<int>{(data_ptr[Indices] <<= static_cast<SrcT>(rhs[i++]), 0)...}; return *this; }
+        Swizzle& operator<<=(const DestVecT& rhs);
         template <typename S = SrcT, typename = std::enable_if_t<std::is_integral_v<S>>>
-        Swizzle& operator<<=(const S& s) { (void)std::initializer_list<int>{(data_ptr[Indices] <<= s, 0)...}; return *this; }
+        Swizzle& operator<<=(const S& s);
 
         template <typename V = DestVecT, typename = std::enable_if_t<std::is_integral_v<typename V::value_type>>>
-        Swizzle& operator>>=(const DestVecT& rhs) { int i = 0; (void)std::initializer_list<int>{(data_ptr[Indices] >>= static_cast<SrcT>(rhs[i++]), 0)...}; return *this; }
+        Swizzle& operator>>=(const DestVecT& rhs);
         template <typename S = SrcT, typename = std::enable_if_t<std::is_integral_v<S>>>
-        Swizzle& operator>>=(const S& s) { (void)std::initializer_list<int>{(data_ptr[Indices] >>= s, 0)...}; return *this; }
+        Swizzle& operator>>=(const S& s);
     };
 
     // 1) 检测类型是否为任意 Swizzle 实例
@@ -130,132 +117,54 @@ namespace detail {
 // 1. 基本标量类型定义 (Scalar Types)
 //--------------------------------------------------------------------------------------------------
 using scalar = float;
-//using half   = int16_t;
 struct half {
         uint16_t data;
 
-        // 1. 默认构造
         half() = default;
-
-        // 2. 拷贝/移动构造 (让编译器自动生成，解决 implicit copy/move 报错)
         half(const half&) = default;
         half(half&&) = default;
         half& operator=(const half&) = default;
         half& operator=(half&&) = default;
 
-        // 3. Float 构造 (解决 functional-style cast 报错)
         // Half precision must be an explicit precision conversion in shader code.
-        explicit half(float v) : data(0) {}
-        explicit half(double v) : data(0) {}
-        explicit half(int v) : data(0) {}
-        explicit half(uint32_t v) : data(0) {}
+        explicit half(float v);
+        explicit half(double v);
+        explicit half(int v);
+        explicit half(uint32_t v);
 
-        // 4. Float 转换 (解决 static_cast<CTYPE> 报错)
-        // CRITICAL FIX: 必须标记为 const，否则 const half 对象无法转换
-        explicit operator float() const {
-            return 0.f;
-        }
-        explicit operator int() const {
-            return 0;
-        }
+        explicit operator float() const;
+        explicit operator int() const;
+        explicit operator uint32_t() const;
 
-         explicit operator uint32_t() const {
-            return 0;
-        }
-
-        // --- 运算符重载 (解决 +=, *= 等报错) ---
-
-        half& operator+=(const half& rhs) { *this = half(float(*this) + float(rhs)); return *this; }
-        half& operator-=(const half& rhs) { *this = half(float(*this) - float(rhs)); return *this; }
-        half& operator*=(const half& rhs) { *this = half(float(*this) * float(rhs)); return *this; }
-        half& operator/=(const half& rhs) { *this = half(float(*this) / float(rhs)); return *this; }
-
-        // 针对 float 的混合运算重载
-        /* half& operator+=(float rhs) { *this = half(float(*this) + rhs); return *this; }
-        half& operator-=(float rhs) { *this = half(float(*this) - rhs); return *this; }
-        half& operator*=(float rhs) { *this = half(float(*this) * rhs); return *this; }
-        half& operator/=(float rhs) { *this = half(float(*this) / rhs); return *this; } */
-
-        // 一元运算符
-        half operator-() const {
-            half h;
-
-            return h;
-        }
+        half& operator+=(const half& rhs);
+        half& operator-=(const half& rhs);
+        half& operator*=(const half& rhs);
+        half& operator/=(const half& rhs);
+        half operator-() const;
     };
 
-    // --- 二元运算符 (解决 half - half 等报错) ---
-    // 为了解决 template deduction 冲突，我们倾向于让 float 占主导，或者返回 half
+    half operator+(half a, half b);
+    half operator-(half a, half b);
+    half operator*(half a, half b);
+    half operator/(half a, half b);
 
-    inline half operator+(half a, half b) { return half(float(a) + float(b)); }
-    inline half operator-(half a, half b) { return half(float(a) - float(b)); }
-    inline half operator*(half a, half b) { return half(float(a) * float(b)); }
-    inline half operator/(half a, half b) { return half(float(a) / float(b)); }
+    bool operator==(half a, half b);
+    bool operator!=(half a, half b);
+    bool operator<(half a, half b);
+    bool operator>(half a, half b);
+    bool operator<=(half a, half b);
+    bool operator>=(half a, half b);
 
-    /* inline float operator+(float a, half b) { return a + float(b); }
-    inline float operator+(half a, float b) { return float(a) + b; }
-    inline float operator-(float a, half b) { return a - float(b); }
-    inline float operator-(half a, float b) { return float(a) - b; }
-    inline float operator*(float a, half b) { return a * float(b); }
-    inline float operator*(half a, float b) { return float(a) * b; }
-    inline float operator/(float a, half b) { return a / float(b); }
-    inline float operator/(half a, float b) { return float(a) / b; } */
+    half sqrt(half x);
+    half max(half a, half b);
+    half min(half a, half b);
+    half clamp(half v, half lo, half hi);
+    half lerp(half a, half b, half t);
+    half smoothstep(half edge0, half edge1, half x);
+    half dot(half a, half b);
 
-    // --- 比较运算符 ---
-    inline bool operator==(half a, half b) { return a.data == b.data; } // Simplified
-    inline bool operator!=(half a, half b) { return a.data != b.data; }
-    inline bool operator<(half a, half b)  { return float(a) < float(b); }
-    inline bool operator>(half a, half b)  { return float(a) > float(b); }
-    inline bool operator<=(half a, half b) { return float(a) <= float(b); }
-    inline bool operator>=(half a, half b) { return float(a) >= float(b); }
-
-    // --- 常用数学函数重载 (解决 clamp, sqrt, max 等报错) ---
-    // 通过重载特定版本来解决模板推导时的类型冲突
-
-    inline half sqrt(half x) { return half(std::sqrt(float(x))); }
-
-    inline half max(half a, half b) { return (float(a) > float(b)) ? a : b; }
-    inline half min(half a, half b) { return (float(a) < float(b)) ? a : b; }
-
-    // 解决 clamp(val, 0.0f, 1.0f) 这种混合类型推导失败的问题
-    inline half clamp(half v, half lo, half hi) {
-        return max(lo, min(v, hi));
-    }
-    // 允许 clamp(float, half, half) -> 返回 float
-   /*  inline float clamp(float v, half lo, half hi) {
-        return std::max(float(lo), std::min(v, float(hi)));
-    } */
-
-    inline half lerp(half a, half b, half t) {
-        return half(float(a) + (float(b) - float(a)) * float(t));
-    }
-    /* inline float lerp(float a, float b, half t) {
-        return a + (b - a) * float(t);
-    } */
-
-    // Smoothstep
-    inline half smoothstep(half edge0, half edge1, half x) {
-        float t = std::clamp((float(x) - float(edge0)) / (float(edge1) - float(edge0)), 0.0f, 1.0f);
-        return half(t * t * (3.0f - 2.0f * t));
-    }
-
-    // Dot product (scalar)
-    inline half dot(half a, half b) { return a * b; }
-
-    // --- 类型转换 Traits (解决 undefined template 'VectorTypeFromScalar' 报错) ---
-    // 假设你的 Vector 类型大概是这样定义的，如果名称不同请修正
     template<typename T, int N> struct Vector;
-
-    // 特化 Traits，告诉 UGL 引擎 half 对应的 Vector 类型是什么
-    // 注意：你需要在 UGL.Types.h 中找到 VectorTypeFromScalar 的原始定义并在下方添加此特化
-
-    // 假设 VectorTypeFromScalar 的定义如下:
     template<typename T, int N> struct VectorTypeFromScalar;
-
-    // 针对 half 的特化
-   /*  template<> struct VectorTypeFromScalar<half, 2> { using type = Vector<half, 2>; };
-    template<> struct VectorTypeFromScalar<half, 3> { using type = Vector<half, 3>; };
-    template<> struct VectorTypeFromScalar<half, 4> { using type = Vector<half, 4>; }; */
 
     // 兼容 std::is_floating_point (可选，部分数学库需要)
 
@@ -316,123 +225,39 @@ struct Vector {
     const T& operator[](int i) const { return data[i]; }
 
 
-    // 通用数学运算符 (+=, -=, *=, /=)
-    Vector<T, N>& operator+=(const Vector<T, N>& rhs) {
-        for (int i = 0; i < N; ++i) { this->data[i] += rhs.data[i]; }
-        return *this;
-    }
-    Vector<T, N>& operator-=(const Vector<T, N>& rhs) {
-        for (int i = 0; i < N; ++i) { this->data[i] -= rhs.data[i]; }
-        return *this;
-    }
-    Vector<T, N>& operator*=(const Vector<T, N>& rhs) {
-        for (int i = 0; i < N; ++i) { this->data[i] *= rhs.data[i]; }
-        return *this;
-    }
-    Vector<T, N>& operator/=(const Vector<T, N>& rhs) {
-        for (int i = 0; i < N; ++i) { this->data[i] /= rhs.data[i]; }
-        return *this;
-    }
-    // 与标量的版本
-    Vector<T, N>& operator+=(T s) {
-        for (int i = 0; i < N; ++i) { this->data[i] += s; }
-        return *this;
-    }
-    Vector<T, N>& operator-=(T s) {
-        for (int i = 0; i < N; ++i) { this->data[i] -= s; }
-        return *this;
-    }
-    Vector<T, N>& operator*=(T s) {
-        for (int i = 0; i < N; ++i) { this->data[i] *= s; }
-        return *this;
-    }
-    Vector<T, N>& operator/=(T s) {
-        for (int i = 0; i < N; ++i) { this->data[i] /= s; }
-        return *this;
-    }
-
-
-    // 仅整数类型有效的运算符 (%=, &=, |=, ^=, <<=, >>=)
-    // 使用 SFINAE (std::enable_if_t) 技术来约束这些函数只为整数向量实例化
-    template <typename U = T>
-    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&>
-    operator%=(const Vector<T, N>& rhs) {
-        for (int i = 0; i < N; ++i) { this->data[i] %= rhs.data[i]; }
-        return *this;
-    }
-    template <typename U = T>
-    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&>
-    operator%=(T s) {
-        for (int i = 0; i < N; ++i) { this->data[i] %= s; }
-        return *this;
-    }
+    Vector<T, N>& operator+=(const Vector<T, N>& rhs);
+    Vector<T, N>& operator-=(const Vector<T, N>& rhs);
+    Vector<T, N>& operator*=(const Vector<T, N>& rhs);
+    Vector<T, N>& operator/=(const Vector<T, N>& rhs);
+    Vector<T, N>& operator+=(T s);
+    Vector<T, N>& operator-=(T s);
+    Vector<T, N>& operator*=(T s);
+    Vector<T, N>& operator/=(T s);
 
     template <typename U = T>
-    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&>
-    operator&=(const Vector<T, N>& rhs) {
-        for (int i = 0; i < N; ++i) { this->data[i] &= rhs.data[i]; }
-        return *this;
-    }
+    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&> operator%=(const Vector<T, N>& rhs);
     template <typename U = T>
-    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&>
-    operator&=(T s) {
-        for (int i = 0; i < N; ++i) { this->data[i] &= s; }
-        return *this;
-    }
-
+    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&> operator%=(T s);
     template <typename U = T>
-    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&>
-    operator|=(const Vector<T, N>& rhs) {
-        for (int i = 0; i < N; ++i) { this->data[i] |= rhs.data[i]; }
-        return *this;
-    }
+    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&> operator&=(const Vector<T, N>& rhs);
     template <typename U = T>
-    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&>
-    operator|=(T s) {
-        for (int i = 0; i < N; ++i) { this->data[i] |= s; }
-        return *this;
-    }
-
+    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&> operator&=(T s);
     template <typename U = T>
-    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&>
-    operator^=(const Vector<T, N>& rhs) {
-        for (int i = 0; i < N; ++i) { this->data[i] ^= rhs.data[i]; }
-        return *this;
-    }
+    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&> operator|=(const Vector<T, N>& rhs);
     template <typename U = T>
-    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&>
-    operator^=(T s) {
-        for (int i = 0; i < N; ++i) { this->data[i] ^= s; }
-        return *this;
-    }
-
+    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&> operator|=(T s);
     template <typename U = T>
-    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&>
-    operator<<=(const Vector<T, N>& rhs) {
-        for (int i = 0; i < N; ++i) { this->data[i] <<= rhs.data[i]; }
-        return *this;
-    }
+    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&> operator^=(const Vector<T, N>& rhs);
     template <typename U = T>
-    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&>
-    operator<<=(T s) {
-        for (int i = 0; i < N; ++i) { this->data[i] <<= s; }
-        return *this;
-    }
-
+    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&> operator^=(T s);
     template <typename U = T>
-    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&>
-    operator>>=(const Vector<T, N>& rhs) {
-        for (int i = 0; i < N; ++i) { this->data[i] >>= rhs.data[i]; }
-        return *this;
-    }
+    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&> operator<<=(const Vector<T, N>& rhs);
     template <typename U = T>
-    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&>
-    operator>>=(T s) {
-        for (int i = 0; i < N; ++i) { this->data[i] >>= s; }
-        return *this;
-    }
-
-    // --- 代码块结束 ---
+    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&> operator<<=(T s);
+    template <typename U = T>
+    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&> operator>>=(const Vector<T, N>& rhs);
+    template <typename U = T>
+    std::enable_if_t<std::is_integral_v<U>, Vector<T, N>&> operator>>=(T s);
 };
 
 #define SWIZZLE_2(VTYPE, CTYPE, P1,P2, I1,I2) detail::Swizzle<VTYPE##2, CTYPE, I1,I2> P1##P2
@@ -795,7 +620,7 @@ template <class T, class C>
 T lerp(T a, T b, C c){return T();}
 
 template <class X, class Y>
-auto modf(X x, Y y){return x;}
+auto modf(X x, Y &y){return x;}
 
 template <class T>
 float asfloat(T t){return 0.f;}

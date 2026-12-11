@@ -20,7 +20,7 @@ namespace GVM::Core::Private
     };
 
     /// Solves stable pass dependencies without assigning public graph objects to hardware queues.
-    class PassSchedule final
+    class GVM_CORE_TEST_API PassSchedule final
     {
     public:
         /// Resolves resource hazards and explicit edges, then orders graphics along a legal business topology.

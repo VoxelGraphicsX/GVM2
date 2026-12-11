@@ -1,27 +1,26 @@
 #pragma once
 
 #include "VKCommon.hpp"
-#include "VKPipelineCache.hpp"
 #include "VKDeviceCapabilities.hpp"
-#include "VKDescriptorChurnCounters.hpp"
-#include "VKArgumentResources.hpp"
-#include <GVMRHI/Private/DeviceLostState.hpp>
+#include "VKDiagnostics.hpp"
 #include "VKArguments.hpp"
-#include "VKDescriptorPoolStore.hpp"
-#include "VKDefines.hpp"
-#include "VKPresentManager.hpp"
+#include "VKDescriptorManager.hpp"
+#include "VKSwapchain.hpp"
 #include "VKRenderPassFramebufferCache.hpp"
-#include "VKResourceRegistry.hpp"
 #include "VKResourceStateDB.hpp"
 #include "VKQueueSelection.hpp"
 #include "VKSubmissionTimeline.hpp"
+#include <GVMRHI/Private/BufferCopyMultipleRegionExecutor.hpp>
 #include <GVMRHI/Private/FullscreenTextureExecutor.hpp>
+#include <GVMRHI/Private/ResourceSnapshotTracker.hpp>
 
 #include <GVMRHI/Private/DeviceObjectCache.hpp>
 #include "Private/GVMRHIDefines.hpp"
 
 #include <EASTL/atomic.h>
 #include <EASTL/array.h>
+#include <EASTL/span.h>
+#include <EASTL/unique_ptr.h>
 #include <EASTL/vector.h>
 
 #include <cstdint>
@@ -29,10 +28,28 @@
 
 namespace GVM::RHI::Vulkan
 {
-    class VKDevice final : public DeviceImpl
+    /** Owns the device's VkPipelineCache and its versioned/device-validated serialized representation. */
+    class VKPipelineCache final
     {
     public:
-        VKDevice() = default;
+        void init(vk::Device device, const vk::PhysicalDeviceProperties &properties, eastl::span<const uint8_t> initialData);
+        void destroy();
+        [[nodiscard]] vk::PipelineCache getNativePipelineCache() const;
+        [[nodiscard]] eastl::vector<uint8_t> serialize() const;
+        [[nodiscard]] bool loadedInitialData() const;
+
+    private:
+        vk::Device mDevice = nullptr;
+        vk::PhysicalDeviceProperties mProperties = {};
+        vk::UniquePipelineCache mPipelineCache;
+        bool mLoadedInitialData = false;
+    };
+    class GVM_RHI_TEST_API VKDevice final : public DeviceImpl
+    {
+    public:
+        VKDevice();
+        /// Tears down remaining Vulkan resources idempotently if destroy() was not yet called.
+        ~VKDevice() override;
 
         void init(VKInstance *instance);
 
@@ -55,8 +72,6 @@ namespace GVM::RHI::Vulkan
         DeviceMemoryProperties getMemoryProperties() const override;
         /** Returns the current per-heap budget and usage; reportedByDriver reflects VK_EXT_memory_budget. */
         DeviceMemoryBudget getMemoryBudget() const override;
-        /// Returns the diagnostics overlay configuration captured from the owning Vulkan instance.
-        RuntimeDiagnosticsOverlayConfig getDiagnosticsOverlayConfig() const override;
         /// Returns a snapshot of live Vulkan buffers and textures for runtime diagnostics display.
         DiagnosticsResourceSnapshot getDiagnosticsResourceSnapshot() const override;
         /// Returns the VkPipelineCache contents with the GVM header for the caller to persist.
@@ -83,11 +98,9 @@ namespace GVM::RHI::Vulkan
         [[nodiscard]] VKArgumentResources &getArgumentResources();
         Sampler createSampler(const SamplerDescriptor &descriptor) override;
 
-        void freeBuffer(Buffer buffer) override;
-        void freeTexture(Texture texture) override;
-        void freeSampler(Sampler sampler) override;
         Logger getLogger() const override;
         void destroy() override;
+        [[nodiscard]] bool isDestroyed() const noexcept { return mDestroyed.load(eastl::memory_order_acquire); }
 
         [[nodiscard]] vk::Device getNativeDevice() const;
         /** Names a native Vulkan object for debuggers when VK_EXT_debug_utils is enabled; a no-op otherwise. */
@@ -101,25 +114,18 @@ namespace GVM::RHI::Vulkan
 
         [[nodiscard]] VmaAllocator getAllocator() const;
         [[nodiscard]] VKQueue *getMainQueueImpl() const;
-        /** Returns the registry that owns resource pools, live tracking, and retire draining. */
-        [[nodiscard]] VKResourceRegistry &getResourceRegistry();
-        /// Allows readbacks to release retained storage only while the device pools still exist.
-        [[nodiscard]] eastl::weak_ptr<VKResourceRegistry> getResourceRegistryHandle() const;
+        /** Returns the lightweight live Buffer/Texture tracker for diagnostics snapshots. */
+        [[nodiscard]] Private::ResourceSnapshotTracker &getResourceSnapshotTracker() noexcept;
         /// Returns the device-owned resource history; mutations currently require the canonical queue submission lock.
         [[nodiscard]] VKResourceStateDB &getResourceStateDB();
         /// Returns the device-owned resource history for backend queries.
         [[nodiscard]] const VKResourceStateDB &getResourceStateDB() const;
-        /** Throws std::runtime_error naming apiName when the device has been destroyed. */
-        /** Throws std::runtime_error when the device is destroyed or has no native device. */
+        /** Terminates via GVM_REQUIRE when the device is destroyed or has no native device. */
         void ensureAlive(const char *apiName) const;
-        /** Throws DeviceLostError when the device is lost, or std::runtime_error when destroyed. */
+        /** Terminates via GVM_REQUIRE when the device is destroyed or unusable. */
         void ensureUsable(const char *apiName) const;
-        /** Returns the shared device-lost state reached by queues, swapchains, and readbacks. */
-        [[nodiscard]] DeviceLostState &getLostState();
-        /// Retains failure reporting for submission handles that can outlive the device wrapper.
-        [[nodiscard]] const eastl::shared_ptr<DeviceLostState> &getLostStateHandle() const;
-        /** Returns the recorded device loss; empty while the device is healthy. */
-        eastl::optional<DeviceLostInfo> getLostInfo() const override;
+        /** Returns a process-unique identifier for same-device validation. */
+        [[nodiscard]] uint64_t getDeviceId() const noexcept;
         [[nodiscard]] VKPresentManager &getPresentManager();
         [[nodiscard]] const VKPresentManager &getPresentManager() const;
         /** Returns the shared device-object cache so queues can release unreferenced entries after submit. */
@@ -131,15 +137,16 @@ namespace GVM::RHI::Vulkan
             vk::DescriptorPoolCreateFlags poolFlags,
             vk::DescriptorPool &owningPool);
         void freeDescriptorSet(vk::DescriptorPool pool, vk::DescriptorSet descriptorSet);
+        /** Returns the device-wide empty descriptor set layout used for skipped bind-group slots. */
+        [[nodiscard]] vk::DescriptorSetLayout getEmptyDescriptorSetLayout() const;
         /** Returns the render-pass/framebuffer cache that owns its own lock. */
         [[nodiscard]] VKRenderPassFramebufferCache &getRenderPassFramebufferCache();
         using FramebufferOwner = VKRenderPassFramebufferCache::FramebufferOwner;
         using FramebufferHandle = VKRenderPassFramebufferCache::FramebufferHandle;
 
-        /** Returns the shared descriptor-churn counters drained by the swapchain descriptor-churn CPU probe. */
-        VKDescriptorChurnCounters &getDescriptorChurnCounters();
-
         [[nodiscard]] Private::FullscreenTextureExecutor &getFullscreenTextureExecutor();
+        /** Returns the device-retained pipeline resources for copyBufferToBufferMultipleRegion, initializing lazily. */
+        [[nodiscard]] Private::BufferCopyMultipleRegionResources getOrCreateBufferCopyMultipleRegionResources();
         HostTimeline createHostTimeline() override;
 
     private:
@@ -151,14 +158,17 @@ namespace GVM::RHI::Vulkan
         void createVulkanMemoryAllocator();
         /** Initializes the resource pools and device-side caches. */
         void initResourcePoolsAndCaches();
-        /** Creates the main queue and, when enabled, the diagnostics overlay queue. */
-        void createMainQueueAndOverlay();
+        /** Creates and initializes one optional secondary queue when its queue family selection is valid. */
+        eastl::unique_ptr<VKQueue> createOptionalQueue(
+            const VKQueueSelection &selection,
+            const char *queueName,
+            eastl::vector<VKQueue *> &createdQueues);
+        /** Creates the device queues from the selected physical queue families. */
+        void createDeviceQueues();
         /** Creates the internal fullscreen-texture pipeline used by swapchain presentation. */
         void initFullscreenTextureExecutor();
         /** Emits the device_init_end capability summary log. */
         void logDeviceInitEnd();
-        [[nodiscard]]
-        uint64_t getDescriptorPoolReuseRetiredSubmissionId() const;
 
         VKInstance *mInstance = nullptr;
         eastl::shared_ptr<Internal::LogContext> mLogContext;
@@ -167,27 +177,27 @@ namespace GVM::RHI::Vulkan
         vk::UniqueDevice mDevice;
         VmaAllocator mAllocator = nullptr;
         VKArgumentResources mArgumentResources{*this};
-        VKQueue *mMainQueue = nullptr;
-        VKQueue *mComputeQueue = nullptr;
-        VKQueue *mTransferQueue = nullptr;
+        eastl::unique_ptr<VKQueue> mMainQueue;
+        eastl::unique_ptr<VKQueue> mComputeQueue;
+        eastl::unique_ptr<VKQueue> mTransferQueue;
         eastl::array<VKQueueSelection, MaxDeviceQueues> mQueueSelections{};
         eastl::vector<VKQueue *> mQueues;
         bool mSingleQueueForTesting = false;
-#if GVM_DIAGNOSTICS_OVERLAY_ENABLED
-        Queue mDiagnosticsOverlayQueue = nullptr;
-#endif
         Private::FullscreenTextureExecutor mFullscreenTextureExecutor;
+        mutable std::mutex mBufferCopyResourcesMutex;
+        Private::BufferCopyMultipleRegionResources mBufferCopyResources;
         VKPresentManager mPresentManager;
-        eastl::shared_ptr<VKResourceRegistry> mResourceRegistry = eastl::make_shared<VKResourceRegistry>(*this);
+        std::recursive_mutex mSubmissionMutex;
+        eastl::atomic<bool> mDestroyed{false};
+        Private::ResourceSnapshotTracker mResourceSnapshotTracker;
         VKResourceStateDB mResourceStateDB;
-        eastl::shared_ptr<DeviceLostState> mLostState = eastl::make_shared<DeviceLostState>();
+        uint64_t mDeviceId = 0;
         mutable Mutex mDescriptorPoolMutex;
         VKDescriptorPoolStore mDescriptorPoolStore;
         VKPipelineCache mPipelineCache;
         VKRenderPassFramebufferCache mRenderPassFramebufferCache;
+        vk::UniqueDescriptorSetLayout mEmptyDescriptorSetLayout;
         Private::DeviceObjectCache mObjectCache;
-        RuntimeDiagnosticsOverlayConfig mDiagnosticsOverlayConfig = {};
-        VKDescriptorChurnCounters mDescriptorChurnCounters = {};
         std::mutex mHostTimelinesMutex;
         eastl::vector<eastl::weak_ptr<VKHostTimelineState>> mHostTimelines;
     };

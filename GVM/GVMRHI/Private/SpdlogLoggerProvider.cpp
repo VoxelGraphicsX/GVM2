@@ -1,4 +1,5 @@
 #include "LoggingCore.hpp"
+#include <GVMRHI/GVMAssert.hpp>
 
 #include <spdlog/logger.h>
 #include <spdlog/sinks/base_sink.h>
@@ -8,7 +9,6 @@
 #include <cstdio>
 #include <filesystem>
 #include <mutex>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,15 +29,12 @@ namespace GVM::RHI::Internal
         {
         public:
             DurableFileSink(std::string filePath, bool append, bool forceFsync)
-                : mFilePath(std::move(filePath)),
-                  mForceFsync(forceFsync),
-                  mBuffer(kLogFileBufferSize, '\0')
+                : mFilePath(std::move(filePath))
+                , mForceFsync(forceFsync)
+                , mBuffer(kLogFileBufferSize, '\0')
             {
                 mFile = std::fopen(mFilePath.c_str(), append ? "ab" : "wb");
-                if (mFile == nullptr)
-                {
-                    throw std::runtime_error("Failed to open the configured log file.");
-                }
+                GVM_REQUIRE(mFile != nullptr, "Failed to open the configured log file.");
                 std::setvbuf(mFile, mBuffer.data(), _IOFBF, mBuffer.size());
             }
 
@@ -58,14 +55,10 @@ namespace GVM::RHI::Internal
                 {
                     return;
                 }
-
                 spdlog::memory_buf_t formatted;
                 this->formatter_->format(msg, formatted);
-                const size_t bytesWritten = std::fwrite(formatted.data(), sizeof(char), formatted.size(), mFile);
-                if (bytesWritten != formatted.size())
-                {
-                    throw std::runtime_error("Failed to write the full log message to disk.");
-                }
+                const size_t written = std::fwrite(formatted.data(), sizeof(char), formatted.size(), mFile);
+                GVM_REQUIRE(written == formatted.size(), "Failed to write the full log message to disk.");
             }
 
             void flush_() override
@@ -74,18 +67,15 @@ namespace GVM::RHI::Internal
                 {
                     return;
                 }
-
                 std::fflush(mFile);
-                if (!mForceFsync)
+                if (mForceFsync)
                 {
-                    return;
-                }
-
 #if defined(_WIN32)
-                _commit(_fileno(mFile));
+                    _commit(_fileno(mFile));
 #else
-                fsync(fileno(mFile));
+                    fsync(fileno(mFile));
 #endif
+                }
             }
 
         private:
@@ -95,93 +85,45 @@ namespace GVM::RHI::Internal
             std::vector<char> mBuffer;
         };
 
-        [[nodiscard]]
-        const LoggerOption *findOption(const eastl::vector<LoggerOption> &options, eastl::string_view key)
+        /** Finds a typed logger option by key, returning nullptr if absent or failing fast on type mismatch. */
+        const LoggerOption *findTypedOption(const eastl::vector<LoggerOption> &options, eastl::string_view key, LoggerOptionValueType expected)
         {
             for (const LoggerOption &option : options)
             {
                 if (option.key == key)
                 {
+                    GVM_REQUIRE(option.value.type == expected, "Logger option type mismatch.");
                     return &option;
                 }
             }
             return nullptr;
         }
 
-        [[nodiscard]]
         bool readBoolOption(const eastl::vector<LoggerOption> &options, eastl::string_view key, bool defaultValue)
         {
-            if (const LoggerOption *option = findOption(options, key))
-            {
-                if (option->value.type != LoggerOptionValueType::Bool)
-                {
-                    throw std::runtime_error("Logger option type mismatch: expected Bool.");
-                }
-                return option->value.boolValue != False;
-            }
-            return defaultValue;
+            const LoggerOption *opt = findTypedOption(options, key, LoggerOptionValueType::Bool);
+            return opt != nullptr ? (opt->value.boolValue != False) : defaultValue;
         }
 
-        [[nodiscard]]
         eastl::string readStringOption(const eastl::vector<LoggerOption> &options, eastl::string_view key, eastl::string defaultValue)
         {
-            if (const LoggerOption *option = findOption(options, key))
-            {
-                if (option->value.type != LoggerOptionValueType::String)
-                {
-                    throw std::runtime_error("Logger option type mismatch: expected String.");
-                }
-                return option->value.stringValue;
-            }
-            return defaultValue;
+            const LoggerOption *opt = findTypedOption(options, key, LoggerOptionValueType::String);
+            return opt != nullptr ? opt->value.stringValue : defaultValue;
         }
 
-        [[nodiscard]]
         const char *toBackendName(GraphicsBackend backend)
         {
-            switch (backend)
-            {
-            case GraphicsBackend::Vulkan:
-                return "vulkan";
-            case GraphicsBackend::Metal:
-                return "metal";
-            default:
-                return "unknown";
-            }
+            return backend == GraphicsBackend::Vulkan ? "vulkan" : (backend == GraphicsBackend::Metal ? "metal" : "unknown");
         }
 
-        [[nodiscard]]
         spdlog::level::level_enum toSpdlogLevel(LogLevel level)
         {
-            switch (level)
-            {
-            case LogLevel::Trace:
-                return spdlog::level::trace;
-            case LogLevel::Debug:
-                return spdlog::level::debug;
-            case LogLevel::Info:
-                return spdlog::level::info;
-            case LogLevel::Warn:
-                return spdlog::level::warn;
-            case LogLevel::Error:
-                return spdlog::level::err;
-            case LogLevel::Off:
-            default:
-                return spdlog::level::off;
-            }
-        }
-
-        [[nodiscard]]
-        const char *toChannelName(LogChannel channel)
-        {
-            switch (channel)
-            {
-            case LogChannel::CpuProbe:
-                return "cpu-probe";
-            case LogChannel::General:
-            default:
-                return "log";
-            }
+            constexpr spdlog::level::level_enum kMap[] = {
+                spdlog::level::trace, spdlog::level::debug, spdlog::level::info,
+                spdlog::level::warn, spdlog::level::err, spdlog::level::off,
+            };
+            const uint32_t idx = static_cast<uint32_t>(level);
+            return idx < 6u ? kMap[idx] : spdlog::level::off;
         }
 
         class SpdlogLoggerSink final : public ILogSink
@@ -194,37 +136,33 @@ namespace GVM::RHI::Internal
 
             void log(const LogRecord &record) override
             {
-                if (!mLogger)
-                {
-                    return;
-                }
-
                 const auto level = toSpdlogLevel(record.level);
-                if (!mLogger->should_log(level))
+                if (!mLogger || !mLogger->should_log(level))
                 {
                     return;
                 }
-
+                const bool hasCat = !record.category.empty();
                 if (record.channel == LogChannel::General)
                 {
-                    if (record.category.empty())
-                    {
-                        mLogger->log(level, "{}", record.message.c_str());
-                    }
-                    else
+                    if (hasCat)
                     {
                         mLogger->log(level, "[{}] {}", record.category.c_str(), record.message.c_str());
                     }
+                    else
+                    {
+                        mLogger->log(level, "{}", record.message.c_str());
+                    }
                     return;
                 }
-
-                if (record.category.empty())
+                const char *ch = record.channel == LogChannel::CpuProbe ? "cpu-probe" : "log";
+                if (hasCat)
                 {
-                    mLogger->log(level, "[{}] {}", toChannelName(record.channel), record.message.c_str());
-                    return;
+                    mLogger->log(level, "[{}] [{}] {}", ch, record.category.c_str(), record.message.c_str());
                 }
-
-                mLogger->log(level, "[{}] [{}] {}", toChannelName(record.channel), record.category.c_str(), record.message.c_str());
+                else
+                {
+                    mLogger->log(level, "[{}] {}", ch, record.message.c_str());
+                }
             }
 
             void flush() override
@@ -247,24 +185,13 @@ namespace GVM::RHI::Internal
                 return "spdlog";
             }
 
-            eastl::shared_ptr<ILogSink> create(
-                const LoggerCreateInfo &createInfo,
-                const eastl::vector<LoggerOption> &options) override
+            eastl::shared_ptr<ILogSink> create(const LoggerCreateInfo &createInfo, const eastl::vector<LoggerOption> &options) override
             {
-                eastl::string sinks = readStringOption(options, "sinks", "console");
-                const bool enableConsole = sinks.find("console") != eastl::string::npos;
-                const bool enableFile = sinks.find("file") != eastl::string::npos;
-                const bool append = readBoolOption(options, "append", true);
-                const bool createParentDirectories = readBoolOption(options, "create_parent_directories", true);
-                const bool forceFsync = readBoolOption(options, "force_fsync", false);
-                const bool colorConsole = readBoolOption(options, "color_console", true);
-                eastl::string outputDirectory = readStringOption(options, "output_directory", ".");
-                eastl::string fileName = readStringOption(options, "file_name", eastl::string("gvm_") + toBackendName(createInfo.backend) + "_backend.log");
-
+                const eastl::string sinks = readStringOption(options, "sinks", "console");
                 std::vector<spdlog::sink_ptr> resolvedSinks;
-                if (enableConsole)
+                if (sinks.find("console") != eastl::string::npos)
                 {
-                    if (colorConsole)
+                    if (readBoolOption(options, "color_console", true))
                     {
                         resolvedSinks.push_back(std::make_shared<spdlog::sinks::stdout_color_sink_mt>());
                     }
@@ -273,31 +200,24 @@ namespace GVM::RHI::Internal
                         resolvedSinks.push_back(std::make_shared<spdlog::sinks::stdout_sink_mt>());
                     }
                 }
-
-                if (enableFile)
+                if (sinks.find("file") != eastl::string::npos)
                 {
-                    std::filesystem::path outputPath = std::filesystem::path(outputDirectory.c_str()) / fileName.c_str();
-                    if (createParentDirectories)
+                    const eastl::string dir = readStringOption(options, "output_directory", ".");
+                    const eastl::string file = readStringOption(options, "file_name", eastl::string("gvm_") + toBackendName(createInfo.backend) + "_backend.log");
+                    const std::filesystem::path outputPath = std::filesystem::path(dir.c_str()) / file.c_str();
+                    if (readBoolOption(options, "create_parent_directories", true) && !outputPath.parent_path().empty())
                     {
-                        const std::filesystem::path parentPath = outputPath.parent_path();
-                        if (!parentPath.empty())
-                        {
-                            std::filesystem::create_directories(parentPath);
-                        }
+                        std::error_code ec;
+                        std::filesystem::create_directories(outputPath.parent_path(), ec);
+                        GVM_REQUIRE(!ec, "The spdlog logger provider failed to create log output directories.");
                     }
-                    resolvedSinks.push_back(std::make_shared<DurableFileSink>(outputPath.string(), append, forceFsync));
+                    resolvedSinks.push_back(std::make_shared<DurableFileSink>(
+                        outputPath.string(), readBoolOption(options, "append", true), readBoolOption(options, "force_fsync", false)));
                 }
+                GVM_REQUIRE(!resolvedSinks.empty(), "The spdlog logger provider requires at least one sink.");
 
-                if (resolvedSinks.empty())
-                {
-                    throw std::runtime_error("The spdlog logger provider requires at least one sink.");
-                }
-
-                const std::string loggerName = std::string("gvm.") + toBackendName(createInfo.backend);
                 auto logger = std::make_shared<spdlog::logger>(
-                    loggerName,
-                    resolvedSinks.begin(),
-                    resolvedSinks.end());
+                    std::string("gvm.") + toBackendName(createInfo.backend), resolvedSinks.begin(), resolvedSinks.end());
                 logger->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%P:%t] [%n] [%^%l%$] %v");
                 logger->set_level(toSpdlogLevel(createInfo.level));
                 logger->flush_on(toSpdlogLevel(createInfo.flushLevel));

@@ -10,7 +10,7 @@
 #include "clang/AST/TemplateBase.h"
 
 #include <initializer_list>
-#include <stdexcept>
+#include <optional>
 #include <vector>
 
 namespace UGLC::CodeGen::CPP
@@ -22,31 +22,10 @@ namespace UGLC::CodeGen::CPP
         constexpr size_t PixelLocalLoadPolicyIndex = 3;
         constexpr size_t PixelLocalStorePolicyIndex = 4;
 
-        enum class PixelLocalAccessPolicy
-        {
-            ReadOnly,
-            WriteOnly,
-            ReadWrite
-        };
-
-        enum class PixelLocalStoragePolicy
-        {
-            Transient,
-            Persistent
-        };
-
-        enum class PixelLocalLoadPolicy
-        {
-            DontCare,
-            Clear,
-            Load
-        };
-
-        enum class PixelLocalStorePolicy
-        {
-            Discard,
-            Store
-        };
+        enum class PixelLocalAccessPolicy { ReadOnly, WriteOnly, ReadWrite };
+        enum class PixelLocalStoragePolicy { Transient, Persistent };
+        enum class PixelLocalLoadPolicy { DontCare, Clear, Load };
+        enum class PixelLocalStorePolicy { Discard, Store };
 
         template <typename Policy>
         struct PixelLocalEnumPolicyCase
@@ -56,7 +35,7 @@ namespace UGLC::CodeGen::CPP
         };
 
         template <typename Policy>
-        Policy resolvePixelLocalEnumPolicy(
+        std::optional<Policy> resolvePixelLocalEnumPolicy(
             BaseASTVisitor &visitor,
             const clang::FieldDecl *fieldDecl,
             size_t policyIndex,
@@ -67,127 +46,80 @@ namespace UGLC::CodeGen::CPP
             const std::vector<clang::TemplateArgument> templateArgs = visitor.getTemplateArgumentsFromType(fieldDecl->getType());
             if (templateArgs.size() <= policyIndex)
             {
-                visitor.throwCodegenError(fieldDecl, "Pixel-local attachment field \"" + fieldDecl->getNameAsString() + "\" is missing its " + std::string(policyName) + " policy.");
+                visitor.reportError(fieldDecl, "Pixel-local attachment field \"" + fieldDecl->getNameAsString() + "\" is missing its " + std::string(policyName) + " policy.");
+                return std::nullopt;
             }
-
-            const clang::TemplateArgument &policyArgument = templateArgs.at(policyIndex);
+            const clang::TemplateArgument &policyArgument = templateArgs[policyIndex];
             if (policyArgument.getKind() != clang::TemplateArgument::Integral)
             {
-                visitor.throwCodegenError(fieldDecl, "Pixel-local attachment field \"" + fieldDecl->getNameAsString() + "\" must use a " + std::string(expectedEnumName) + " enum value for its " + std::string(policyName) + " policy.");
+                visitor.reportError(fieldDecl, "Pixel-local attachment field \"" + fieldDecl->getNameAsString() + "\" must use a " + std::string(expectedEnumName) + " enum value for its " + std::string(policyName) + " policy.");
+                return std::nullopt;
             }
-
             const clang::QualType policyType = visitor.getUnqualifiedType(policyArgument.getIntegralType());
             const auto *enumType = policyType->getAs<clang::EnumType>();
             const clang::EnumDecl *enumDecl = enumType == nullptr ? nullptr : enumType->getDecl()->getCanonicalDecl();
             const std::string actualEnumName = enumDecl == nullptr ? visitor.generateTypeCanonicalName(policyType) : enumDecl->getQualifiedNameAsString();
             if (enumDecl == nullptr || actualEnumName != expectedEnumName)
             {
-                visitor.throwCodegenError(fieldDecl, "Pixel-local attachment field \"" + fieldDecl->getNameAsString() + "\" uses " + std::string(policyName) + " policy enum type \"" + actualEnumName + "\", expected \"" + std::string(expectedEnumName) + "\".");
+                visitor.reportError(fieldDecl, "Pixel-local attachment field \"" + fieldDecl->getNameAsString() + "\" uses " + std::string(policyName) + " policy enum type \"" + actualEnumName + "\", expected \"" + std::string(expectedEnumName) + "\".");
+                return std::nullopt;
             }
-
             const int64_t policyValue = policyArgument.getAsIntegral().getExtValue();
-            for (const PixelLocalEnumPolicyCase<Policy> &policyCase : cases)
+            for (const auto &policyCase : cases)
             {
                 for (const clang::EnumConstantDecl *enumerator : enumDecl->enumerators())
                 {
-                    if (enumerator->getNameAsString() == policyCase.enumeratorName &&
-                        enumerator->getInitVal().getExtValue() == policyValue)
+                    if (enumerator->getNameAsString() == policyCase.enumeratorName && enumerator->getInitVal().getExtValue() == policyValue)
                     {
                         return policyCase.policy;
                     }
                 }
             }
-
-            visitor.throwCodegenError(fieldDecl, "Pixel-local attachment field \"" + fieldDecl->getNameAsString() + "\" uses unsupported " + std::string(policyName) + " policy value \"" + std::to_string(policyValue) + "\".");
-            throw std::logic_error("unreachable PixelLocal enum policy diagnostic path");
+            visitor.reportError(fieldDecl, "Pixel-local attachment field \"" + fieldDecl->getNameAsString() + "\" uses unsupported " + std::string(policyName) + " policy value \"" + std::to_string(policyValue) + "\".");
+            return std::nullopt;
         }
 
-        PixelLocalAccessPolicy resolvePixelLocalAccessPolicy(BaseASTVisitor &visitor, const clang::FieldDecl *fieldDecl)
+        std::optional<PixelLocalAccessPolicy> resolvePixelLocalAccessPolicy(BaseASTVisitor &visitor, const clang::FieldDecl *fieldDecl)
         {
             return resolvePixelLocalEnumPolicy<PixelLocalAccessPolicy>(
-                visitor,
-                fieldDecl,
-                PixelLocalAccessPolicyIndex,
-                "PixelLocalAccess",
-                "UGL::PixelLocalAccess",
-                {
-                    {"ReadOnly", PixelLocalAccessPolicy::ReadOnly},
-                    {"WriteOnly", PixelLocalAccessPolicy::WriteOnly},
-                    {"ReadWrite", PixelLocalAccessPolicy::ReadWrite},
-                });
+                visitor, fieldDecl, PixelLocalAccessPolicyIndex, "PixelLocalAccess", "UGL::PixelLocalAccess",
+                {{"ReadOnly", PixelLocalAccessPolicy::ReadOnly}, {"WriteOnly", PixelLocalAccessPolicy::WriteOnly}, {"ReadWrite", PixelLocalAccessPolicy::ReadWrite}});
         }
 
-        PixelLocalStoragePolicy resolvePixelLocalStoragePolicy(BaseASTVisitor &visitor, const clang::FieldDecl *fieldDecl)
+        std::optional<PixelLocalStoragePolicy> resolvePixelLocalStoragePolicy(BaseASTVisitor &visitor, const clang::FieldDecl *fieldDecl)
         {
             return resolvePixelLocalEnumPolicy<PixelLocalStoragePolicy>(
-                visitor,
-                fieldDecl,
-                PixelLocalStoragePolicyIndex,
-                "PixelLocalStorage",
-                "UGL::PixelLocalStorage",
-                {
-                    {"Transient", PixelLocalStoragePolicy::Transient},
-                    {"Persistent", PixelLocalStoragePolicy::Persistent},
-                });
+                visitor, fieldDecl, PixelLocalStoragePolicyIndex, "PixelLocalStorage", "UGL::PixelLocalStorage",
+                {{"Transient", PixelLocalStoragePolicy::Transient}, {"Persistent", PixelLocalStoragePolicy::Persistent}});
         }
 
-        PixelLocalLoadPolicy resolvePixelLocalLoadPolicy(BaseASTVisitor &visitor, const clang::FieldDecl *fieldDecl)
+        std::optional<PixelLocalLoadPolicy> resolvePixelLocalLoadPolicy(BaseASTVisitor &visitor, const clang::FieldDecl *fieldDecl)
         {
             return resolvePixelLocalEnumPolicy<PixelLocalLoadPolicy>(
-                visitor,
-                fieldDecl,
-                PixelLocalLoadPolicyIndex,
-                "PixelLocalLoad",
-                "UGL::PixelLocalLoad",
-                {
-                    {"DontCare", PixelLocalLoadPolicy::DontCare},
-                    {"Clear", PixelLocalLoadPolicy::Clear},
-                    {"Load", PixelLocalLoadPolicy::Load},
-                });
+                visitor, fieldDecl, PixelLocalLoadPolicyIndex, "PixelLocalLoad", "UGL::PixelLocalLoad",
+                {{"DontCare", PixelLocalLoadPolicy::DontCare}, {"Clear", PixelLocalLoadPolicy::Clear}, {"Load", PixelLocalLoadPolicy::Load}});
         }
 
-        PixelLocalStorePolicy resolvePixelLocalStorePolicy(BaseASTVisitor &visitor, const clang::FieldDecl *fieldDecl)
+        std::optional<PixelLocalStorePolicy> resolvePixelLocalStorePolicy(BaseASTVisitor &visitor, const clang::FieldDecl *fieldDecl)
         {
             return resolvePixelLocalEnumPolicy<PixelLocalStorePolicy>(
-                visitor,
-                fieldDecl,
-                PixelLocalStorePolicyIndex,
-                "PixelLocalStore",
-                "UGL::PixelLocalStore",
-                {
-                    {"Discard", PixelLocalStorePolicy::Discard},
-                    {"Store", PixelLocalStorePolicy::Store},
-                });
+                visitor, fieldDecl, PixelLocalStorePolicyIndex, "PixelLocalStore", "UGL::PixelLocalStore",
+                {{"Discard", PixelLocalStorePolicy::Discard}, {"Store", PixelLocalStorePolicy::Store}});
         }
 
-        void validatePixelLocalReadPolicyOrThrow(BaseASTVisitor &visitor, const clang::FieldDecl *fieldDecl)
+        void validatePixelLocalStoragePolicy(BaseASTVisitor &visitor, const clang::FieldDecl *fieldDecl)
         {
-            if (resolvePixelLocalAccessPolicy(visitor, fieldDecl) == PixelLocalAccessPolicy::WriteOnly)
-            {
-                visitor.throwCodegenError(fieldDecl, "Pixel-local attachment field \"" + fieldDecl->getNameAsString() + "\" is declared PixelLocalAccess::WriteOnly but is read by a pixel-local entry.");
-            }
-        }
-
-        void validatePixelLocalWritePolicyOrThrow(BaseASTVisitor &visitor, const clang::FieldDecl *fieldDecl)
-        {
-            if (resolvePixelLocalAccessPolicy(visitor, fieldDecl) == PixelLocalAccessPolicy::ReadOnly)
-            {
-                visitor.throwCodegenError(fieldDecl, "Pixel-local attachment field \"" + fieldDecl->getNameAsString() + "\" is declared PixelLocalAccess::ReadOnly but is written by a pixel-local entry.");
-            }
-        }
-
-        void validatePixelLocalStoragePolicyOrThrow(BaseASTVisitor &visitor, const clang::FieldDecl *fieldDecl)
-        {
-            if (resolvePixelLocalStoragePolicy(visitor, fieldDecl) != PixelLocalStoragePolicy::Transient)
+            const auto storage = resolvePixelLocalStoragePolicy(visitor, fieldDecl);
+            if (!storage.has_value() || *storage != PixelLocalStoragePolicy::Transient)
             {
                 return;
             }
-
-            const PixelLocalLoadPolicy loadPolicy = resolvePixelLocalLoadPolicy(visitor, fieldDecl);
-            const PixelLocalStorePolicy storePolicy = resolvePixelLocalStorePolicy(visitor, fieldDecl);
-            if (loadPolicy == PixelLocalLoadPolicy::Load || storePolicy == PixelLocalStorePolicy::Store)
+            const auto load = resolvePixelLocalLoadPolicy(visitor, fieldDecl);
+            const auto store = resolvePixelLocalStorePolicy(visitor, fieldDecl);
+            if ((load.has_value() && *load == PixelLocalLoadPolicy::Load) ||
+                (store.has_value() && *store == PixelLocalStorePolicy::Store))
             {
-                visitor.throwCodegenError(fieldDecl, "Pixel-local attachment field \"" + fieldDecl->getNameAsString() + "\" is declared PixelLocalStorage::Transient but requests persistent load/store semantics. Use PixelLocalLoad::Clear or DontCare with PixelLocalStore::Discard, or declare PixelLocalStorage::Persistent and back it with a persistent texture.");
+                visitor.reportError(fieldDecl, "Pixel-local attachment field \"" + fieldDecl->getNameAsString() + "\" is declared PixelLocalStorage::Transient but requests persistent load/store semantics. Use PixelLocalLoad::Clear or DontCare with PixelLocalStore::Discard, or declare PixelLocalStorage::Persistent and back it with a persistent texture.");
             }
         }
 
@@ -195,7 +127,7 @@ namespace UGLC::CodeGen::CPP
         {
             if (colorIndex >= 64u)
             {
-                visitor.throwCodegenError(field, "Pixel-local render target uses more than 64 color attachments; the current RHI attachment access mask supports up to 64 color slots.");
+                visitor.reportError(field, "Pixel-local render target uses more than 64 color attachments; the current RHI attachment access mask supports up to 64 color slots.");
             }
         }
 
@@ -204,25 +136,9 @@ namespace UGLC::CodeGen::CPP
             return lhs != nullptr && rhs != nullptr && lhs->getCanonicalDecl() == rhs->getCanonicalDecl();
         }
 
-        bool hasPixelLocalReadWriteOverlap(const PixelLocalAttachmentAccessMask &access)
-        {
-            return (access.colorReadMask & access.colorWriteMask) != 0u;
-        }
-
-        void mergePixelLocalAttachmentAccessMask(PixelLocalAttachmentAccessMask &destination, const PixelLocalAttachmentAccessMask &source)
-        {
-            destination.colorReadMask |= source.colorReadMask;
-            destination.colorWriteMask |= source.colorWriteMask;
-            destination.depthWrite = destination.depthWrite || source.depthWrite;
-        }
-
         bool isUGLFunctionCall(const clang::CallExpr *callExpr, const std::string &qualifiedName)
         {
-            if (callExpr == nullptr)
-            {
-                return false;
-            }
-            const clang::FunctionDecl *callee = callExpr->getDirectCallee();
+            const clang::FunctionDecl *callee = callExpr != nullptr ? callExpr->getDirectCallee() : nullptr;
             return callee != nullptr && callee->getQualifiedNameAsString() == qualifiedName;
         }
     } // namespace
@@ -237,31 +153,24 @@ namespace UGLC::CodeGen::CPP
 
         bool VisitVarDecl(clang::VarDecl *decl)
         {
-            mAnalysis.validateAttachmentValueObjectVarOrThrow(decl);
-            return true;
+            mAnalysis.validateAttachmentValueObjectVar(decl);
+            return !mVisitor.hasError();
         }
 
         bool VisitCXXMemberCallExpr(clang::CXXMemberCallExpr *expr)
         {
             const clang::CXXMethodDecl *method = expr == nullptr ? nullptr : expr->getMethodDecl();
-            if (method == nullptr || method->getNameAsString() != "read")
+            if (method == nullptr || method->getNameAsString() != "read" ||
+                mVisitor.getClassCanonicalName(method->getParent(), nullptr) != mUGLPixelLocalColorAttachmentName)
             {
                 return true;
             }
-
-            const std::string baseRecordName = mVisitor.getClassCanonicalName(method->getParent(), nullptr);
-            if (baseRecordName != mUGLPixelLocalColorAttachmentName)
-            {
-                return true;
-            }
-
             if (isSameFunctionDecl(mCurrentFunction, mAllowedPixelFunction) &&
                 PixelLocalInputPlan::isDirectPixelLocalInputFieldRead(mVisitor, mCurrentFunction, expr))
             {
                 return true;
             }
-
-            mVisitor.throwCodegenError(
+            mVisitor.reportError(
                 expr,
                 "PixelLocalColorAttachment::read() must be called directly on a PixelLocalColorAttachment field of a [[PixelLocalInput]] framebuffer parameter in IPixelLocalRenderClass::pixel(...).");
             return false;
@@ -285,12 +194,9 @@ namespace UGLC::CodeGen::CPP
         {
             return false;
         }
-
         for (const clang::FieldDecl *field : recordDecl->fields())
         {
-            const clang::CXXRecordDecl *fieldRecord = field->getType()->getAsCXXRecordDecl();
-            const std::string fieldTypeName = mVisitor.getClassCanonicalName(fieldRecord, nullptr);
-            if (fieldTypeName == mUGLPixelLocalColorAttachmentName || fieldTypeName == mUGLPixelLocalDepthAttachmentName)
+            if (isPixelLocalAttachmentType(field->getType()))
             {
                 return true;
             }
@@ -305,14 +211,13 @@ namespace UGLC::CodeGen::CPP
         return typeName == mUGLPixelLocalColorAttachmentName || typeName == mUGLPixelLocalDepthAttachmentName;
     }
 
-    void CPPPixelLocalAnalysis::validateAttachmentValueObjectVarOrThrow(const clang::VarDecl *decl) const
+    void CPPPixelLocalAnalysis::validateAttachmentValueObjectVar(const clang::VarDecl *decl) const
     {
         if (decl == nullptr || !decl->isLocalVarDecl() || !decl->hasInit() || !isPixelLocalAttachmentType(decl->getType()))
         {
             return;
         }
-
-        mVisitor.throwCodegenError(
+        mVisitor.reportError(
             decl,
             "Pixel-local attachment local variable \"" + decl->getNameAsString() + "\" has type \"" + mVisitor.generateTypeCanonicalName(decl->getType()) + "\". PixelLocalColorAttachment/PixelLocalDepthAttachment value copy or move construction is treated as deleted; call read() directly on the [[PixelLocalInput]] framebuffer field instead.");
     }
@@ -321,11 +226,15 @@ namespace UGLC::CodeGen::CPP
     {
         for (const clang::CXXMethodDecl *method : decl->methods())
         {
+            if (mVisitor.hasError())
+            {
+                return;
+            }
             if (PixelLocalInputPlan::functionHasPixelLocalInputParameter(mVisitor, method) && !isSameFunctionDecl(method, allowedPixelFunction))
             {
-                mVisitor.throwCodegenError(method, "[[PixelLocalInput]] parameters are only valid on IPixelLocalRenderClass::pixel(...).");
+                mVisitor.reportError(method, "[[PixelLocalInput]] parameters are only valid on IPixelLocalRenderClass::pixel(...).");
+                return;
             }
-
             if (method->hasBody())
             {
                 PixelLocalReadCallValidator readValidator(*this, mVisitor, method, allowedPixelFunction);
@@ -336,17 +245,24 @@ namespace UGLC::CodeGen::CPP
 
     void CPPPixelLocalAnalysis::accumulateReadAccess(const clang::FunctionDecl *shaderFunc, PixelLocalAttachmentAccessMask &access) const
     {
-        if (shaderFunc == nullptr)
+        if (shaderFunc == nullptr || mVisitor.hasError())
         {
             return;
         }
-
-        for (const PixelLocalInputPlan::ParameterPlan &parameterPlan : PixelLocalInputPlan::collectFunctionPlan(mVisitor, shaderFunc).parameters)
+        for (const auto &parameterPlan : PixelLocalInputPlan::collectFunctionPlan(mVisitor, shaderFunc).parameters)
         {
-            for (const PixelLocalInputPlan::AttachmentPlan &attachment : parameterPlan.attachments)
+            if (mVisitor.hasError()) { return; }
+            for (const auto &attachment : parameterPlan.attachments)
             {
                 validatePixelLocalColorAttachmentIndex(mVisitor, attachment.fieldDecl, attachment.colorAttachmentIndex);
-                validatePixelLocalReadPolicyOrThrow(mVisitor, attachment.fieldDecl);
+                if (mVisitor.hasError()) { return; }
+                const auto accessPolicy = resolvePixelLocalAccessPolicy(mVisitor, attachment.fieldDecl);
+                if (!accessPolicy.has_value()) { return; }
+                if (*accessPolicy == PixelLocalAccessPolicy::WriteOnly)
+                {
+                    mVisitor.reportError(attachment.fieldDecl, "Pixel-local attachment field \"" + attachment.fieldDecl->getNameAsString() + "\" is declared PixelLocalAccess::WriteOnly but is read by a pixel-local entry.");
+                    return;
+                }
                 access.colorReadMask |= (uint64_t{1u} << attachment.colorAttachmentIndex);
             }
         }
@@ -358,110 +274,102 @@ namespace UGLC::CodeGen::CPP
         bool isPixelOnlyOperation,
         PixelLocalAttachmentAccessMask &access) const
     {
-        if (renderTargetRecord == nullptr)
+        if (renderTargetRecord == nullptr || mVisitor.hasError())
         {
             return;
         }
+        const auto checkWritePolicy = [&](const clang::FieldDecl *field) {
+            const auto accessPolicy = resolvePixelLocalAccessPolicy(mVisitor, field);
+            if (accessPolicy.has_value() && *accessPolicy == PixelLocalAccessPolicy::ReadOnly)
+            {
+                mVisitor.reportError(field, "Pixel-local attachment field \"" + field->getNameAsString() + "\" is declared PixelLocalAccess::ReadOnly but is written by a pixel-local entry.");
+            }
+        };
 
         uint32_t colorIndex = 0u;
         for (const clang::FieldDecl *field : renderTargetRecord->fields())
         {
-            const clang::CXXRecordDecl *fieldRecord = field->getType()->getAsCXXRecordDecl();
-            const std::string fieldTypeName = mVisitor.getClassCanonicalName(fieldRecord, nullptr);
+            if (mVisitor.hasError()) { return; }
+            const std::string fieldTypeName = mVisitor.getClassCanonicalName(field->getType()->getAsCXXRecordDecl(), nullptr);
+            const bool writesField = writeAnalysis.conservativeAllWrites || writeAnalysis.fields.contains(field->getNameAsString());
             if (fieldTypeName == mUGLColorAttachmentName || fieldTypeName == mUGLPixelLocalColorAttachmentName)
             {
                 validatePixelLocalColorAttachmentIndex(mVisitor, field, colorIndex);
-                const bool writesField = writeAnalysis.conservativeAllWrites || writeAnalysis.fields.contains(field->getNameAsString());
+                if (mVisitor.hasError()) { return; }
                 if (fieldTypeName == mUGLPixelLocalColorAttachmentName && writesField)
                 {
-                    validatePixelLocalWritePolicyOrThrow(mVisitor, field);
+                    checkWritePolicy(field);
+                    if (mVisitor.hasError()) { return; }
                 }
                 if (writesField)
                 {
                     access.colorWriteMask |= (uint64_t{1u} << colorIndex);
                 }
                 ++colorIndex;
-                continue;
             }
-
-            if (fieldTypeName == mUGLDepthAttachmentName || fieldTypeName == mUGLPixelLocalDepthAttachmentName)
+            else if (fieldTypeName == mUGLDepthAttachmentName || fieldTypeName == mUGLPixelLocalDepthAttachmentName)
             {
-                const bool writesDepth = writeAnalysis.conservativeAllWrites || writeAnalysis.fields.contains(field->getNameAsString());
                 if (isPixelOnlyOperation)
                 {
-                    if (writesDepth)
+                    if (writesField)
                     {
-                        const bool isPixelLocalDepthAttachment = fieldTypeName == mUGLPixelLocalDepthAttachmentName;
-                        mVisitor.throwCodegenError(
+                        mVisitor.reportError(
                             field,
-                            "IPixelLocalRenderClass::pixel() cannot write " + std::string(isPixelLocalDepthAttachment ? "PixelLocalDepthAttachment" : "depth attachment") + " field \"" + field->getNameAsString() + "\". Write native depth from IRenderClass::fragment(), or store depth needed by later pixel-local passes in a PixelLocalColorAttachment field.");
+                            "IPixelLocalRenderClass::pixel() cannot write " + std::string(fieldTypeName == mUGLPixelLocalDepthAttachmentName ? "PixelLocalDepthAttachment" : "depth attachment") + " field \"" + field->getNameAsString() + "\". Write native depth from IRenderClass::fragment(), or store depth needed by later pixel-local passes in a PixelLocalColorAttachment field.");
+                        return;
                     }
                     access.depthWrite = false;
-                    continue;
                 }
-                if (writesDepth && fieldTypeName == mUGLPixelLocalDepthAttachmentName)
+                else
                 {
-                    validatePixelLocalWritePolicyOrThrow(mVisitor, field);
+                    if (writesField && fieldTypeName == mUGLPixelLocalDepthAttachmentName)
+                    {
+                        checkWritePolicy(field);
+                    }
+                    access.depthWrite = writesField;
                 }
-                access.depthWrite = writesDepth;
             }
         }
     }
 
-    void CPPPixelLocalAnalysis::validateEntryAccessOrThrow(
+    void CPPPixelLocalAnalysis::validateEntryAccess(
         const clang::FunctionDecl *shaderFunc,
         const PixelLocalAttachmentAccessMask &access,
         const PixelLocalFieldAnalysis::RenderTargetWriteFieldAnalysis &writeAnalysis) const
     {
-        const bool hasReadWriteOverlap = (access.colorReadMask & access.colorWriteMask) != 0u;
-        if (!hasReadWriteOverlap)
+        if (mVisitor.hasError() || (access.colorReadMask & access.colorWriteMask) == 0u)
         {
             return;
         }
-
-        if (writeAnalysis.conservativeAllWrites)
-        {
-            mVisitor.throwCodegenError(
-                shaderFunc,
-                "Pixel-local entry reads color attachments and returns a framebuffer write pattern UGLC cannot analyze precisely. Assign the returned framebuffer fields directly, or split the dependency with nextPixelLocalPass().");
-        }
-        else
-        {
-            mVisitor.throwCodegenError(
-                shaderFunc,
-                "Pixel-local entry reads and writes the same color attachment in one phase. Use nextPixelLocalPass() to read values produced by an earlier pixel-local task.");
-        }
+        mVisitor.reportError(
+            shaderFunc,
+            writeAnalysis.conservativeAllWrites
+                ? "Pixel-local entry reads color attachments and returns a framebuffer write pattern UGLC cannot analyze precisely. Assign the returned framebuffer fields directly, or split the dependency with nextPixelLocalPass()."
+                : "Pixel-local entry reads and writes the same color attachment in one phase. Use nextPixelLocalPass() to read values produced by an earlier pixel-local task.");
     }
 
     std::optional<PixelLocalAttachmentAccessMask> CPPPixelLocalAnalysis::resolveRenderClassAccess(const clang::CXXRecordDecl *renderClassDecl) const
     {
-        if (renderClassDecl == nullptr)
+        if (renderClassDecl == nullptr || mVisitor.hasError())
         {
             return std::nullopt;
         }
-
         const bool isPixelLocalRenderClass = mVisitor.checkDerivedClassByName(renderClassDecl, mUGLPixelLocalRenderClassBaseName);
-        const bool isOrdinaryRenderClass = mVisitor.checkDerivedClassByName(renderClassDecl, mUGLRenderClassBaseName);
-        if (!isPixelLocalRenderClass && !isOrdinaryRenderClass)
+        if (!isPixelLocalRenderClass && !mVisitor.checkDerivedClassByName(renderClassDecl, mUGLRenderClassBaseName))
         {
             return std::nullopt;
         }
 
         const auto *vertexMethod = mVisitor.getMethodFromClass(renderClassDecl, mUGLVertexShaderFunctionName, mVisitor.makeVertexShaderMethodLookupOptions());
         const auto *pixelMethod = mVisitor.getMethodFromClass(renderClassDecl, mUGLPixelShaderFunctionName, mVisitor.makeFragmentShaderMethodLookupOptions(std::nullopt));
-        const clang::FunctionDecl *entryMethod = mVisitor.getMethodFromClass(
-            renderClassDecl,
-            mUGLFragmentShaderFunctionName,
-            mVisitor.makeFragmentShaderMethodLookupOptions(vertexMethod != nullptr ? std::optional<clang::QualType>(vertexMethod->getReturnType()) : std::nullopt));
-        if (isPixelLocalRenderClass)
-        {
-            entryMethod = pixelMethod;
-        }
-        if (entryMethod == nullptr)
+        const clang::FunctionDecl *entryMethod = isPixelLocalRenderClass
+            ? pixelMethod
+            : mVisitor.getMethodFromClass(renderClassDecl, mUGLFragmentShaderFunctionName,
+                mVisitor.makeFragmentShaderMethodLookupOptions(vertexMethod != nullptr ? std::optional<clang::QualType>(vertexMethod->getReturnType()) : std::nullopt));
+        if (entryMethod == nullptr || mVisitor.hasError())
         {
             return std::nullopt;
         }
-
         const auto *renderTargetRecord = PixelLocalFieldAnalysis::getSelfOrPointeeCXXRecordDecl(entryMethod->getReturnType());
         if (renderTargetRecord == nullptr)
         {
@@ -469,18 +377,21 @@ namespace UGLC::CodeGen::CPP
         }
 
         PixelLocalAttachmentAccessMask access = {};
-        const bool isPixelOnlyOperation = isPixelLocalRenderClass && pixelMethod != nullptr && entryMethod == pixelMethod;
-        const PixelLocalFieldAnalysis::RenderTargetWriteFieldAnalysis writeAnalysis = PixelLocalFieldAnalysis::collectRenderTargetWriteFieldAnalysis(entryMethod, renderTargetRecord);
+        const auto writeAnalysis = PixelLocalFieldAnalysis::collectRenderTargetWriteFieldAnalysis(entryMethod, renderTargetRecord);
         if (isPixelLocalRenderClass)
         {
             accumulateReadAccess(entryMethod, access);
         }
-        accumulateWriteAccess(renderTargetRecord, writeAnalysis, isPixelOnlyOperation, access);
+        accumulateWriteAccess(renderTargetRecord, writeAnalysis, isPixelLocalRenderClass && pixelMethod != nullptr && entryMethod == pixelMethod, access);
         return access;
     }
 
-    void CPPPixelLocalAnalysis::validatePassExpressionOrThrow(const clang::Expr *expr) const
+    void CPPPixelLocalAnalysis::validatePassExpression(const clang::Expr *expr) const
     {
+        if (mVisitor.hasError())
+        {
+            return;
+        }
         const auto *callExpr = llvm::dyn_cast_or_null<clang::CallExpr>(PixelLocalFieldAnalysis::stripTransparentExprWrappers(expr));
         if (!isUGLFunctionCall(callExpr, "UGL::pixelLocalPass"))
         {
@@ -491,8 +402,8 @@ namespace UGLC::CodeGen::CPP
         bool phaseHasTask = false;
         for (const clang::Expr *arg : callExpr->arguments())
         {
-            const auto *argCall = llvm::dyn_cast_or_null<clang::CallExpr>(PixelLocalFieldAnalysis::stripTransparentExprWrappers(arg));
-            if (isUGLFunctionCall(argCall, "UGL::nextPixelLocalPass"))
+            const auto *stripped = PixelLocalFieldAnalysis::stripTransparentExprWrappers(arg);
+            if (isUGLFunctionCall(llvm::dyn_cast_or_null<clang::CallExpr>(stripped), "UGL::nextPixelLocalPass"))
             {
                 if (phaseHasTask)
                 {
@@ -501,77 +412,81 @@ namespace UGLC::CodeGen::CPP
                 }
                 continue;
             }
-
-            const auto *operatorCall = llvm::dyn_cast_or_null<clang::CXXOperatorCallExpr>(PixelLocalFieldAnalysis::stripTransparentExprWrappers(arg));
-            if (operatorCall == nullptr || operatorCall->getOperator() != clang::OO_Call || operatorCall->getNumArgs() == 0)
+            const clang::Expr *renderClassObject = nullptr;
+            if (const auto *operatorCall = llvm::dyn_cast_or_null<clang::CXXOperatorCallExpr>(stripped);
+                operatorCall != nullptr && operatorCall->getOperator() == clang::OO_Call && operatorCall->getNumArgs() > 0)
             {
-                continue;
+                renderClassObject = PixelLocalFieldAnalysis::stripTransparentExprWrappers(operatorCall->getArg(0));
             }
-
-            const clang::Expr *renderClassObject = PixelLocalFieldAnalysis::stripTransparentExprWrappers(operatorCall->getArg(0));
+            else if (const auto *memberCall = llvm::dyn_cast_or_null<clang::CXXMemberCallExpr>(stripped);
+                     memberCall != nullptr && memberCall->getMethodDecl() != nullptr &&
+                     memberCall->getMethodDecl()->getNameAsString() == "draw")
+            {
+                renderClassObject = PixelLocalFieldAnalysis::stripTransparentExprWrappers(memberCall->getImplicitObjectArgument());
+            }
             if (renderClassObject == nullptr)
             {
                 continue;
             }
-
             const auto templateArgs = mVisitor.getTemplateArgumentsFromType(renderClassObject->getType());
             if (templateArgs.empty() || templateArgs.front().getKind() != clang::TemplateArgument::Type)
             {
                 continue;
             }
-
-            const clang::CXXRecordDecl *renderClassDecl = templateArgs.front().getAsType()->getAsCXXRecordDecl();
-            std::optional<PixelLocalAttachmentAccessMask> taskAccess = resolveRenderClassAccess(renderClassDecl);
+            const auto taskAccess = resolveRenderClassAccess(templateArgs.front().getAsType()->getAsCXXRecordDecl());
+            if (mVisitor.hasError())
+            {
+                return;
+            }
             if (!taskAccess.has_value())
             {
                 continue;
             }
-
-            if (hasPixelLocalReadWriteOverlap(*taskAccess))
-            {
-                mVisitor.throwCodegenError(
-                    arg,
-                    "Pixel-local renderPass phase reads and writes the same color attachment across tasks. Insert nextPixelLocalPass() between the writer task and the reader task.");
-            }
-
-            mergePixelLocalAttachmentAccessMask(phaseAccess, *taskAccess);
+            phaseAccess.colorReadMask |= taskAccess->colorReadMask;
+            phaseAccess.colorWriteMask |= taskAccess->colorWriteMask;
+            phaseAccess.depthWrite = phaseAccess.depthWrite || taskAccess->depthWrite;
             phaseHasTask = true;
-            if (hasPixelLocalReadWriteOverlap(phaseAccess))
+            if ((taskAccess->colorReadMask & taskAccess->colorWriteMask) != 0u ||
+                (phaseAccess.colorReadMask & phaseAccess.colorWriteMask) != 0u)
             {
-                mVisitor.throwCodegenError(
+                mVisitor.reportError(
                     arg,
                     "Pixel-local renderPass phase reads and writes the same color attachment across tasks. Insert nextPixelLocalPass() between the writer task and the reader task.");
+                return;
             }
         }
     }
 
     std::string CPPPixelLocalAnalysis::resolveLoadOp(const clang::FieldDecl *fieldDecl) const
     {
-        validatePixelLocalStoragePolicyOrThrow(mVisitor, fieldDecl);
-        switch (resolvePixelLocalLoadPolicy(mVisitor, fieldDecl))
+        validatePixelLocalStoragePolicy(mVisitor, fieldDecl);
+        const auto policy = resolvePixelLocalLoadPolicy(mVisitor, fieldDecl);
+        if (!policy.has_value())
         {
-        case PixelLocalLoadPolicy::Clear:
-            return "GVM::RHI::LoadOp::Clear";
-        case PixelLocalLoadPolicy::Load:
-            return "GVM::RHI::LoadOp::Load";
-        case PixelLocalLoadPolicy::DontCare:
             return "GVM::RHI::LoadOp::Undefined";
         }
-
-        throw std::logic_error("unreachable PixelLocalLoad policy");
+        switch (*policy)
+        {
+        case PixelLocalLoadPolicy::Clear: return "GVM::RHI::LoadOp::Clear";
+        case PixelLocalLoadPolicy::Load: return "GVM::RHI::LoadOp::Load";
+        case PixelLocalLoadPolicy::DontCare: return "GVM::RHI::LoadOp::Undefined";
+        }
+        return "GVM::RHI::LoadOp::Undefined";
     }
 
     std::string CPPPixelLocalAnalysis::resolveStoreOp(const clang::FieldDecl *fieldDecl) const
     {
-        validatePixelLocalStoragePolicyOrThrow(mVisitor, fieldDecl);
-        switch (resolvePixelLocalStorePolicy(mVisitor, fieldDecl))
+        validatePixelLocalStoragePolicy(mVisitor, fieldDecl);
+        const auto policy = resolvePixelLocalStorePolicy(mVisitor, fieldDecl);
+        if (!policy.has_value())
         {
-        case PixelLocalStorePolicy::Store:
-            return "GVM::RHI::StoreOp::Store";
-        case PixelLocalStorePolicy::Discard:
             return "GVM::RHI::StoreOp::Discard";
         }
-
-        throw std::logic_error("unreachable PixelLocalStore policy");
+        switch (*policy)
+        {
+        case PixelLocalStorePolicy::Store: return "GVM::RHI::StoreOp::Store";
+        case PixelLocalStorePolicy::Discard: return "GVM::RHI::StoreOp::Discard";
+        }
+        return "GVM::RHI::StoreOp::Discard";
     }
 } // namespace UGLC::CodeGen::CPP

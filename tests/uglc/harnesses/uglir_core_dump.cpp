@@ -1,7 +1,5 @@
 #include <CodeGen/UGLIR/UGLIRDump.hpp>
 
-#include <nlohmann/json.hpp>
-
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -104,7 +102,6 @@ int main()
         FunctionParameter{
             .name = "dispatchThreadID",
             .type = "uint3",
-            .semantic = "DispatchThreadID",
             .semanticKind = BuiltinSemanticKind::DispatchThreadID,
             .sourceLocation = parameterLocation,
         },
@@ -172,46 +169,7 @@ int main()
         throw std::runtime_error("UGLIR text dump is not deterministic across repeated calls.");
     }
 
-    const std::string firstJson = dumpModuleAsJson(module);
-    const std::string secondJson = dumpModuleAsJson(module);
-    if (firstJson != secondJson)
-    {
-        throw std::runtime_error("UGLIR JSON dump is not deterministic across repeated calls.");
-    }
-
-    const auto parsedJson = nlohmann::ordered_json::parse(firstJson);
-    if (parsedJson.at("schemaVersion") != 1 ||
-        parsedJson.at("name") != "Phase1ComputeModule" ||
-        parsedJson.at("sourceLocation").at("line") != 15 ||
-        parsedJson.at("types").at(2).at("kind") != "vector" ||
-        parsedJson.at("types").at(2).at("scalarKind") != "uint" ||
-        parsedJson.at("functions").at(0).at("entryKind") != "compute" ||
-        parsedJson.at("functions").at(0).at("parameters").at(0).at("semantic") != "DispatchThreadID" ||
-        parsedJson.at("functions").at(0).at("parameters").at(0).at("semanticKind") != "DispatchThreadID" ||
-        parsedJson.at("functions").at(0).at("parameters").at(0).at("semanticIndex") != 0 ||
-        parsedJson.at("functions").at(0).at("parameters").at(0).at("passingMode") != "value" ||
-        parsedJson.at("functions").at(0).at("body").at(0).at("expressions").at(0).at("kind") != "store" ||
-        parsedJson.at("functions").at(0).at("body").at(0).at("expressions").at(0).at("intrinsicKind") != "none" ||
-        parsedJson.at("functions").at(0).at("body").at(0).at("expressions").at(0).at("constructKind") != "none" ||
-        !parsedJson.at("functions").at(0).at("body").at(0).at("expressions").at(0).at("constructComponents").empty() ||
-        parsedJson.at("types").at(2).at("resourceKind") != "unknown" ||
-        parsedJson.at("types").at(2).at("textureDimension") != "none" ||
-        parsedJson.at("types").at(2).at("textureFormat") != "unknown" ||
-        parsedJson.at("types").at(2).at("isMultisampled") != false ||
-        parsedJson.at("reflection").at("entryKind") != "compute" ||
-        !parsedJson.at("reflection").at("stageInputs").empty() ||
-        !parsedJson.at("reflection").at("stageOutputs").empty() ||
-        parsedJson.at("reflection").at("resources").at(0).at("textureDimension") != "none" ||
-        parsedJson.at("reflection").at("resources").at(0).at("textureFormat") != "unknown" ||
-        parsedJson.at("reflection").at("resources").at(0).at("resourceIndex") != 0 ||
-        parsedJson.at("reflection").at("resources").at(0).at("resourceRole") != "none" ||
-        parsedJson.at("reflection").at("resources").at(0).at("kind") != "storage_buffer")
-    {
-        throw std::runtime_error("UGLIR JSON dump lost required source, type, function, statement, expression, or reflection fields.");
-    }
-
     std::cout << "uglir_text_dump_ok\n";
-    std::cout << "uglir_json_dump_ok\n";
     std::cout << "uglir_dump_determinism_ok\n";
     return 0;
 }

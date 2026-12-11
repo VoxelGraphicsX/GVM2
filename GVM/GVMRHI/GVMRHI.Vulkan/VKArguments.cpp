@@ -1,168 +1,180 @@
 #include "VKArguments.hpp"
+#include "VKBindingUtils.hpp"
 #include "VKBuffer.hpp"
 #include "VKDevice.hpp"
-#include "VKQueue.hpp"
 #include "VKEnumUtils.hpp"
-#include "VKPipelineLayout.hpp"
-#include "VKTextureView.hpp"
-#include "VKSampler.hpp"
+#include "VKBindGroup.hpp"
+#include "VKQueue.hpp"
+#include "VKTexture.hpp"
 #include <GVMRHI/Private/ArgumentValidation.hpp>
 #include <GVMRHI/Private/GEnumUtils.hpp>
 #include <EASTL/algorithm.h>
+#include <EASTL/make_intrusive.h>
 #include <cstring>
 
 namespace GVM::RHI::Vulkan
 {
+    namespace
+    {
+        /** Resolves and validates a live Vulkan buffer belonging to device for BDA argument encoding. */
+        VKBuffer *resolveLiveVulkanBuffer(VKDevice &device, const BufferRange &range)
+        {
+            VKBuffer *buffer = static_cast<VKBuffer *>(range.buffer.get());
+            GVM_REQUIRE(buffer != nullptr && !buffer->isDestroyed() && &buffer->getDevice() == &device,
+                "Args require a live buffer allocation from the same device.");
+            GVM_REQUIRE(buffer->getDeviceAddress() != 0u,
+                "Args buffer usage does not match the declared resource type.");
+            return buffer;
+        }
+
+        /** Resolves and validates a live Vulkan texture view belonging to device against field's binding contract. */
+        VKTextureView *resolveLiveVulkanTextureView(
+            VKDevice &device, const ArgumentResourceLayout &field, const ArgumentResource &entry)
+        {
+            const auto *viewHandle = eastl::get_if<TextureView>(&entry);
+            VKTextureView *view = (viewHandle != nullptr && !viewHandle->isNull()) ? static_cast<VKTextureView *>(viewHandle->get()) : nullptr;
+            GVM_REQUIRE(view == nullptr || view->isDestroyed() || &view->getDevice() == &device,
+                "Args require a texture view from the same device.");
+            VKTexture *parent = view != nullptr ? view->getTexture() : nullptr;
+            const bool viewLive = view != nullptr && view->getNativeImageView() && !view->isDestroyed() && parent != nullptr && !parent->isDestroyed();
+            Private::validateArgumentTextureView(
+                field.entry, entry, viewLive,
+                view != nullptr ? view->getDescriptor().dimension : TextureViewDimension::Undefined,
+                parent != nullptr ? parent->getUsage() : TextureUsageFlags(0),
+                view != nullptr ? view->getFormat() : TextureFormat::Undefined);
+            return view;
+        }
+
+        /** Translates a storage-texture access mode into Vulkan synchronization2 access flags. */
+        vk::AccessFlags2 translateTextureAccessFlags(StorageTextureAccess access)
+        {
+            if (access == StorageTextureAccess::WriteOnly)
+            {
+                return vk::AccessFlagBits2::eShaderWrite;
+            }
+            if (access == StorageTextureAccess::ReadWrite)
+            {
+                return vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+            }
+            return vk::AccessFlagBits2::eShaderRead;
+        }
+    } // namespace
+
     void VKArguments::init(VKDevice &device, const ArgumentsDescriptor &descriptor)
     {
-        auto *layout = dynamic_cast<VKPipelineLayout *>(descriptor.layout.get());
-        if (layout == nullptr || &layout->getDevice() != &device)
-        {
-            throw std::invalid_argument("Vulkan Args require a pipeline layout from the same device.");
-        }
+        auto *layout = static_cast<VKPipelineLayout *>(descriptor.layout.get());
+        GVM_REQUIRE(layout != nullptr && &layout->getDevice() == &device,
+            "Vulkan Args require a pipeline layout from the same device.");
         const auto &abi = layout->getDescriptor().arguments;
         Private::validateArgumentSnapshotShape(abi, descriptor);
         mDevice = &device;
         mPool = device.getArgumentResources().getPagePool();
+        const size_t totalBindings = descriptor.buffers.size() + descriptor.resources.size();
         const uint64_t reserved = sizeof(VKArguments) + descriptor.values.size() +
             descriptor.buffers.size() * sizeof(VKTaskDependencyResolver::BufferRangeSyncRequest) +
-            descriptor.resources.size() * (sizeof(VKTaskDependencyResolver::TextureSubresourceSyncRequest) + sizeof(VKSampler *));
+            descriptor.resources.size() * sizeof(VKTaskDependencyResolver::TextureSubresourceSyncRequest) +
+            totalBindings * sizeof(eastl::intrusive_ptr<RefCountedObject>);
         mPool->addSnapshotBytes(reserved);
         mReserved = reserved;
         mLayout = descriptor.layout;
         mBytes.assign(descriptor.values.begin(), descriptor.values.end());
         mBufferUses.reserve(descriptor.buffers.size());
         mTextureUses.reserve(descriptor.resources.size());
-        mSamplers.reserve(descriptor.resources.size());
-        for (size_t index = 0; index < descriptor.buffers.size(); ++index)
+        mObjects.reserve(totalBindings);
+        captureBuffers(device, abi, descriptor.buffers);
+        if (!descriptor.resources.empty())
         {
-            const auto &range = descriptor.buffers[index];
-            auto *buffer = range.buffer.isNull() ? nullptr : dynamic_cast<VKBuffer *>(range.buffer.get());
-            if (buffer == nullptr || &buffer->getDevice() != &device || buffer->isDestroyed())
-            {
-                throw std::invalid_argument("Args require a live buffer allocation from the same device.");
-            }
+            captureResources(device, *layout->getArgumentTable(), abi, descriptor.resources);
+        }
+    }
+
+    void VKArguments::captureBuffers(VKDevice &device, const ArgumentLayoutDescriptor &abi, eastl::span<const BufferRange> buffers)
+    {
+        for (size_t index = 0; index < buffers.size(); ++index)
+        {
+            const auto &range = buffers[index];
+            VKBuffer *buffer = resolveLiveVulkanBuffer(device, range);
             const auto &field = abi.buffers[index];
-            if (buffer->getDeviceAddress() == 0)
-            {
-                throw std::invalid_argument("Args buffer usage does not match the declared resource type.");
-            }
             const auto length = Private::validateArgumentBufferRange(field, buffer->getUsage(), buffer->getStorageSize(), range);
             const uint64_t address = buffer->getDeviceAddress() + range.offset;
             std::memcpy(mBytes.data() + field.addressOffset, &address, sizeof(address));
             std::memcpy(mBytes.data() + field.lengthOffset, &length, sizeof(length));
             if (field.visibility != 0)
             {
-                captureBufferUse({buffer, range.offset, length,
-                    translateShaderStagesToPipelineStages(field.visibility),
-                    field.type == BufferBindingType::Storage ?
-                        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite : vk::AccessFlagBits2::eShaderRead});
+                const vk::AccessFlags2 access = field.type == BufferBindingType::Storage
+                    ? (vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite)
+                    : vk::AccessFlagBits2::eShaderRead;
+                captureBufferUse({buffer, range.offset, length, translateShaderStagesToPipelineStages(field.visibility), access}, range.buffer.get());
             }
         }
-        constexpr vk::PipelineStageFlags2 renderStages =
-            vk::PipelineStageFlagBits2::eVertexShader |
-            vk::PipelineStageFlagBits2::eTessellationControlShader |
-            vk::PipelineStageFlagBits2::eTessellationEvaluationShader |
-            vk::PipelineStageFlagBits2::eGeometryShader |
-            vk::PipelineStageFlagBits2::eFragmentShader;
-        for (size_t index = 0; index < descriptor.resources.size(); ++index)
-        {
-            const auto &field = abi.resources[index];
-            const auto &entry = descriptor.resources[index];
-            auto &table = *layout->getArgumentTable();
-            uint64_t handle = 0;
-            if (field.entry.sampler.type != SamplerBindingType::Undefined)
-            {
-                const auto *samplerHandle = eastl::get_if<Sampler>(&entry);
-                auto *sampler = samplerHandle == nullptr || samplerHandle->isNull() ?
-                    nullptr : dynamic_cast<VKSampler *>(samplerHandle->get());
-                if (sampler != nullptr && &sampler->getDevice() != &device)
-                {
-                    throw std::invalid_argument("Args require a sampler from the same device.");
-                }
-                Private::validateArgumentSampler(field.entry, entry,
-                    sampler != nullptr && sampler->getNativeSampler() && !sampler->isDestroyRequested(),
-                    sampler != nullptr && sampler->getDescriptor().compare != CompareFunction::Undefined);
-                handle = sampler->getArgumentSlots().get(table, field.entry.binding, {sampler->getNativeSampler(), {}, vk::ImageLayout::eUndefined});
-                if (field.entry.visibility != 0)
-                {
-                    if (eastl::find(mSamplers.begin(), mSamplers.end(), sampler) == mSamplers.end())
-                    {
-                        mSamplers.push_back(sampler);
-                        sampler->retainReference();
-                    }
-                }
-            }
-            else
-            {
-                const auto *viewHandle = eastl::get_if<TextureView>(&entry);
-                auto *view = viewHandle == nullptr || viewHandle->isNull() ?
-                    nullptr : dynamic_cast<VKTextureView *>(viewHandle->get());
-                if (view != nullptr && &view->getDevice() != &device)
-                {
-                    throw std::invalid_argument("Args require a texture view from the same device.");
-                }
-                Private::validateArgumentTextureView(field.entry, entry,
-                    view != nullptr && view->getNativeImageView() && !view->isDestroyRequested() && !view->getTexture()->isDestroyRequested(),
-                    view != nullptr ? view->getDescriptor().dimension : TextureViewDimension::Undefined,
-                    view != nullptr ? view->getTexture()->getUsage() : TextureUsageFlags(0),
-                    view != nullptr ? view->getFormat() : TextureFormat::Undefined);
-                const StorageTextureAccess access = field.entry.storageTexture.access;
-                const bool storage = access != StorageTextureAccess::Undefined;
-                const auto imageLayout = storage ? vk::ImageLayout::eGeneral : vk::ImageLayout::eShaderReadOnlyOptimal;
-                handle = view->getArgumentSlots().get(table, field.entry.binding, {{}, view->getNativeImageView(), imageLayout});
-                if (field.entry.visibility != 0)
-                {
-                    auto existing = eastl::find_if(mTextureUses.begin(), mTextureUses.end(), [view, imageLayout](const auto &use)
-                    {
-                        return use.view == view && use.layout == imageLayout;
-                    });
-                    const auto stages = translateShaderStagesToPipelineStages(field.entry.visibility);
-                    vk::AccessFlags2 accesses = vk::AccessFlagBits2::eShaderRead;
-                    if (access == StorageTextureAccess::WriteOnly)
-                    {
-                        accesses = vk::AccessFlagBits2::eShaderWrite;
-                    }
-                    else if (access == StorageTextureAccess::ReadWrite)
-                    {
-                        accesses |= vk::AccessFlagBits2::eShaderWrite;
-                    }
-                    if (existing != mTextureUses.end())
-                    {
-                        existing->stages |= stages;
-                        existing->accesses |= accesses;
-                        const auto index = static_cast<size_t>(existing - mTextureUses.begin());
-                        mTextureUseAccesses[index] = static_cast<StorageTextureAccess>(
-                            static_cast<uint32_t>(mTextureUseAccesses[index]) | static_cast<uint32_t>(access));
-                    }
-                    else
-                    {
-                        mTextureUses.push_back({view, imageLayout, stages, accesses});
-                        mTextureUseAccesses.push_back(access);
-                        view->retainReference();
-                    }
-                }
-            }
-            std::memcpy(mBytes.data() + field.offset, &handle, sizeof(handle));
-        }
-        for (size_t useIndex = 0u; useIndex < mTextureUses.size(); ++useIndex)
-        {
-            const auto &use = mTextureUses[useIndex];
-            const Private::PassTextureUse passUse = Private::makePassTextureUse(
-                *use.view->getTexture(), use.view->getDescriptor(), mTextureUseAccesses[useIndex]);
-            if ((use.stages & renderStages) != vk::PipelineStageFlags2{})
-            {
-                mRenderTextureUses.push_back(passUse);
-            }
-            if ((use.stages & vk::PipelineStageFlagBits2::eComputeShader) != vk::PipelineStageFlags2{})
-            {
-                mComputeTextureUses.push_back(passUse);
-            }
-        }
-
     }
 
-    void VKArguments::captureBufferUse(VKTaskDependencyResolver::BufferRangeSyncRequest use)
+    uint64_t VKArguments::captureSamplerResource(
+        VKDevice &device, VKArgumentTable &table, const ArgumentResourceLayout &field, const ArgumentResource &entry)
+    {
+        const auto *samplerHandle = eastl::get_if<Sampler>(&entry);
+        VKSampler *sampler = (samplerHandle != nullptr && !samplerHandle->isNull()) ? static_cast<VKSampler *>(samplerHandle->get()) : nullptr;
+        GVM_REQUIRE(sampler == nullptr || sampler->isDestroyed() || &sampler->getDevice() == &device,
+            "Args require a sampler from the same device.");
+        Private::validateArgumentSampler(
+            field.entry, entry,
+            sampler != nullptr && sampler->getNativeSampler() && !sampler->isDestroyed(),
+            sampler != nullptr && sampler->getDescriptor().compare != CompareFunction::Undefined);
+        const uint64_t handle = sampler->getArgumentSlots().get(table, field.entry.binding, {sampler->getNativeSampler(), {}, vk::ImageLayout::eUndefined});
+        if (field.entry.visibility != 0)
+        {
+            keepObject(sampler);
+        }
+        return handle;
+    }
+
+    uint64_t VKArguments::captureTextureResource(
+        VKDevice &device, VKArgumentTable &table, const ArgumentResourceLayout &field, const ArgumentResource &entry)
+    {
+        VKTextureView *view = resolveLiveVulkanTextureView(device, field, entry);
+        const StorageTextureAccess access = field.entry.storageTexture.access;
+        const vk::ImageLayout imageLayout = access != StorageTextureAccess::Undefined
+            ? vk::ImageLayout::eGeneral
+            : vk::ImageLayout::eShaderReadOnlyOptimal;
+        const uint64_t handle = view->getArgumentSlots().get(table, field.entry.binding, {{}, view->getNativeImageView(), imageLayout});
+        if (field.entry.visibility != 0)
+        {
+            recordTextureUse(view, access, imageLayout, field.entry.visibility);
+        }
+        return handle;
+    }
+
+    void VKArguments::recordTextureUse(
+        VKTextureView *view, StorageTextureAccess access, vk::ImageLayout imageLayout, ShaderStageFlags visibility)
+    {
+        const VKTaskDependencyResolver::TextureSubresourceSyncRequest incoming = {
+            view, imageLayout, translateShaderStagesToPipelineStages(visibility), translateTextureAccessFlags(access)};
+        for (size_t index = 0u; index < mTextureUses.size(); ++index)
+        {
+            if (mTextureUses[index].view == view && mTextureUses[index].layout == imageLayout)
+            {
+                mergeTextureSyncRequest(mTextureUses[index], incoming);
+                return;
+            }
+        }
+        mTextureUses.push_back(incoming);
+        keepObject(view);
+    }
+
+    void VKArguments::captureResources(
+        VKDevice &device, VKArgumentTable &table, const ArgumentLayoutDescriptor &abi, eastl::span<const ArgumentResource> resources)
+    {
+        for (size_t index = 0; index < resources.size(); ++index)
+        {
+            const auto &field = abi.resources[index];
+            const uint64_t handle = field.entry.sampler.type != SamplerBindingType::Undefined
+                ? captureSamplerResource(device, table, field, resources[index])
+                : captureTextureResource(device, table, field, resources[index]);
+            std::memcpy(mBytes.data() + field.offset, &handle, sizeof(handle));
+        }
+    }
+
+    void VKArguments::captureBufferUse(VKTaskDependencyResolver::BufferRangeSyncRequest use, BufferImpl *bufferHandle)
     {
         const auto position = eastl::find_if(mBufferUses.begin(), mBufferUses.end(), [buffer = use.buffer](const auto &existing)
         {
@@ -172,40 +184,52 @@ namespace GVM::RHI::Vulkan
         mBufferUses.insert(position, use);
         if (firstUse)
         {
-            use.buffer->retainReference();
+            keepObject(bufferHandle);
         }
+    }
+
+    void VKArguments::keepObject(RefCountedObject *object)
+    {
+        if (object == nullptr)
+        {
+            return;
+        }
+        for (const auto &existing : mObjects)
+        {
+            if (existing.get() == object)
+            {
+                return;
+            }
+        }
+        mObjects.emplace_back(object);
     }
 
     VKArguments::~VKArguments()
     {
-        // Each contiguous buffer group owns one native allocation reference.
-        VKBuffer *previousBuffer = nullptr;
-        for (const auto &use : mBufferUses)
-        {
-            if (use.buffer != previousBuffer)
-            {
-                previousBuffer = use.buffer;
-                use.buffer->releaseReference();
-            }
-        }
-        for (const auto &use : mTextureUses)
-        {
-            use.view->releaseReference();
-        }
-        for (auto *sampler : mSamplers)
-        {
-            sampler->releaseReference();
-        }
+        mObjects.clear();
         if (mReserved != 0)
         {
             mPool->removeSnapshotBytes(mReserved);
         }
     }
 
+    VKDevice &VKArguments::getDevice() const { return *mDevice; }
+    const PipelineLayout &VKArguments::getLayout() const { return mLayout; }
+    eastl::span<const uint8_t> VKArguments::getBytes() const { return mBytes; }
+    eastl::span<const VKTaskDependencyResolver::TextureSubresourceSyncRequest> VKArguments::getTextureUses() const { return mTextureUses; }
+    eastl::span<const VKTaskDependencyResolver::BufferRangeSyncRequest> VKArguments::getBufferUses() const { return mBufferUses; }
+
     vk::DescriptorSet VKArguments::getResourceTable() const
     {
         const auto *table = static_cast<const VKPipelineLayout *>(mLayout.get())->getArgumentTable();
         return table != nullptr ? table->getSet() : vk::DescriptorSet{};
+    }
+
+    VKArgumentPagePool::VKArgumentPagePool(VKDevice &device) : mDevice(device) {}
+
+    VKArgumentPagePool::~VKArgumentPagePool()
+    {
+        destroyFreePages();
     }
 
     VKArgumentPage VKArgumentPagePool::createPage(uint64_t size)
@@ -218,19 +242,16 @@ namespace GVM::RHI::Vulkan
         const auto families = mDevice.queueFamilyIndices();
         if (families.size() > 1)
         {
-            // Private argument pages may be recycled on another family after their submission retires.
             bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
             bufferInfo.queueFamilyIndexCount = static_cast<uint32_t>(families.size());
             bufferInfo.pQueueFamilyIndices = families.data();
         }
-        VmaAllocationCreateInfo allocationInfo{};
+        VmaAllocationCreateInfo allocationInfo = {};
         allocationInfo.usage = VMA_MEMORY_USAGE_AUTO;
         allocationInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-        VmaAllocationInfo allocation{};
-        if (vmaCreateBuffer(mDevice.getAllocator(), &bufferInfo, &allocationInfo, &page.buffer, &page.allocation, &allocation) != VK_SUCCESS)
-        {
-            throw std::runtime_error("Vulkan argument page allocation failed.");
-        }
+        VmaAllocationInfo allocation = {};
+        GVM_REQUIRE(vmaCreateBuffer(mDevice.getAllocator(), &bufferInfo, &allocationInfo, &page.buffer, &page.allocation, &allocation) == VK_SUCCESS,
+            "Vulkan argument page allocation failed.");
         page.data = allocation.pMappedData;
         page.address = mDevice.getNativeDevice().getBufferAddress(vk::BufferDeviceAddressInfo{vk::Buffer(page.buffer)});
         VkMemoryPropertyFlags properties = 0;
@@ -260,7 +281,9 @@ namespace GVM::RHI::Vulkan
         return false;
     }
 
-    VKArgumentStorage::VKArgumentStorage(VKDevice &device) : mDevice(device), mPool(device.getArgumentResources().getPagePool()) {}
+    VKArgumentStorage::VKArgumentStorage(VKDevice &device)
+        : mDevice(device), mPool(device.getArgumentResources().getPagePool()) {}
+
     VKArgumentStorage::~VKArgumentStorage() { complete(); }
 
     VKArgumentAllocation VKArgumentStorage::allocate(Arguments arguments)
@@ -272,25 +295,20 @@ namespace GVM::RHI::Vulkan
             mArguments.push_back(eastl::move(arguments));
             return {0, snapshot};
         }
-        uint64_t offset = (mCursor + 255u) & ~uint64_t(255u);
+        constexpr uint64_t kAlignMask = Private::kArgumentPageOffsetAlignmentBytes - 1u;
+        uint64_t offset = (mCursor + kAlignMask) & ~kAlignMask;
         if (mPages.empty() || offset > mPages.back().size || bytes.size() > mPages.back().size - offset)
         {
-            VKArgumentPage page = mPool->acquire(bytes.size());
-            try { mPages.push_back(page); }
-            catch (...)
-            {
-                mPool->release(eastl::span<VKArgumentPage>(&page, 1), false);
-                throw;
-            }
+            mPages.reserve(mPages.size() + 1u);
+            const VKArgumentPage page = mPool->acquire(bytes.size());
+            mPages.push_back(page);
             mReserved += page.size;
             offset = 0;
         }
         const auto &page = mPages.back();
         std::memcpy(static_cast<uint8_t *>(page.data) + offset, bytes.data(), bytes.size());
-        if (!page.coherent && vmaFlushAllocation(mDevice.getAllocator(), page.allocation, offset, bytes.size()) != VK_SUCCESS)
-        {
-            throw std::runtime_error("Vulkan argument page flush failed.");
-        }
+        GVM_REQUIRE(page.coherent || vmaFlushAllocation(mDevice.getAllocator(), page.allocation, offset, bytes.size()) == VK_SUCCESS,
+            "Vulkan argument page flush failed.");
         mArguments.push_back(eastl::move(arguments));
         mCursor = offset + bytes.size();
         return {page.address + offset, static_cast<VKArguments *>(mArguments.back().get())};
@@ -298,18 +316,16 @@ namespace GVM::RHI::Vulkan
 
     void VKArgumentStorage::markSubmitted()
     {
-        if (mSubmitted)
+        if (!mSubmitted)
         {
-            return;
+            mSubmitted = true;
+            mPool->markSubmitted(mReserved);
         }
-        mSubmitted = true;
-        mPool->markSubmitted(mReserved);
     }
 
-    void VKArgumentStorage::complete()
+    void VKArgumentStorage::releasePagesNative() noexcept
     {
-        mArguments.clear();
-        if (!mPages.empty())
+        if (!mPages.empty() && mPool != nullptr)
         {
             mPool->release(mPages, mSubmitted);
             mPages.clear();
@@ -317,4 +333,57 @@ namespace GVM::RHI::Vulkan
         mReserved = 0;
         mCursor = 0;
     }
-}
+
+    void VKArgumentStorage::complete()
+    {
+        mArguments.clear();
+        releasePagesNative();
+    }
+
+    VKArgumentResources::VKArgumentResources(VKDevice &device) : mDevice(device) {}
+    void VKArgumentResources::createPagePool() { mPagePool = eastl::make_intrusive<VKArgumentPagePool>(mDevice); }
+    const eastl::intrusive_ptr<VKArgumentPagePool> &VKArgumentResources::getPagePool() const { return mPagePool; }
+    const VKArgumentTableCapacities &VKArgumentResources::getTableCapacities() const { return mTableCapacities; }
+    void VKArgumentResources::setBudget(uint64_t bytes) { mPagePool->setLimit(bytes); }
+    ArgumentMemoryStatistics VKArgumentResources::statistics() const { return mPagePool->statistics(); }
+
+    VKArgumentTable &VKArgumentResources::getOrCreateTable()
+    {
+        mDevice.ensureAlive("VKDevice::getOrCreateArgumentTable");
+        ScopedLock lock(mTableMutex);
+        if (mTable == nullptr)
+        {
+            mTable = eastl::intrusive_ptr<VKArgumentTable>(new VKArgumentTable());
+            mTable->init(mDevice);
+        }
+        return *mTable;
+    }
+
+    void VKArgumentResources::setTableCapacitiesForTesting(uint32_t sampledImages, uint32_t storageImages, uint32_t samplers)
+    {
+        mDevice.ensureAlive("VKDevice::setArgumentTableCapacitiesForTesting");
+        ScopedLock lock(mTableMutex);
+        GVM_REQUIRE(mTable == nullptr,
+            "VKDevice::setArgumentTableCapacitiesForTesting must run before the shared Args descriptor table exists.");
+        mTableCapacities = {sampledImages, storageImages, samplers, true};
+    }
+
+    void VKArgumentResources::destroyFreePages()
+    {
+        if (mPagePool != nullptr)
+        {
+            mPagePool->destroyFreePages();
+            mPagePool = nullptr;
+        }
+    }
+
+    void VKArgumentResources::destroyTable()
+    {
+        ScopedLock lock(mTableMutex);
+        if (mTable != nullptr)
+        {
+            mTable->destroyNative();
+            mTable = nullptr;
+        }
+    }
+} // namespace GVM::RHI::Vulkan

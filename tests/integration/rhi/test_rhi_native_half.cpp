@@ -127,7 +127,7 @@ namespace
         EXPECT_EQ(output[3], 148u);
 
 
-        device->freeBuffer(outputBuffer);
+        outputBuffer.reset();
     }
 
     /// Verifies the typed QueueProxy overloads copy a whole trivially copyable value in and out without explicit pointers or sizes.
@@ -151,6 +151,6 @@ namespace
         {
             EXPECT_EQ(actual[index], expected[index]);
         }
-        device->freeBuffer(buffer);
+        buffer.reset();
     }
 } // namespace

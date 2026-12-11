@@ -20,19 +20,24 @@ UGL headers -> UGLC -> generated C++ interfaces + MSL / SPIR-V
                          GVMCore -> GVMRHI -> Metal / Vulkan
 ```
 
-UGLC uses the UGLIR shader pipeline by default. It emits Metal Shading Language
-(MSL) and SPIR-V directly. The optional Legacy pipeline is disabled by default
-and must be enabled at build time; UGLIR does not silently fall back to Legacy.
-Hull and domain shader stages are not currently supported by UGLIR.
+UGLC uses UGLIR as its sole shader pipeline, emitting Metal Shading Language
+(MSL) and SPIR-V directly from UGL sources with compile-time resource access
+inference. Hull and domain shader stages, as well as stencil formats and
+`TextureAspect::StencilOnly`, are not currently supported and fail fast.
+
+`GVMRHI`, `GVMCore`, and `UGLC` are built without C++ exceptions
+(`-fno-exceptions`) and follow a strict Fail-Fast contract (`GVM_REQUIRE` /
+`GVM_FATAL`) on invalid API usage, out-of-bounds descriptors, or unrecoverable
+GPU errors.
 
 ## Platform status
 
 | Platform / backend | Validation status |
 | --- | --- |
-| macOS on Apple silicon / Metal | Primary development platform; locally and CI validated. |
+| macOS on Apple silicon / Metal | Primary development platform; locally and CI validated (including ASan+UBSan). |
 | macOS on Apple silicon / Vulkan via KosmicKrisp | Locally validated on Apple silicon with macOS 26 (Metal 4) and the packaged KosmicKrisp 1.4 runtime. |
-| Windows x64 / Vulkan (MSVC + CMake) | Locally and CI validated with Visual Studio 2022 MSVC, Ninja / Ninja Multi-Config, and Vulkan 1.3+ (UGLIR pipeline). |
-| Linux / Vulkan | Platform code is present; full runtime validation runs on self-hosted Vulkan hardware. |
+| Windows x64 / Vulkan (MSVC + CMake) | Locally and CI validated with Visual Studio 2022 MSVC, Ninja / Ninja Multi-Config, and Vulkan 1.3+. |
+| Linux x64 / Vulkan | CI validated for Release SDK install, UGLC, and CPU suites on Ubuntu 24.04; GPU suites run on self-hosted Vulkan hardware. |
 | Android and OpenHarmony | Experimental sample host integration. |
 
 These statuses describe the current validation scope, not a compatibility
@@ -88,8 +93,7 @@ cmake -S . -B build/samples \
   -DGVM_BUILD_SAMPLES=ON \
   -DGVM_BUILD_TESTS=OFF \
   -DGVM_BUILD_UGLC=ON \
-  -DGVM_RHI_ENABLE_VULKAN=ON \
-  -DUGLC_ENABLE_LEGACY=OFF
+  -DGVM_RHI_ENABLE_VULKAN=ON
 cmake --build build/samples --target UGLC --parallel 3
 cmake --build build/samples \
   --target GVMRUNTIMES_SAMPLES_Test_01_Triangle_bin --parallel 3
@@ -121,9 +125,8 @@ accept `--backend=metal|vulkan` and `--frames=N`. Additional examples are in
 
 ### Build UGLC, samples, and runtime on Windows
 
-Windows builds support the default UGLIR pipeline (`UGLC_ENABLE_LEGACY=OFF`)
-with both single-config (`Ninja`) and multi-config (`Ninja Multi-Config` /
-`Visual Studio`) CMake generators:
+Windows builds support single-config (`Ninja`) and multi-config
+(`Ninja Multi-Config` / `Visual Studio`) CMake generators:
 
 ```powershell
 cmake -S . -B build/windows -G Ninja `
@@ -131,8 +134,7 @@ cmake -S . -B build/windows -G Ninja `
   -DGVM_BUILD_SAMPLES=ON `
   -DGVM_BUILD_TESTS=OFF `
   -DGVM_BUILD_UGLC=ON `
-  -DGVM_RHI_ENABLE_VULKAN=ON `
-  -DUGLC_ENABLE_LEGACY=OFF
+  -DGVM_RHI_ENABLE_VULKAN=ON
 cmake --build build/windows --parallel 8
 .\build\windows\GVMRUNTIMES_SAMPLES_Test_04_Cube_bin.exe --backend=vulkan
 ```
@@ -317,13 +319,19 @@ target_link_libraries(app PRIVATE GVM::GVM)
 
 The CMake targets propagate the required include paths, link dependencies, and
 C++20 requirement. Public entry points include `<UGL.h>`,
-`<GVMRHI/GVMRHI.hpp>`, and `<GVMCore/GVMCore.Public.hpp>`.
+`<GVMRHI/GVMRHI.hpp>`, `<GVMRHI/GVMVersion.hpp>`, and
+`<GVMCore/GVMCore.Public.hpp>`.
 
-The installation contains the runtime SDK and code-generation CMake integration;
-it does not install UGLC or its LLVM toolchain. Generating new DSL code requires
-a separately built host UGLC. The [installed consumer](tests/install/CMakeLists.txt)
-shows how to supply it. Installed consumers also resolve pinned dependency
-sources through CMake, so an uncached configure needs network access.
+When built with `GVM_BUILD_UGLC=ON`, the installation packages the runtime SDK,
+`GVM::UGLC`, its Clang resource directory (`lib/clang/20`), required LLVM
+runtime shared libraries, `GVMPlugin/` (`imgui_impl_GVM`), and the `UGLCOMPILE`
+CMake integration out of the box. Downstream consumers can call `UGLCOMPILE`
+directly after `find_package(GVM CONFIG REQUIRED)` without manually specifying
+compiler paths (see [tests/install/CMakeLists.txt](tests/install/CMakeLists.txt)).
+Generated `generate_result.hpp` headers embed a `static_assert` checking
+`GVM_UGLC_ABI_VERSION` against `<GVMRHI/GVMVersion.hpp>`. Installed consumers
+also resolve pinned dependency sources through CMake, so an uncached configure
+needs network access.
 
 ### GLM and EASTL
 
@@ -349,31 +357,34 @@ Defaults below apply when configuring GVM as the top-level project:
 
 | CMake option | Default | Purpose |
 | --- | --- | --- |
-| `GVM_BUILD_UGLC` | `ON` | Build the host shader compiler. |
+| `GVM_BUILD_UGLC` | `ON` | Build and install the host shader compiler (`GVM::UGLC`). |
 | `GVM_BUILD_SAMPLES` | `ON` | Enable ordinary samples. |
 | `GVM_BUILD_TESTS` | `ON` | Build automated runtime tests. |
-| `GVM_INSTALL` | `ON` | Enable runtime package installation. |
+| `GVM_INSTALL` | `ON` | Enable runtime and SDK package installation. |
 | `GVM_RHI_ENABLE_VULKAN` | `ON` | Build the Vulkan backend. |
-| `UGLC_ENABLE_LEGACY` | `OFF` | Build the optional Legacy shader pipeline and DXC dependency. |
+| `GVM_ENABLE_UPSTREAM_MARL` | `OFF` | Fetch upstream Marl and build the optional `GVM::MarlExecutor` target. |
+| `GVM_SANITIZERS` | `""` | Enable sanitizers (e.g. `address,undefined` or `thread`). |
 | `GVM_BUILD_THREE_SAMPLES` | `OFF` | Enable the Three.js compatibility sample matrix. |
 | `GVM_RHI_ENABLE_LOGGING` | `OFF` | Enable runtime logging support. |
+| `GVM_RHI_ENABLE_CPU_PROBES` | `OFF` | Enable lightweight RHI CPU diagnostic probes. |
 | `GVM_RHI_USE_SPDLOG_LOGGER` | `OFF` | Add the built-in spdlog provider when logging is enabled. |
 
 Samples, tests, and installation default to `OFF` when GVM is added as a
 subdirectory; UGLC still defaults to `ON`. The quick-start commands set these
 options explicitly to control the size of the build.
 
-UGLC uses Clang/LLVM 20.1.7. Automatic download URLs and SHA-256 checksums are
-recorded in the [toolchain manifest](cmake/UGLC/llvm_bundles.json). To use a
-compatible local bundle, configure with `UGLC_LLVM_AUTO_DOWNLOAD=OFF` and
-`UGLC_LLVM_ROOT` pointing to its root directory.
+UGLC uses Clang/LLVM 20.1.7 (`UGLC --version` prints the compiler and ABI
+version). Automatic download URLs and SHA-256 checksums are recorded in the
+[toolchain manifest](cmake/UGLC/llvm_bundles.json). To use a compatible local
+bundle, configure with `UGLC_LLVM_AUTO_DOWNLOAD=OFF` and `UGLC_LLVM_ROOT`
+pointing to its root directory.
 
-When invoking UGLC, `--shader-pipeline=uglir` selects the default pipeline
-explicitly. `--shader-pipeline=legacy` requires a compiler built with
-`UGLC_ENABLE_LEGACY=ON`. Runtime backend selection is separate: applications
-can set `InstanceDescriptor::preferredBackend`, while the Node test runner
-accepts `--backend metal` or `--backend vulkan`. An unspecified backend defaults
-to Metal on macOS.
+UGLC compiles exclusively through the UGLIR pipeline (`--shader-pipeline=uglir`);
+pass `--dump-debug-artifacts` to emit intermediate `.msl`, `.spvasm`, and `.ir`
+files alongside `generate_result.hpp`. Runtime backend selection is separate:
+applications can set `InstanceDescriptor::preferredBackend`, while the Node
+test runner accepts `--backend metal` or `--backend vulkan`. An unspecified
+backend defaults to Metal on macOS.
 
 Downloaded sources live in `.cache/cpm`, LLVM bundles in `.cache/uglc/llvm`, and
 dependency build products in `.cache/cpm-build/<build-key>`. Each build directory
@@ -385,7 +396,7 @@ the corresponding build directory.
 
 ## Tests
 
-Configure and build a dedicated test tree with the default UGLIR pipeline:
+Configure and build a dedicated test tree:
 
 ```sh
 cmake -S . -B build/tests -G "Unix Makefiles" \
@@ -393,8 +404,7 @@ cmake -S . -B build/tests -G "Unix Makefiles" \
   -DGVM_BUILD_SAMPLES=OFF \
   -DGVM_BUILD_TESTS=ON \
   -DGVM_BUILD_UGLC=ON \
-  -DGVM_RHI_ENABLE_VULKAN=ON \
-  -DUGLC_ENABLE_LEGACY=OFF
+  -DGVM_RHI_ENABLE_VULKAN=ON
 cmake --build build/tests --parallel 3
 ```
 

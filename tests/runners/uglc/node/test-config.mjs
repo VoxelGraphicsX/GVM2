@@ -243,9 +243,10 @@ function resolveClangResourceDir(sourceDir, buildDir, rawProfile = {}) {
 
 /** Resolves the default host C++ compiler used for generated-header syntax and harness checks. */
 function resolveDefaultHostCompiler(llvmRoot) {
-  if (process.platform === 'win32') {
+  if (process.platform === 'win32' || process.platform === 'linux') {
+    const clangName = process.platform === 'win32' ? 'clang++.exe' : 'clang++';
     if (llvmRoot) {
-      const bundledClang = path.join(llvmRoot, 'bin', 'clang++.exe');
+      const bundledClang = path.join(llvmRoot, 'bin', clangName);
       if (fs.existsSync(bundledClang)) {
         return bundledClang;
       }
@@ -282,7 +283,7 @@ function profileFromRawConfig(sourceDir, profileName, rawProfile = {}, profileOp
   const llvmRoot = resolveLLVMRoot(buildDir, rawProfile.LLVMRoot);
   const clangResourceDir = resolveClangResourceDir(sourceDir, buildDir, rawProfile);
   const llvmIncludeDirs = llvmRoot ? [path.join(llvmRoot, 'include')] : [];
-  const legacyEnabled = readCMakeCacheBoolean(buildDir, 'UGLC_ENABLE_LEGACY');
+  const legacyEnabled = false;
   const embedMetallib = resolveEmbedMetallib(buildDir);
 
   const optionalIncludeDirs = collectDependencyIncludeDirs(buildDir, dependencyRoot);
@@ -319,9 +320,14 @@ function profileFromRawConfig(sourceDir, profileName, rawProfile = {}, profileOp
     autoOpenReport: optionalBoolean(rawProfile.AutoOpenReport, false),
     hostCompiler: optionalString(rawProfile.HostCompiler, resolveDefaultHostCompiler(llvmRoot)),
     // Direct compiler probes must use the same dependency contract as GVM's CMake targets.
-    hostCompileBaseArgs: ['-std=c++20', '-include', 'GVM/Dependencies/GLMConfig.h',
+    hostCompileBaseArgs: [
+      '-std=c++20',
+      '-include', 'GVM/Dependencies/GLMConfig.h',
       '-DEASTL_USER_CONFIG_HEADER="GVM/Dependencies/EASTLConfig.h"',
-      '-DLLVM_DISABLE_ABI_BREAKING_CHECKS_ENFORCING=1', '-fsyntax-only'],
+      '-DLLVM_DISABLE_ABI_BREAKING_CHECKS_ENFORCING=1',
+      ...(process.platform === 'win32' ? ['-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH'] : []),
+      '-fsyntax-only'
+    ],
     hostIncludeDirs,
     llvmRoot,
     clangResourceDir,

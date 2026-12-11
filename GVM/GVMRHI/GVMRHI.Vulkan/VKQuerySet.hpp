@@ -1,8 +1,6 @@
 #pragma once
 
 #include "VKCommon.hpp"
-#include "VKDefines.hpp"
-#include "VKDefines.hpp"
 
 namespace GVM::RHI::Vulkan
 {

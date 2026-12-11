@@ -944,3 +944,39 @@ private:
         entries->output[id.x] = 77u + id.x;
     }
 };
+
+/** Declares a minimal RenderSet consumed via RenderSetView<T> in pure Args alongside other texture dimensions. */
+struct ArgumentMixedTableRenderSet : public IRenderSet
+{
+    /** Declares vertex, index, and per-entity tag components. */
+    constructor(
+        BufferComponent<float4> vertices [[RenderSetVertexBuffer]],
+        BufferComponent<uint> indices [[RenderSetIndexBuffer]],
+        BufferComponent<uint> tags)
+    {
+    }
+};
+
+/** Combines pure-Args RenderSetView at Args0 with Texture2D and Texture2DArray sharing VKArgumentTable (set 0, binding 0). */
+class [[LocalWorkGroupSize(1, 1, 1)]] ArgumentRenderSetMixedTablesCompute final : public IComputeClass
+{
+public:
+    /** Binds RenderSetView at Args0 alongside 2D and 2DArray sampled textures, sampler, and BDA output buffer. */
+    constructor(
+        RenderSetView<ArgumentMixedTableRenderSet> geometry [[Args0]],
+        Texture2D<float4> tex2d [[Args1]],
+        Texture2DArray<float4> texArray [[Args2]],
+        Sampler sampling [[Args3]],
+        RWStructuredBuffer<uint> output [[Args4]])
+    {
+    }
+private:
+    /** Combines RenderSetView tag component data with 2D and 2DArray sampled texels into output[0]. */
+    void compute()
+    {
+        uint tag = geometry->tags->get(0u, 0u);
+        float4 c2d = tex2d->sampleLevel(sampling, float2(0.5f, 0.5f), 0.0f);
+        float4 cArr = texArray->sampleLevel(sampling, float2(0.5f, 0.5f), 1u, 0.0f);
+        output[0] = tag + uint(c2d.x * 255.0f + 0.5f) + uint(cArr.x * 255.0f + 0.5f);
+    }
+};

@@ -197,6 +197,6 @@ namespace
 
         pass = nullptr;
         bindGroup = nullptr;
-        device->freeTexture(outputTexture);
+        outputTexture.reset();
     }
 } // namespace

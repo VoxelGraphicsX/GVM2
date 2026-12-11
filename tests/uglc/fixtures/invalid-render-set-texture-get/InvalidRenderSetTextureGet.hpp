@@ -45,7 +45,7 @@ private:
         const uint2 textureSize = texture->getDimensions();
 
         InvalidRenderSetTextureGetVertexOutput outputValue;
-        outputValue.pos = inputValue.pos + float4(float(textureSize.x + textureSize.y) * 0.0, 0.0, 0.0, 0.0);
+        outputValue.pos = inputValue.pos + float4(float(textureSize.x + textureSize.y) * 0.0f, 0.0f, 0.0f, 0.0f);
         return outputValue;
     }
 

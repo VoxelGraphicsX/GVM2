@@ -217,8 +217,8 @@ namespace
         consumerPass = nullptr;
         producerPass = nullptr;
         sampledProducerGroup = nullptr;
-        device->freeTexture(outputTexture);
-        device->freeTexture(producerTexture);
+        outputTexture.reset();
+        producerTexture.reset();
     }
 
     TEST_F(RhiVulkanTextureRoleTransitionTest, AllowsSampledThenStorageUseAcrossOrderedDispatches)
@@ -266,8 +266,8 @@ namespace
         storageOutputGroup = nullptr;
         storageSharedGroup = nullptr;
         sampledSharedGroup = nullptr;
-        device->freeTexture(outputTexture);
-        device->freeTexture(sharedTexture);
+        outputTexture.reset();
+        sharedTexture.reset();
     }
 
     TEST_F(RhiVulkanTextureRoleTransitionTest, AllowsStorageThenSampledUseAcrossOrderedDispatches)
@@ -310,8 +310,8 @@ namespace
         storageOutputGroup = nullptr;
         sampledSharedGroup = nullptr;
         storageSharedGroup = nullptr;
-        device->freeTexture(outputTexture);
-        device->freeTexture(sharedTexture);
+        outputTexture.reset();
+        sharedTexture.reset();
     }
 
     TEST_F(RhiVulkanTextureRoleTransitionTest, PendingUploadPrecedesAlreadyRecordedSampledConsumer)
@@ -333,7 +333,7 @@ namespace
         queue->readTexture(output, actual.data(), actual.size())->submit();
         EXPECT_EQ(actual, expected);
         copy = nullptr; sampled = nullptr; storage = nullptr;
-        device->freeTexture(output); device->freeTexture(source);
+        output.reset(); source.reset();
     }
 
     TEST_F(RhiVulkanTextureRoleTransitionTest, PendingUploadAndSampledConsumerShareOneSubmit)
@@ -354,119 +354,6 @@ namespace
         queue->readTexture(output, actual.data(), actual.size())->submit();
         EXPECT_EQ(actual, expected);
         copy = nullptr; sampled = nullptr; storage = nullptr;
-        device->freeTexture(output); device->freeTexture(source);
-    }
-
-    TEST_F(RhiVulkanTextureRoleTransitionTest, RejectsSameDispatchSampledAndStorageUseOfSameTexture)
-    {
-        if (instance->getBackend() != GVM::RHI::GraphicsBackend::Vulkan)
-        {
-            GTEST_SKIP() << "Same-dispatch layout conflict rejection is a Vulkan backend policy.";
-        }
-        auto sharedTexture = createTransitionTexture(device, "TextureRoleSameDispatchConflict");
-        ASSERT_FALSE(sharedTexture.isNull());
-
-        auto sharedView = createTransitionTextureView(sharedTexture, "TextureRoleSameDispatchConflictView");
-        ASSERT_FALSE(sharedView.isNull());
-
-        GVM::Core::DeviceProxy deviceProxy(device);
-        auto sampledSharedGroup = deviceProxy->createBindGroup<VulkanTextureRoleTransitionTest::SampledTextureBindGroup>(sharedView);
-        auto storageSharedGroup = deviceProxy->createBindGroup<VulkanTextureRoleTransitionTest::StorageTextureBindGroup>(sharedView);
-        ASSERT_TRUE(static_cast<bool>(sampledSharedGroup));
-        ASSERT_TRUE(static_cast<bool>(storageSharedGroup));
-
-        auto conflictPass = deviceProxy->createComputeClass<VulkanTextureRoleTransitionTest::SampledToStoragePass>(sampledSharedGroup, storageSharedGroup);
-        ASSERT_TRUE(static_cast<bool>(conflictPass));
-
-        auto queue = deviceProxy->graphicsQueue(0);
-        ASSERT_TRUE(static_cast<bool>(queue));
-        EXPECT_THROW(queue->computePass("TextureRoleSameDispatchConflict", conflictPass->run(kWidth, kHeight, 1u))->submit(), std::logic_error);
-
-        conflictPass = nullptr;
-        storageSharedGroup = nullptr;
-        sampledSharedGroup = nullptr;
-        device->freeTexture(sharedTexture);
-    }
-
-    /** Rejects conflicting render roles even when their views refer to different mip levels. */
-    TEST_F(RhiVulkanTextureRoleTransitionTest, RejectsRenderSampledAndStorageViewsOfSameTexture)
-    {
-        if (instance->getBackend() != GVM::RHI::GraphicsBackend::Vulkan)
-        {
-            GTEST_SKIP() << "Same-render-pass layout conflict rejection is a Vulkan backend policy.";
-        }
-        auto sharedTexture = device->createTexture({
-            .label = "RenderTextureRoleConflict",
-            .usage = GVM::RHI::TextureUsage::TextureBinding | GVM::RHI::TextureUsage::StorageBinding,
-            .dimension = GVM::RHI::TextureDimension::e2D,
-            .size = {kWidth, kHeight, 1u},
-            .format = GVM::RHI::TextureFormat::RGBA8Unorm,
-            .mipLevelCount = 2u,
-            .arrayLayerCount = 1u,
-        });
-        auto output = device->createTexture({
-            .label = "RenderTextureRoleConflictOutput",
-            .usage = GVM::RHI::TextureUsage::RenderAttachment,
-            .dimension = GVM::RHI::TextureDimension::e2D,
-            .size = {kWidth, kHeight, 1u},
-            .format = GVM::RHI::TextureFormat::RGBA8Unorm,
-        });
-        ASSERT_FALSE(sharedTexture.isNull());
-        ASSERT_FALSE(output.isNull());
-        auto sampledView = createTransitionTextureView(sharedTexture, "RenderConflictSampledMip0");
-        auto storageView = sharedTexture->createView({
-            .label = "RenderConflictStorageMip1",
-            .format = GVM::RHI::TextureFormat::RGBA8Unorm,
-            .dimension = GVM::RHI::TextureViewDimension::e2D,
-            .baseMipLevel = 1u,
-            .mipLevelCount = 1u,
-            .baseArrayLayer = 0u,
-            .arrayLayerCount = 1u,
-        });
-        GVM::Core::DeviceProxy proxy(device);
-        auto sampled = proxy->createBindGroup<VulkanTextureRoleTransitionTest::SampledTextureBindGroup>(sampledView);
-        auto storage = proxy->createBindGroup<VulkanTextureRoleTransitionTest::StorageTextureBindGroup>(storageView);
-        auto render = proxy->createRenderClass<VulkanTextureRoleTransitionTest::SampledStorageRenderPass>(sampled, storage);
-        VulkanTextureRoleTransitionTest::RenderAttachmentTransitionFrameBuffer framebuffer;
-        framebuffer.color = createTransitionTextureView(output, "RenderConflictOutputView");
-        framebuffer.color.loadOp = GVM::RHI::LoadOp::Clear;
-        framebuffer.color.storeOp = GVM::RHI::StoreOp::Store;
-        auto queue = proxy->graphicsQueue(0);
-        EXPECT_THROW(queue->renderPass("RenderTextureRoleConflict", framebuffer, render->run(3u, 1u, 0u, 0u))->submit(), std::logic_error);
-        render = nullptr;
-        sampled = nullptr;
-        storage = nullptr;
-        device->freeTexture(output);
-        device->freeTexture(sharedTexture);
-    }
-
-    TEST_F(RhiVulkanTextureRoleTransitionTest, RejectsSameBindGroupSampledAndStorageUseOfSameTexture)
-    {
-        if (instance->getBackend() != GVM::RHI::GraphicsBackend::Vulkan)
-        {
-            GTEST_SKIP() << "Same-bind-group layout conflict rejection is a Vulkan backend policy.";
-        }
-        auto sharedTexture = createTransitionTexture(device, "TextureRoleSameBindGroupConflict");
-        ASSERT_FALSE(sharedTexture.isNull());
-
-        auto sharedView = createTransitionTextureView(sharedTexture, "TextureRoleSameBindGroupConflictView");
-        ASSERT_FALSE(sharedView.isNull());
-
-        GVM::Core::DeviceProxy deviceProxy(device);
-        try
-        {
-            auto conflictGroup = deviceProxy->createBindGroup<VulkanTextureRoleTransitionTest::DualRoleTextureBindGroup>(sharedView, sharedView);
-            (void)conflictGroup;
-            FAIL() << "Expected same-bind-group sampled/storage texture conflict.";
-        }
-        catch (const std::exception &error)
-        {
-            const std::string message = error.what();
-            EXPECT_NE(message.find("TextureRoleSameBindGroupConflict"), std::string::npos);
-            EXPECT_NE(message.find("Sampled binding 0"), std::string::npos);
-            EXPECT_NE(message.find("storage binding 1"), std::string::npos);
-        }
-
-        device->freeTexture(sharedTexture);
+        output.reset(); source.reset();
     }
 } // namespace

@@ -3,7 +3,6 @@
 #include "../Public/TaskRuntime.hpp"
 #include "GraphDevice.hpp"
 #include "GraphPass.hpp"
-#include "GraphResourceAllocation.hpp"
 #include <EASTL/fixed_vector.h>
 #include <EASTL/shared_ptr.h>
 #include <EASTL/string_view.h>
@@ -18,7 +17,7 @@ namespace GVM::Core::Private
     class PassWeightProfiler;
 
     /// Holds borrowed query-arena bindings for one in-flight GpuGraphExecution without blocking on pool exhaustion.
-    class PassProfileSession final
+    class GVM_CORE_TEST_API PassProfileSession final
     {
     public:
         struct SampledPassRef
@@ -29,31 +28,36 @@ namespace GVM::Core::Private
             uint32_t endQuery = 0;
         };
 
+        struct State
+        {
+            uint32_t arenaIndex = UINT32_MAX;
+            eastl::vector<RHI::PassTimestampWrites> passWrites;
+            std::array<RHI::QuerySet, 3> queueQuerySets{};
+            std::array<RHI::Buffer, 3> queueResolveBuffers{};
+            std::array<RHI::Buffer, 3> queueReadbackBuffers{};
+            std::array<uint32_t, 3> queueQueryCounts{};
+            std::array<eastl::vector<SampledPassRef>, 3> queueSamples{};
+        };
+
         PassProfileSession() = default;
+        explicit PassProfileSession(State state) noexcept : mState(eastl::move(state)) {}
         PassProfileSession(const PassProfileSession &) = delete;
         PassProfileSession &operator=(const PassProfileSession &) = delete;
         PassProfileSession(PassProfileSession &&other) noexcept;
         PassProfileSession &operator=(PassProfileSession &&other) noexcept;
 
-        bool active() const noexcept { return mArenaIndex != UINT32_MAX; }
+        bool active() const noexcept { return mState.arenaIndex != UINT32_MAX; }
         const RHI::PassTimestampWrites *timestampWritesFor(uint32_t passIndex) const noexcept;
         bool hasBatchQueries(uint32_t beginPass, uint32_t endPass) const noexcept;
         void encodeBatchResolve(uint32_t queueIndex, uint32_t beginPass, uint32_t endPass, RHI::CommandEncoder encoder) const;
+        State releaseState() noexcept;
 
     private:
-        friend class PassWeightProfiler;
-
-        uint32_t mArenaIndex = UINT32_MAX;
-        eastl::vector<RHI::PassTimestampWrites> mPassWrites;
-        std::array<RHI::QuerySet, 3> mQueueQuerySets{};
-        std::array<RHI::Buffer, 3> mQueueResolveBuffers{};
-        std::array<RHI::Buffer, 3> mQueueReadbackBuffers{};
-        std::array<uint32_t, 3> mQueueQueryCounts{};
-        std::array<eastl::vector<SampledPassRef>, 3> mQueueSamples{};
+        State mState;
     };
 
     /// Learns smoothed GPU pass durations across frames and converts them into bounded PassSchedule weights.
-    class PassWeightProfiler final
+    class GVM_CORE_TEST_API PassWeightProfiler final
     {
     public:
         static constexpr uint32_t kArenaPoolCapacity = 4u;
@@ -103,8 +107,8 @@ namespace GVM::Core::Private
         {
             RHI::TimestampQuerySupport support{};
             RHI::QuerySet querySet;
-            eastl::unique_ptr<GraphResourceAllocation> resolveBuffer;
-            eastl::unique_ptr<GraphResourceAllocation> readbackBuffer;
+            RHI::Buffer resolveBuffer;
+            RHI::Buffer readbackBuffer;
             bool initialized = false;
             bool unusable = false;
         };
@@ -116,6 +120,8 @@ namespace GVM::Core::Private
 
         bool ensureQueueArenaInitialized(uint32_t arenaIndex, uint32_t queueIndex) noexcept;
         void releaseArenaIndex(uint32_t arenaIndex) noexcept;
+        /// Applies one validated pass measurement to mEntries while mTableMutex is already held.
+        void recordMeasurementLocked(uint64_t profileKey, eastl::string_view label, double durationNs);
 
         eastl::shared_ptr<GraphDevice> mDevice;
         uint32_t mQueueHandoffThresholdNs = 50000u;

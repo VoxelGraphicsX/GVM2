@@ -1,14 +1,16 @@
 #pragma once
 #include "GRenderSetCommand.hpp"
 #include "GVMCore.Defines.hpp"
+#include <GVMRHI/GVMExport.hpp>
 namespace GVM::Core
 {
 
-    class AbstractRenderSetCommandEncoderImpl
+    class GVM_CORE_API AbstractRenderSetCommandEncoderImpl
     {
 
 
     public:
+        virtual ~AbstractRenderSetCommandEncoderImpl() = default;
         virtual RenderEntityIndex allocEntity(const RenderSetAllocInfo &info) = 0;
         /** Updates a contiguous range of one allocated entity BufferComponent without changing entity metadata. */
         virtual void setBufferComponentData(

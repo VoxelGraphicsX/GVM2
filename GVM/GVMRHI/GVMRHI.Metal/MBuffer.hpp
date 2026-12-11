@@ -1,11 +1,12 @@
 #pragma once
 #include <GVMRHI/GVMRHI.hpp>
+#include <GVMRHI/Private/ResourceSnapshotTracker.hpp>
 #include <Metal/Metal.hpp>
 #include "MDefines.hpp"
-#include "MBufferContracts.hpp"
 #include <EASTL/functional.h>
 #include <EASTL/shared_ptr.h>
 #include <EASTL/unordered_map.h>
+#include <mutex>
 namespace GVM::RHI::Metal
 {
     /** Resolves a live buffer interval and checks device, usage, alignment, and bounds without retaining it. */
@@ -50,16 +51,20 @@ namespace GVM::RHI::Metal
         uint32_t commandCapacity = 0;
     };
 
-    /** Shares only native conversion allocations so captured indirect tasks outlive the public source handle. */
-    using NativeIndirectCommandBufferCache = eastl::unordered_map<NativeIndirectCommandBufferKey,
-        NativeIndirectCommandBuffer, NativeIndirectCommandBufferKeyHash>;
+    /** Thread-safe conversion cache sharing native ICB allocations across concurrent command encoders. */
+    struct NativeIndirectCommandBufferCache
+    {
+        std::mutex mutex;
+        eastl::unordered_map<NativeIndirectCommandBufferKey,
+            NativeIndirectCommandBuffer, NativeIndirectCommandBufferKeyHash> entries;
+    };
 
-    /** Reuses queue-ordered conversion storage, growing only to the requested draw count; recorded commands retain older allocations. */
-    const NativeIndirectCommandBuffer &getOrCreateNativeICB(MDevice &device,
+    /** Reuses queue-ordered conversion storage, growing only to the requested draw count; returns by value so concurrent map growth never invalidates callers. */
+    NativeIndirectCommandBuffer getOrCreateNativeICB(MDevice &device,
         NativeIndirectCommandBufferCache &cache, uint32_t commandCount,
         MTL::IndirectCommandType type, const MTL::CommandQueue &queue, uint32_t slot);
 
-	class MBuffer final : public BufferImpl
+	class GVM_RHI_TEST_API MBuffer final : public BufferImpl
 	{
 	public:
 		MBuffer();
@@ -83,18 +88,19 @@ namespace GVM::RHI::Metal
          * the same queue is ordered by GPU reset, conversion and draw commands; distinct
          * queues receive distinct storage so simultaneous submissions cannot alias.
          */
-        const NativeIndirectCommandBuffer &getOrCreateNativeICB(
+        NativeIndirectCommandBuffer getOrCreateNativeICB(
             MTL::IndirectCommandType type,
             const MTL::CommandQueue &commandQueue,
             uint32_t conversionSlot, uint32_t commandCount);
         /** Shares the source's native conversion cache with tasks that capture an indirect buffer. */
         eastl::shared_ptr<NativeIndirectCommandBufferCache> getIndirectCommandCache();
-		virtual void destroy() override;
 		static constexpr int MaxIndirectBufferBindingCount = 16;
 
 	private:
 		MDevice *mDevice = nullptr;
+		uint32_t mSnapshotSlot = Private::ResourceSnapshotTracker::InvalidSlot;
 		// NS::SharedPtr<MTL::Buffer> mNativeBuffer;
+        mutable std::mutex mICBMutex;
         eastl::shared_ptr<NativeIndirectCommandBufferCache> mICBs;
 		MTL::Buffer *mNativeBuffer = nullptr;
 		BufferDescriptor mDescriptor;

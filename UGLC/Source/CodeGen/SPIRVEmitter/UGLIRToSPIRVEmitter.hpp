@@ -1,7 +1,7 @@
 #pragma once
 
 #include <CodeGen/UGLIR/UGLIRCore.hpp>
-#include <CodeGen/DiagnosticError.hpp>
+#include <CodeGen/Diagnostics.hpp>
 #include <CodeGen/ShaderCompilerService.hpp>
 
 #include <optional>
@@ -36,8 +36,10 @@ namespace UGLC::CodeGen::SPIRVEmitter
         std::string disassembly;
     };
 
-    /** Emits a direct SPIR-V compute binary from the Phase-6 supported UGLIR compute subset. */
-    UGLIRToSPIRVEmissionResult emitModuleAsSPIRV(const UGLIR::Module &module, bool optimize = true);
+    /** Emits a direct SPIR-V binary from a UGLIR module; skips disassembly/hex dumps when emitDebugArtifacts is false. */
+    UGLIRToSPIRVEmissionResult emitModuleAsSPIRV(const UGLIR::Module &module,
+                                                 bool optimize = true,
+                                                 bool emitDebugArtifacts = false);
 
     /** Formats direct UGLIR-to-SPIR-V diagnostics as clang-style UGLC command-line errors. */
     /** Converts the emission diagnostics into structured records for DiagnosticsEngine reporting. */

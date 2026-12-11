@@ -683,9 +683,6 @@ namespace
 
             logRenderPhase("Creating GVM instance.");
             GVM::RHI::InstanceDescriptor descriptor = GVM::Tests::makeTestInstanceDescriptor();
-#if GVM_DIAGNOSTICS_OVERLAY_ENABLED
-            descriptor.diagnosticsOverlay.enabled = GVM::RHI::True;
-#endif
             ctx.instance = GVM::RHI::createInstance(descriptor);
             if (ctx.instance == nullptr)
             {
@@ -716,13 +713,7 @@ namespace
                 ctx.unavailableReason = "Failed to extract native OS surface from SDL render test window.";
                 return;
             }
-            ctx.swapchain = ctx.instance->createSwapchain({
-                .nativeSurface = nativeSurface,
-#if defined(__APPLE__)
-                .A = nativeSurface.surface,
-                .B = &swapchainExtent,
-#endif
-            });
+            ctx.swapchain = ctx.instance->createSwapchain({.nativeSurface = nativeSurface});
             if (ctx.swapchain == nullptr)
             {
                 ctx.unavailableReason = "Failed to create swapchain for render feature host.";

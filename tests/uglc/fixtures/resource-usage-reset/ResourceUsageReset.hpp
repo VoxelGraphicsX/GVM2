@@ -35,10 +35,6 @@ public:
 
     void destroy() override
     {
-        device->freeBuffer(vertexBuffer);
-        device->freeBuffer(uniformBuffer);
-        device->freeTexture(sampledTexture);
-        device->freeTexture(storageTexture);
     }
 };
 

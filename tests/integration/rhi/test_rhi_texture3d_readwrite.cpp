@@ -136,8 +136,8 @@ namespace
 
         pass = nullptr;
         bindGroup = nullptr;
-        device->freeTexture(outputTexture);
-        device->freeTexture(storageInputTexture);
-        device->freeTexture(sourceTexture);
+        outputTexture.reset();
+        storageInputTexture.reset();
+        sourceTexture.reset();
     }
 } // namespace

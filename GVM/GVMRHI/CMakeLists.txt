@@ -29,11 +29,20 @@ set_target_properties(GVMLoggingSupport PROPERTIES EXPORT_NAME LoggingSupport)
 add_library(GVMRHI SHARED)
 add_library(GVM::RHI ALIAS GVMRHI)
 target_compile_features(GVMRHI PUBLIC cxx_std_20)
-target_compile_definitions(GVMRHI PUBLIC GVM_DIAGNOSTICS_OVERLAY_ENABLED=$<IF:$<BOOL:${GVM_RHI_ENABLE_DIAGNOSTICS_OVERLAY}>,1,0>)
+target_compile_options(GVMRHI PRIVATE
+    "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-fno-exceptions>"
+)
 set_target_properties(GVMRHI PROPERTIES
     EXPORT_NAME RHI
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
 )
-if(NOT ANDROID AND NOT OHOS)
+target_compile_definitions(GVMRHI PRIVATE GVM_RHI_EXPORTS=1)
+if(GVM_BUILD_TESTS)
+    target_compile_definitions(GVMRHI PRIVATE GVM_ENABLE_TEST_EXPORTS=1)
+endif()
+if(NOT ANDROID AND NOT OHOS AND NOT IOS)
     set_target_properties(GVMRHI PROPERTIES
         VERSION ${PROJECT_VERSION}
         SOVERSION ${PROJECT_VERSION_MAJOR}
@@ -43,9 +52,10 @@ if(APPLE)
     set_target_properties(GVMRHI PROPERTIES INSTALL_RPATH "@loader_path")
 elseif(WIN32)
     set_target_properties(GVMRHI PROPERTIES
-        WINDOWS_EXPORT_ALL_SYMBOLS ON
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
     )
+elseif(UNIX AND NOT ANDROID AND NOT OHOS)
+    set_target_properties(GVMRHI PROPERTIES INSTALL_RPATH "$ORIGIN")
 endif()
 
 set(GVM_RHI_FACTORY_HAS_METAL 0)
@@ -106,8 +116,8 @@ if(GVM_RHI_ENABLE_VULKAN)
                 VERBATIM)
             add_dependencies(GVMRHI gvm_kosmickrisp_runtime)
             if(GVM_INSTALL)
-                install(FILES "$<TARGET_FILE_DIR:GVMRHI>/KosmicKrisp/libvulkan.1.dylib"
-                              "$<TARGET_FILE_DIR:GVMRHI>/KosmicKrisp/libvulkan_kosmickrisp.dylib"
+                install(PROGRAMS "$<TARGET_FILE_DIR:GVMRHI>/KosmicKrisp/libvulkan.1.dylib"
+                                 "$<TARGET_FILE_DIR:GVMRHI>/KosmicKrisp/libvulkan_kosmickrisp.dylib"
                         DESTINATION "${CMAKE_INSTALL_LIBDIR}/KosmicKrisp")
             endif()
         else()
@@ -118,7 +128,7 @@ if(GVM_RHI_ENABLE_VULKAN)
         GVMRHI
         PRIVATE
         Vulkan::Headers
-        volk::volk
+        volk::volk_headers
         GPUOpen::VulkanMemoryAllocator
         spirv-reflect-static
     )
@@ -128,5 +138,4 @@ if(GVM_RHI_ENABLE_LOGGING AND GVM_RHI_USE_SPDLOG_LOGGER)
     target_link_libraries(GVMRHI PRIVATE spdlog::spdlog)
 endif()
 
-target_link_libraries(GVMRHI PRIVATE EASTL)
 target_link_libraries(GVMRHI PUBLIC EASTL_Helper GVMLoggingSupport)

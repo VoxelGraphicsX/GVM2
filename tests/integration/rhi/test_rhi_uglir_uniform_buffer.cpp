@@ -78,8 +78,8 @@ namespace
         EXPECT_EQ(output[3], 40u);
 
 
-        device->freeBuffer(outputBuffer);
-        device->freeBuffer(paramsBuffer);
+        outputBuffer.reset();
+        paramsBuffer.reset();
     }
 
     TEST_F(RhiUGLIRUniformBufferTest, PreservesUniformMatrixThroughNestedAggregateReturn)
@@ -112,7 +112,7 @@ namespace
         const uint32_t expected[10] = {2u, 5u, 90u, 100u, 3u, 2u, 5u, 90u, 100u, 5u};
         for (uint32_t index = 0; index < 10u; ++index)
             EXPECT_EQ(output[index], expected[index]) << "observation " << index;
-        device->freeBuffer(outputBuffer);
-        device->freeBuffer(paramsBuffer);
+        outputBuffer.reset();
+        paramsBuffer.reset();
     }
 } // namespace

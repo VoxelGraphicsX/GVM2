@@ -15,7 +15,6 @@ the source, version and SHA-256 of each accompanying text.
 | EASTL | 3.27.01 | BSD-3-Clause | [EASTL.txt](licenses/EASTL.txt) |
 | EABase | 0699a15efdfd20b6cecf02153bfa5663decb653c | BSD-3-Clause | [EABase.txt](licenses/EABase.txt) |
 | glm | 1.0.1 | MIT or Happy Bunny | [glm.txt](licenses/glm.txt) |
-| cxxopts | v3.3.1 | MIT | [cxxopts.txt](licenses/cxxopts.txt) |
 | nlohmann-json | v3.12.0 | MIT | [nlohmann-json.txt](licenses/nlohmann-json.txt) |
 | GoogleTest | v1.15.2 | BSD-3-Clause | [GoogleTest.txt](licenses/GoogleTest.txt) |
 | SDL2 | release-2.32.10 | Zlib | [SDL2.txt](licenses/SDL2.txt) |
@@ -32,8 +31,6 @@ the source, version and SHA-256 of each accompanying text.
 | tinyobjloader | v1.0.7 | MIT | [tinyobjloader.txt](licenses/tinyobjloader.txt) |
 | fmt | 11.1.4 | MIT | [fmt.txt](licenses/fmt.txt) |
 | spdlog | v1.15.3 | MIT | [spdlog.txt](licenses/spdlog.txt) |
-| DirectXShaderCompiler | v1.8.2505.1 | LLVM and Microsoft licenses | [DirectXShaderCompiler.txt](licenses/DirectXShaderCompiler.txt) |
-| DirectXShaderCompiler-ThirdParty | v1.8.2505.1 | See notices | [DirectXShaderCompiler-ThirdParty.txt](licenses/DirectXShaderCompiler-ThirdParty.txt) |
 | PowerVR | vendored | MIT | [PowerVR.txt](licenses/PowerVR.txt) |
 | Metal-cpp | vendored | Apache-2.0 | [Metal-cpp.txt](licenses/Metal-cpp.txt) |
 | dds-ktx | v1.1.0 vendored | BSD-2-Clause | [dds-ktx.txt](licenses/dds-ktx.txt) |
@@ -44,6 +41,9 @@ the source, version and SHA-256 of each accompanying text.
 | defer | vendored | BSD-3-Clause | [defer.txt](licenses/defer.txt) |
 | Checkerboard | vendored | MIT | [Checkerboard.txt](licenses/Checkerboard.txt) |
 | CPM-cmake | vendored | MIT | [CPM-cmake.txt](licenses/CPM-cmake.txt) |
+| marl | b8406ab0a82524170ead6dd6c371b579bbc28b3e | Apache-2.0 | [marl.txt](licenses/marl.txt) |
+| Vulkan-Loader | 1.4.363.1 | Apache-2.0 | [Vulkan-Loader.txt](licenses/Vulkan-Loader.txt) |
+| KosmicKrisp | 1.4.363.1 (Mesa) | MIT | [KosmicKrisp.txt](licenses/KosmicKrisp.txt) |
 
 ## Distribution details
 
@@ -51,7 +51,8 @@ the source, version and SHA-256 of each accompanying text.
 - GLM offers alternative licenses; GVM uses its MIT option.
 - Vulkan-Headers permits Apache-2.0 for its API headers; the accompanying text includes that full grant. The upstream top-level notice is also retained.
 - Three.js-derived compatibility code and procedural sample assets use the r185 MIT notice. The PowerVR decoder retains its separate MIT notice.
-- DirectXShaderCompiler is optional when `UGLC_ENABLE_LEGACY=ON`; both its main license and third-party notices are included.
+- google/marl is optionally fetched when `GVM_ENABLE_UPSTREAM_MARL=ON` for `GVM::MarlExecutor` task execution.
+- KosmicKrisp (Mesa MIT) and Khronos Vulkan-Loader (Apache-2.0) are optionally packaged alongside `libGVMRHI` on macOS when `GVM_KOSMICKRISP_SDK` is configured.
 - meshoptimizer and tinyobjloader are used only by optional local advanced samples. Their inclusion here does not distribute those private samples.
 - Dependencies fetched during configuration retain their upstream source-header notices. External asset packs and platform SDKs are not bundled with this source distribution; redistributors must retain the licenses of any additional assets or SDK components they separately include.
 

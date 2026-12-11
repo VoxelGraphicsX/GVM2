@@ -1,5 +1,4 @@
 #include "CPPFunctionConvertor.hpp"
-#include <CodeGen/ShaderBarrierBuiltinUtils.hpp>
 #include <CodeGen/UGLC.Constants.hpp>
 #include <string_view>
 
@@ -54,7 +53,11 @@ namespace UGLC::CodeGen::CPP
                  canonicalName == mUGLFunctionQuadReadAcrossDiagonalName ||
                  canonicalName == mUGLFunctionDiscardFragmentName ||
                  canonicalName == mUGLFunctionClipName ||
-                 isShaderBarrierBuiltin(classifyShaderBarrierBuiltin(canonicalName)))
+                 canonicalName == mUGLFunctionGroupMemoryBarrierName ||
+                 canonicalName == mUGLFunctionGroupMemoryBarrierWithGroupSyncName ||
+                 canonicalName == mUGLFunctionDeviceMemoryBarrierName ||
+                 canonicalName == mUGLFunctionDeviceMemoryBarrierWithGroupSyncName ||
+                 canonicalName == mUGLFunctionAllMemoryBarrierWithGroupSyncName)
         {
             // Preserve shader-only UGL spellings so generated host-side
             // deletion/stub diagnostics can report the source-level builtin.

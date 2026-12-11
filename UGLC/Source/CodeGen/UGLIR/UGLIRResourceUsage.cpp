@@ -1,10 +1,25 @@
 #include "UGLIRResourceUsage.hpp"
 #include "UGLIRTypeUtils.hpp"
 
+#include <unordered_set>
+
 namespace UGLC::CodeGen::UGLIR
 {
     namespace
     {
+        /** Returns true when a local variable or function parameter in an active scope shadows name. */
+        bool isShadowedByLocalOrParameter(const std::vector<std::unordered_set<std::string>> &shadowedScopes, const std::string &name)
+        {
+            for (auto it = shadowedScopes.rbegin(); it != shadowedScopes.rend(); ++it)
+            {
+                if (it->contains(name))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         /** Joins resource member names using the reflection spelling. */
         std::string joinResourcePath(const std::vector<std::string> &path)
         {
@@ -25,7 +40,8 @@ namespace UGLC::CodeGen::UGLIR
         }
 
         /** Resolves member paths rooted in shader this or a reflected resource group. */
-        bool collectResourceMemberPath(const Module &module, const Expression &expression, std::vector<std::string> &memberPath)
+        bool collectResourceMemberPath(const Module &module, const Expression &expression, std::vector<std::string> &memberPath,
+                                       const std::vector<std::unordered_set<std::string>> *shadowedScopes = nullptr)
         {
             if (expression.kind == ExpressionKind::ThisRef)
             {
@@ -33,10 +49,12 @@ namespace UGLC::CodeGen::UGLIR
             }
             if (expression.kind == ExpressionKind::DeclRef)
             {
+                const bool shadowed = shadowedScopes != nullptr && isShadowedByLocalOrParameter(*shadowedScopes, expression.name);
                 const std::string prefix = expression.name + ".";
                 for (const ResourceBinding &resource : module.reflection.resources)
                 {
-                    if (resource.name.rfind(prefix, 0) == 0)
+                    if (resource.name.rfind(prefix, 0) == 0 &&
+                        (!shadowed || resource.kind == ResourceKind::InputAttachment))
                     {
                         memberPath.push_back(expression.name);
                         return true;
@@ -45,16 +63,15 @@ namespace UGLC::CodeGen::UGLIR
                 return false;
             }
             if (expression.kind == ExpressionKind::Cast ||
-                expression.kind == ExpressionKind::Load ||
                 expression.kind == ExpressionKind::Construct)
             {
-                return !expression.operands.empty() && collectResourceMemberPath(module, expression.operands.front(), memberPath);
+                return !expression.operands.empty() && collectResourceMemberPath(module, expression.operands.front(), memberPath, shadowedScopes);
             }
             if (expression.kind != ExpressionKind::MemberRef || expression.operands.empty())
             {
                 return false;
             }
-            if (!collectResourceMemberPath(module, expression.operands.front(), memberPath))
+            if (!collectResourceMemberPath(module, expression.operands.front(), memberPath, shadowedScopes))
             {
                 return false;
             }
@@ -65,18 +82,55 @@ namespace UGLC::CodeGen::UGLIR
             return true;
         }
 
-        /** Records resource references and resolved helper calls without counting erased resource-alias arguments. */
-        void collectFunctionExpressionResources(const Module &module, const std::unordered_map<std::string, const Function *> &functionsByName, const Expression &expression, FunctionResourceUsage &usage)
+        /** Resolves reflected resources while ignoring references shadowed by locals or parameters. */
+        const ResourceBinding *findUnshadowedReflectedResource(
+            const Module &module,
+            const Expression &expression,
+            const std::vector<std::unordered_set<std::string>> &shadowedScopes)
         {
-            if (const ResourceBinding *resource = findReflectedResource(module, expression))
+            if (expression.kind == ExpressionKind::DeclRef)
             {
-                for (size_t index = 0; index < module.reflection.resources.size(); ++index)
+                if (isShadowedByLocalOrParameter(shadowedScopes, expression.name))
                 {
-                    if (&module.reflection.resources[index] == resource)
+                    return nullptr;
+                }
+                for (const ResourceBinding &resource : module.reflection.resources)
+                {
+                    if (resource.name == expression.name)
                     {
-                        usage.requiredResources[index] = 1u;
-                        break;
+                        return &resource;
                     }
+                }
+            }
+            std::vector<std::string> path;
+            if (!collectResourceMemberPath(module, expression, path, &shadowedScopes))
+            {
+                return nullptr;
+            }
+            const std::string name = joinResourcePath(path);
+            for (const ResourceBinding &resource : module.reflection.resources)
+            {
+                if (resource.name == name)
+                {
+                    return &resource;
+                }
+            }
+            return nullptr;
+        }
+
+        /** Records resource references and resolved helper calls without counting erased resource-alias arguments. */
+        void collectFunctionExpressionResources(const Module &module,
+                                                const std::unordered_map<std::string, const Function *> &functionsByName,
+                                                const std::vector<std::unordered_set<std::string>> &shadowedScopes,
+                                                const Expression &expression,
+                                                FunctionResourceUsage &usage)
+        {
+            if (const ResourceBinding *resource = findUnshadowedReflectedResource(module, expression, shadowedScopes))
+            {
+                const size_t index = static_cast<size_t>(resource - module.reflection.resources.data());
+                if (index < usage.requiredResources.size())
+                {
+                    usage.requiredResources[index] = 1u;
                 }
             }
             const auto callee = functionsByName.find(expression.name);
@@ -90,31 +144,82 @@ namespace UGLC::CodeGen::UGLIR
             for (const Expression &operand : expression.operands)
             {
                 const Type *operandType = findTypeByName(module, operand.type);
-            if (!internalCall || operandType == nullptr || operandType->kind != TypeKind::Resource)
+                if (!internalCall || operandType == nullptr || operandType->kind != TypeKind::Resource)
                 {
-                    collectFunctionExpressionResources(module, functionsByName, operand, usage);
+                    collectFunctionExpressionResources(module, functionsByName, shadowedScopes, operand, usage);
                 }
             }
         }
 
-        /** Collects resources from every expression and nested control-flow arm in a function body. */
-        void collectFunctionStatementResources(const Module &module, const std::unordered_map<std::string, const Function *> &functionsByName, const std::vector<Statement> &statements, FunctionResourceUsage &usage)
+        /** Collects resources from a statement list while tracking lexical local-variable shadowing. */
+        void collectFunctionStatementResources(const Module &module,
+                                               const std::unordered_map<std::string, const Function *> &functionsByName,
+                                               const std::vector<Statement> &statements,
+                                               std::vector<std::unordered_set<std::string>> &shadowedScopes,
+                                               FunctionResourceUsage &usage)
         {
             for (const Statement &statement : statements)
             {
+                if (statement.kind == StatementKind::For)
+                {
+                    shadowedScopes.emplace_back();
+                    const DecodedForStatement decoded = decodeForStatement(statement);
+                    for (size_t index = 0u; index < decoded.initCount; ++index)
+                    {
+                        collectFunctionStatementResources(module, functionsByName, {statement.children[index]}, shadowedScopes, usage);
+                    }
+                    if (decoded.condition != nullptr)
+                    {
+                        collectFunctionExpressionResources(module, functionsByName, shadowedScopes, *decoded.condition, usage);
+                    }
+                    if (decoded.increment != nullptr)
+                    {
+                        collectFunctionExpressionResources(module, functionsByName, shadowedScopes, *decoded.increment, usage);
+                    }
+                    shadowedScopes.emplace_back();
+                    for (size_t index = decoded.initCount; index < statement.children.size(); ++index)
+                    {
+                        collectFunctionStatementResources(module, functionsByName, {statement.children[index]}, shadowedScopes, usage);
+                    }
+                    shadowedScopes.pop_back();
+                    shadowedScopes.pop_back();
+                    continue;
+                }
+
                 for (const Expression &expression : statement.expressions)
                 {
-                    collectFunctionExpressionResources(module, functionsByName, expression, usage);
+                    collectFunctionExpressionResources(module, functionsByName, shadowedScopes, expression, usage);
                 }
-                collectFunctionStatementResources(module, functionsByName, statement.children, usage);
-                collectFunctionStatementResources(module, functionsByName, statement.elseChildren, usage);
-                for (const SwitchCase &switchCase : statement.switchCases)
+
+                if (statement.kind == StatementKind::VariableDeclaration && !statement.name.empty())
                 {
-                    for (const Expression &label : switchCase.labels)
+                    shadowedScopes.back().insert(statement.name);
+                }
+
+                if (!statement.children.empty())
+                {
+                    shadowedScopes.emplace_back();
+                    collectFunctionStatementResources(module, functionsByName, statement.children, shadowedScopes, usage);
+                    shadowedScopes.pop_back();
+                }
+                if (!statement.elseChildren.empty())
+                {
+                    shadowedScopes.emplace_back();
+                    collectFunctionStatementResources(module, functionsByName, statement.elseChildren, shadowedScopes, usage);
+                    shadowedScopes.pop_back();
+                }
+                if (!statement.switchCases.empty())
+                {
+                    shadowedScopes.emplace_back();
+                    for (const SwitchCase &switchCase : statement.switchCases)
                     {
-                        collectFunctionExpressionResources(module, functionsByName, label, usage);
+                        for (const Expression &label : switchCase.labels)
+                        {
+                            collectFunctionExpressionResources(module, functionsByName, shadowedScopes, label, usage);
+                        }
+                        collectFunctionStatementResources(module, functionsByName, switchCase.body, shadowedScopes, usage);
                     }
-                    collectFunctionStatementResources(module, functionsByName, switchCase.body, usage);
+                    shadowedScopes.pop_back();
                 }
             }
         }
@@ -127,13 +232,26 @@ namespace UGLC::CodeGen::UGLIR
         if (expression.kind == ExpressionKind::DeclRef)
         {
             for (const ResourceBinding &resource : module.reflection.resources)
-                if (resource.name == expression.name) return &resource;
+            {
+                if (resource.name == expression.name)
+                {
+                    return &resource;
+                }
+            }
         }
         std::vector<std::string> path;
-        if (!collectResourceMemberPath(module, expression, path)) return nullptr;
+        if (!collectResourceMemberPath(module, expression, path))
+        {
+            return nullptr;
+        }
         const std::string name = joinResourcePath(path);
         for (const ResourceBinding &resource : module.reflection.resources)
-            if (resource.name == name) return &resource;
+        {
+            if (resource.name == name)
+            {
+                return &resource;
+            }
+        }
         return nullptr;
     }
 
@@ -142,12 +260,23 @@ namespace UGLC::CodeGen::UGLIR
     {
         FunctionResourceUsageMap usageByFunction;
         std::unordered_map<std::string, const Function *> functionsByName;
-        for (const Function &function : module.functions) functionsByName.emplace(function.name, &function);
+        for (const Function &function : module.functions)
+        {
+            functionsByName.emplace(function.name, &function);
+        }
         for (const Function &function : module.functions)
         {
             FunctionResourceUsage &usage = usageByFunction[&function];
             usage.requiredResources.resize(module.reflection.resources.size(), 0u);
-            collectFunctionStatementResources(module, functionsByName, function.body, usage);
+            std::vector<std::unordered_set<std::string>> shadowedScopes(1u);
+            for (const FunctionParameter &parameter : function.parameters)
+            {
+                if (!parameter.name.empty())
+                {
+                    shadowedScopes.front().insert(parameter.name);
+                }
+            }
+            collectFunctionStatementResources(module, functionsByName, function.body, shadowedScopes, usage);
         }
         bool changed = true;
         while (changed)
@@ -158,7 +287,12 @@ namespace UGLC::CodeGen::UGLIR
                 FunctionResourceUsage &usage = entry.second;
                 for (const Function *callee : usage.callees)
                 {
-                    const auto &calleeResources = usageByFunction.at(callee).requiredResources;
+                    const auto calleeIter = usageByFunction.find(callee);
+                    if (calleeIter == usageByFunction.end())
+                    {
+                        continue;
+                    }
+                    const auto &calleeResources = calleeIter->second.requiredResources;
                     for (size_t index = 0; index < usage.requiredResources.size(); ++index)
                     {
                         if (calleeResources[index] && !usage.requiredResources[index])

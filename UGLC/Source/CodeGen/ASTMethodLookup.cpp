@@ -1,146 +1,108 @@
-#include "ASTMethodLookup.hpp"
-
 #include "BaseASTVisitor.hpp"
 #include "UGLC.Constants.hpp"
 
-#include <stdexcept>
-
 namespace UGLC::CodeGen
 {
-    ASTMethodLookup::ASTMethodLookup(const BaseASTVisitor &visitor)
-        : mVisitor(visitor)
+    namespace
     {
-    }
-
-    bool ASTMethodLookup::methodHasAttribute(const clang::CXXMethodDecl *method, const std::string &attributeName) const
-    {
-        return method != nullptr && mVisitor.checkAttibuteByName(method, attributeName);
-    }
-
-    bool ASTMethodLookup::methodHasParameterAttribute(const clang::CXXMethodDecl *method, const std::string &attributeName) const
-    {
-        if (method == nullptr)
+        bool methodHasParameterAttribute(const BaseASTVisitor &visitor, const clang::CXXMethodDecl *method, const std::string &attributeName)
         {
-            return false;
-        }
-
-        for (const auto *param : method->parameters())
-        {
-            if (mVisitor.checkAttibuteByName(param, attributeName))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    bool ASTMethodLookup::methodMatchesLookupOptions(const clang::CXXMethodDecl *method, const MethodLookupOptions &options) const
-    {
-        if (method == nullptr)
-        {
-            return false;
-        }
-        if (options.requireBody && !method->hasBody())
-        {
-            return false;
-        }
-        if (options.parameterCount.has_value() && method->getNumParams() != options.parameterCount.value())
-        {
-            return false;
-        }
-        if (options.constQualified.has_value() && method->isConst() != options.constQualified.value())
-        {
-            return false;
-        }
-        for (const auto &attributeName : options.requiredMethodAttributes)
-        {
-            if (!methodHasAttribute(method, attributeName))
+            if (method == nullptr)
             {
                 return false;
             }
+            for (const auto *param : method->parameters())
+            {
+                if (visitor.checkAttibuteByName(param, attributeName))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
-        for (const auto &attributeName : options.requiredParameterAttributes)
+
+        bool methodMatchesLookupOptions(const BaseASTVisitor &visitor, const clang::CXXMethodDecl *method, const MethodLookupOptions &options)
         {
-            if (!methodHasParameterAttribute(method, attributeName))
+            if (method == nullptr ||
+                (options.requireBody && !method->hasBody()) ||
+                (options.parameterCount.has_value() && method->getNumParams() != options.parameterCount.value()) ||
+                (options.constQualified.has_value() && method->isConst() != options.constQualified.value()))
             {
                 return false;
             }
-        }
-        return true;
-    }
-
-    int ASTMethodLookup::scoreMethodLookupCandidate(const clang::CXXMethodDecl *method, const MethodLookupOptions &options) const
-    {
-        if (method == nullptr)
-        {
-            return -1;
-        }
-
-        int score = 0;
-        if (options.preferredFirstParamTypeName.has_value() && method->getNumParams() > 0)
-        {
-            const auto paramType = mVisitor.getUnqualifiedType(method->getParamDecl(0)->getType());
-            const std::string firstParamTypeName = const_cast<BaseASTVisitor &>(mVisitor).generateTypeCanonicalName(paramType);
-            if (firstParamTypeName == options.preferredFirstParamTypeName.value())
+            for (const auto &attributeName : options.requiredMethodAttributes)
             {
-                score += 100;
+                if (!visitor.checkAttibuteByName(method, attributeName))
+                {
+                    return false;
+                }
             }
-        }
-        for (const auto &attributeName : options.preferredParameterAttributes)
-        {
-            if (methodHasParameterAttribute(method, attributeName))
+            for (const auto &attributeName : options.requiredParameterAttributes)
             {
-                score += 10;
+                if (!methodHasParameterAttribute(visitor, method, attributeName))
+                {
+                    return false;
+                }
             }
-        }
-        return score;
-    }
-
-    std::string ASTMethodLookup::describeMethodOverload(const clang::CXXMethodDecl *method) const
-    {
-        std::vector<std::string> paramTypes;
-        for (const auto *param : method->parameters())
-        {
-            paramTypes.emplace_back(const_cast<BaseASTVisitor &>(mVisitor).generateTypeCanonicalName(param->getType()));
+            return true;
         }
 
-        std::string signature = method->getQualifiedNameAsString() + "(" + stringJoin(paramTypes, ", ") + ")";
-        if (method->isConst())
+        int scoreMethodLookupCandidate(const BaseASTVisitor &visitor, const clang::CXXMethodDecl *method, const MethodLookupOptions &options)
         {
-            signature += " const";
-        }
-        return signature;
-    }
-
-    std::vector<clang::CXXMethodDecl *> ASTMethodLookup::getMethodsFromClass(const clang::CXXRecordDecl *decl, const std::string &name) const
-    {
-        std::vector<clang::CXXMethodDecl *> methods;
-        if (decl == nullptr)
-        {
-            return methods;
-        }
-        for (auto *method : decl->methods())
-        {
-            if (method->getNameAsString() == name)
+            if (method == nullptr)
             {
-                methods.emplace_back(method);
+                return -1;
             }
+            int score = 0;
+            if (options.preferredFirstParamTypeName.has_value() && method->getNumParams() > 0)
+            {
+                const auto paramType = visitor.getUnqualifiedType(method->getParamDecl(0)->getType());
+                if (const_cast<BaseASTVisitor &>(visitor).generateTypeCanonicalName(paramType) == options.preferredFirstParamTypeName.value())
+                {
+                    score += 100;
+                }
+            }
+            for (const auto &attributeName : options.preferredParameterAttributes)
+            {
+                if (methodHasParameterAttribute(visitor, method, attributeName))
+                {
+                    score += 10;
+                }
+            }
+            return score;
         }
-        return methods;
-    }
 
-    clang::CXXMethodDecl *ASTMethodLookup::getMethodFromClass(const clang::CXXRecordDecl *decl, const std::string &name) const
+        std::string describeMethodOverload(const BaseASTVisitor &visitor, const clang::CXXMethodDecl *method)
+        {
+            std::vector<std::string> paramTypes;
+            for (const auto *param : method->parameters())
+            {
+                paramTypes.emplace_back(const_cast<BaseASTVisitor &>(visitor).generateTypeCanonicalName(param->getType()));
+            }
+            std::string signature = method->getQualifiedNameAsString() + "(" + stringJoin(paramTypes, ", ") + ")";
+            if (method->isConst())
+            {
+                signature += " const";
+            }
+            return signature;
+        }
+    } // namespace
+
+    clang::CXXMethodDecl *BaseASTVisitor::getMethodFromClass(const clang::CXXRecordDecl *decl, std::string_view name) const
     {
         return getMethodFromClass(decl, name, {});
     }
 
-    clang::CXXMethodDecl *ASTMethodLookup::getMethodFromClass(const clang::CXXRecordDecl *decl, const std::string &name, const MethodLookupOptions &options) const
+    clang::CXXMethodDecl *BaseASTVisitor::getMethodFromClass(const clang::CXXRecordDecl *decl, std::string_view name, const MethodLookupOptions &options) const
     {
-        auto methods = getMethodsFromClass(decl, name);
-        std::vector<clang::CXXMethodDecl *> filteredMethods;
-        for (auto *method : methods)
+        if (decl == nullptr)
         {
-            if (methodMatchesLookupOptions(method, options))
+            return nullptr;
+        }
+        std::vector<clang::CXXMethodDecl *> filteredMethods;
+        for (auto *method : decl->methods())
+        {
+            if (method->getNameAsString() == name && methodMatchesLookupOptions(*this, method, options))
             {
                 filteredMethods.emplace_back(method);
             }
@@ -159,7 +121,7 @@ namespace UGLC::CodeGen
         bool uniqueBest = false;
         for (auto *method : filteredMethods)
         {
-            const int score = scoreMethodLookupCandidate(method, options);
+            const int score = scoreMethodLookupCandidate(*this, method, options);
             if (score > bestScore)
             {
                 bestScore = score;
@@ -179,78 +141,53 @@ namespace UGLC::CodeGen
         std::vector<std::string> overloadDescriptions;
         for (auto *method : filteredMethods)
         {
-            overloadDescriptions.emplace_back(describeMethodOverload(method));
+            overloadDescriptions.emplace_back(describeMethodOverload(*this, method));
         }
-        throw std::runtime_error(
-            "Found multiple overloaded functions named \"" + name + "\" in class \"" + decl->getQualifiedNameAsString()
+        reportError(
+            decl,
+            "Found multiple overloaded functions named \"" + std::string(name) + "\" in class \"" + decl->getQualifiedNameAsString()
             + "\" and could not disambiguate them for DSL code generation. Matching overloads: " + stringJoin(overloadDescriptions, "; "));
+        return nullptr;
     }
 
-    MethodLookupOptions ASTMethodLookup::makeCreateMethodLookupOptions() const
+    MethodLookupOptions BaseASTVisitor::makeCreateMethodLookupOptions() const
     {
         MethodLookupOptions options;
-        options.requiredMethodAttributes = {mUGLCTORName};
+        options.requiredMethodAttributes = {std::string(mUGLCTORName)};
         options.requireBody = true;
         return options;
     }
 
-    MethodLookupOptions ASTMethodLookup::makeVertexShaderMethodLookupOptions() const
+    MethodLookupOptions BaseASTVisitor::makeVertexShaderMethodLookupOptions() const
     {
         MethodLookupOptions options;
         options.requireBody = true;
         options.preferredParameterAttributes = {
-            mUGLAttributeVertexInputName + "0",
-            mUGLAttributeVertexIDName,
-            mUGLAttributeInstanceIDName,
-            mUGLAttributeRenderEntityIDName,
-            mUGLAttributeRenderEntityInstanceIDName,
+            std::string(mUGLAttributeVertexInputName) + "0", std::string(mUGLAttributeVertexIDName), std::string(mUGLAttributeInstanceIDName),
+            std::string(mUGLAttributeRenderEntityIDName), std::string(mUGLAttributeRenderEntityInstanceIDName),
         };
         return options;
     }
 
-    MethodLookupOptions ASTMethodLookup::makeFragmentShaderMethodLookupOptions(const std::optional<clang::QualType> &preferredFirstParamType) const
+    MethodLookupOptions BaseASTVisitor::makeFragmentShaderMethodLookupOptions(const std::optional<clang::QualType> &preferredFirstParamType) const
     {
         MethodLookupOptions options;
         options.requireBody = true;
-        options.preferredParameterAttributes = {
-            mUGLAttributeBarycentricsName,
-            mUGLAttributePrimitiveIDName,
-        };
+        options.preferredParameterAttributes = {std::string(mUGLAttributeBarycentricsName), std::string(mUGLAttributePrimitiveIDName)};
         if (preferredFirstParamType.has_value())
         {
-            const auto paramType = mVisitor.getUnqualifiedType(preferredFirstParamType.value());
-            options.preferredFirstParamTypeName = const_cast<BaseASTVisitor &>(mVisitor).generateTypeCanonicalName(paramType);
+            options.preferredFirstParamTypeName = const_cast<BaseASTVisitor *>(this)->generateTypeCanonicalName(getUnqualifiedType(*preferredFirstParamType));
         }
         return options;
     }
 
-    MethodLookupOptions ASTMethodLookup::makeComputeShaderMethodLookupOptions() const
+    MethodLookupOptions BaseASTVisitor::makeComputeShaderMethodLookupOptions() const
     {
         MethodLookupOptions options;
         options.requireBody = true;
         options.preferredParameterAttributes = {
-            mUGLAttributeDispatchThreadIDName,
-            mUGLAttributeGroupThreadIDName,
-            mUGLAttributeGroupIDName,
-            mUGLAttributeGroupIndexName,
+            std::string(mUGLAttributeDispatchThreadIDName), std::string(mUGLAttributeGroupThreadIDName), std::string(mUGLAttributeGroupIDName), std::string(mUGLAttributeGroupIndexName),
         };
-        return options;
-    }
-
-    MethodLookupOptions ASTMethodLookup::makeDomainShaderMethodLookupOptions() const
-    {
-        MethodLookupOptions options;
-        options.requireBody = true;
-        options.preferredParameterAttributes = {
-            mUGLAttributeDomainLocationName,
-        };
-        return options;
-    }
-
-    MethodLookupOptions ASTMethodLookup::makeHullShaderMethodLookupOptions() const
-    {
-        MethodLookupOptions options;
-        options.requireBody = true;
         return options;
     }
 } // namespace UGLC::CodeGen

@@ -103,10 +103,6 @@ namespace GVM::Samples
 
             instance = GVM::RHI::createInstance({
                 .preferredBackend = createInfo.preferredGraphicsBackend,
-                .diagnosticsOverlay = {
-                    .enabled = createInfo.diagnosticsOverlayEnabled
-                                   ? GVM::RHI::True
-                                   : GVM::RHI::False},
             });
             device = instance->createDevice();
             swapchain = instance->createSwapchain({

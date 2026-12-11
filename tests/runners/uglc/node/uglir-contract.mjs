@@ -1,7 +1,6 @@
 /** Required experimental cases are frozen independently of registry selection to detect omissions. */
 export const requiredUglirCaseIds = Object.freeze([
   "experimental-uglir-unoptimized-evaluation-semantics",
-  "experimental-uglir-optimization-option-requires-entry",
   "experimental-uglir-buffer-layout-semantics",
   "experimental-uglir-invalid-layout-float3-storage",
   "experimental-uglir-invalid-layout-struct-tail-storage",
@@ -10,13 +9,12 @@ export const requiredUglirCaseIds = Object.freeze([
   "experimental-uglir-invalid-layout-narrow-uniform-matrix",
   "experimental-uglir-excluded-hull-domain",
   "experimental-uglir-failure-invalidates-stale-artifacts",
-  "experimental-uglir-invariant-validation",
+  "uglc-default-skips-debug-artifacts",
   "experimental-uglir-undefined-function",
   "experimental-uglir-invalid-destructor",
   "experimental-uglir-invalid-integer-width",
   "experimental-uglir-invalid-floating-width",
   "experimental-uglir-compute-basic-msl-direct-spirv",
-  "experimental-uglir-compute-basic-shadow",
   "experimental-uglir-compute-control-flow-direct-spirv-artifact",
   "experimental-uglir-concepts-requires-policy",
   "experimental-uglir-evaluation-semantics",

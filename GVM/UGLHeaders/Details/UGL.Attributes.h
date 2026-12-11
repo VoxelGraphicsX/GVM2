@@ -12,7 +12,11 @@
  *   UGL_ATTR_INDEX_FUNC(0,1,2,3)        → "UGL_ATTR_INDEX_FUNC0,1,2,3"
  *   UGL_ATTR_INDEX_FUNC(foo, bar, baz)  → "UGL_ATTR_INDEX_FUNCfoo,bar,baz"
  */
+#ifdef DISABLE_UGL
+#define UGL_ATTR_INDEX_FUNC(name, ...)
+#else
 #define UGL_ATTR_INDEX_FUNC(name, ...) clang::annotate(__VA_OPT__(UGL_STR_ARGS(name(__VA_ARGS__))))
+#endif
 
 
 // ---------- 基础工具宏 ----------
@@ -23,11 +27,20 @@
 #define UGL_STR(x) UGL_STR_(x) // 第 2 层：让参数先被展开，再进入 STR_
 
 // ---------- 你的需求宏 ----------
+#ifdef DISABLE_UGL
+#define UGL_ATTR_INDEX(x, n)
+#define UGL_ATTR(x)
+#else
 #define UGL_ATTR_INDEX(x, n) clang::annotate(UGL_STR(UGL_CAT(x, n)))
 #define UGL_ATTR(x) clang::annotate(#x)
+#endif
 
 /** Marks an execution declaration whose argument prefix UGLC validates against its constructor. */
+#ifdef DISABLE_UGL
+#define UGL_ARGUMENTS_CALL
+#else
 #define UGL_ARGUMENTS_CALL [[UGL_ATTR(UGLARGUMENTSCALL)]]
+#endif
 
 
 #define Slot0 UGL_ATTR_INDEX(Slot, 0)
@@ -41,9 +54,6 @@
 
 // Args0 through Args63 are native UGLC attributes, not preprocessor macros.
 // This preserves C++ identifiers such as EASTL template parameters named Args1.
-
-#define VertexInput0 UGL_ATTR_INDEX(VertexInput, 0)
-
 
 #define Binding0 UGL_ATTR_INDEX(Binding, 0)
 #define Binding1 UGL_ATTR_INDEX(Binding, 1)
@@ -78,6 +88,21 @@
 #define Binding30 UGL_ATTR_INDEX(Binding, 30)
 #define Binding31 UGL_ATTR_INDEX(Binding, 31)
 
+#define Export UGL_ATTR(Export)
+
+#ifdef DISABLE_UGL
+#ifndef IN
+#define IN
+#endif
+#ifndef OUT
+#define OUT
+#endif
+#ifndef INOUT
+#define INOUT
+#endif
+#else
+#define VertexInput0 UGL_ATTR_INDEX(VertexInput, 0)
+
 #define Position UGL_ATTR(Position)
 /** Vertex clip planes; declare a float array of one to eight elements. */
 // The portable eight-plane contract follows Vulkan's minimum maxClipDistances:
@@ -91,7 +116,6 @@
 #define PrimitiveID UGL_ATTR(PrimitiveID)
 #define OutputControlPointID UGL_ATTR(OutputControlPointID)
 #define DomainLocation UGL_ATTR(DomainLocation)
-#define OutputControlPointID UGL_ATTR(OutputControlPointID)
 #define TessDomain(x) UGL_ATTR_INDEX_FUNC(TessDomain, x)
 #define TessDomainTriangle UGL_STR_ARGS(TessDomainTriangle)
 #define TessPartition(x) UGL_ATTR_INDEX_FUNC(TessPartition, x)
@@ -110,9 +134,6 @@
 #define Attribute5 UGL_ATTR_INDEX(Attribute, 5)
 #define Attribute6 UGL_ATTR_INDEX(Attribute, 6)
 #define Attribute7 UGL_ATTR_INDEX(Attribute, 7)
-
-
-#define Export UGL_ATTR(Export)
 
 
 #define DispatchThreadID UGL_ATTR(DispatchThreadID)
@@ -136,12 +157,9 @@
 
 #define INOUT [[UGL_ATTR(INOUT)]]
 
-#define LocalWorkGroupSize(x, y, z) UGL_ATTR_INDEX_FUNC(LocalWorkGroupSize, x, y, z)
+#define LocalWorkGroupSize(x, y, z) clang::annotate("LocalWorkGroupSize", x, y, z)
 
 #define InstanceID UGL_ATTR(InstanceID)
-
-
-#define PrimitiveID UGL_ATTR(PrimitiveID)
 
 
 #define RenderEntityInstanceID UGL_ATTR(RenderEntityInstanceID)
@@ -161,6 +179,7 @@
 #define PixelLocalInput UGL_ATTR(PixelLocalInput)
 #define PixelCoord UGL_ATTR(PixelCoord)
 #define SampleIndex UGL_ATTR(SampleIndex)
+#endif
 
 
 #endif // UGL_ATTR_INDEXIBUTES_HPP

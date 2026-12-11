@@ -57,6 +57,20 @@ function(gvm_provide_shared_dependencies)
         )
 
         set(_gvm_config_include "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/dependencies/include")
+        set_target_properties(EASTL PROPERTIES
+            POSITION_INDEPENDENT_CODE ON
+            CXX_VISIBILITY_PRESET hidden
+            VISIBILITY_INLINES_HIDDEN ON
+        )
+        # Mark pinned third-party EASTL/EABase headers as SYSTEM so newer toolchains (e.g. Clang 21) do not emit upstream warnings in consumer TUs.
+        foreach(_gvm_sys_target EABase EASTL)
+            if(TARGET ${_gvm_sys_target})
+                get_target_property(_gvm_sys_inc ${_gvm_sys_target} INTERFACE_INCLUDE_DIRECTORIES)
+                if(_gvm_sys_inc)
+                    set_property(TARGET ${_gvm_sys_target} APPEND PROPERTY INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_gvm_sys_inc}")
+                endif()
+            endif()
+        endforeach()
         target_include_directories(EASTL PUBLIC "${_gvm_config_include}")
         target_compile_definitions(EASTL PUBLIC
             EASTL_USER_CONFIG_HEADER="GVM/Dependencies/EASTLConfig.h"

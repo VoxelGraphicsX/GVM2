@@ -15,7 +15,18 @@ namespace GVM::Samples
         DesktopSdl,
         AndroidNative,
         OhosXComponent,
+        IosMetalLayer,
     };
+
+    /// Returns the default graphics backend for the current target platform.
+    inline constexpr GVM::RHI::GraphicsBackend defaultSampleGraphicsBackend() noexcept
+    {
+#if defined(__APPLE__)
+        return GVM::RHI::GraphicsBackend::Metal;
+#else
+        return GVM::RHI::GraphicsBackend::Vulkan;
+#endif
+    }
 
     /// Describes the window or native surface requested by a sample application.
     struct SampleWindowCreateInfo
@@ -26,7 +37,7 @@ namespace GVM::Samples
         bool resizable = true;
         bool highDpi = true;
         SampleWindowBackend backend = SampleWindowBackend::DesktopSdl;
-        GVM::RHI::GraphicsBackend preferredGraphicsBackend = GVM::RHI::GraphicsBackend::Vulkan;
+        GVM::RHI::GraphicsBackend preferredGraphicsBackend = defaultSampleGraphicsBackend();
         GVM::RHI::NativeSurfaceDescriptor nativeSurface = {};
     };
 

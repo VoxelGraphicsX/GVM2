@@ -1,113 +1,66 @@
 #include "MComputePassEncoder.hpp"
 #include "MBindGroup.hpp"
-#include "MBufferTableLayout.hpp"
 #include "MBuffer.hpp"
 #include "MCommandEncoder.hpp"
 #include "MComputePipeline.hpp"
 #include "MDevice.hpp"
-#include "MPipelineLayout.hpp"
 #include "MEnumUtils.hpp"
 #include "MQuerySet.hpp"
 #include "MTexture.hpp"
 #include <GVMRHI/Private/ArgumentValidation.hpp>
+#include <GVMRHI/Private/BufferCopyMultipleRegionExecutor.hpp>
+
 namespace GVM::RHI::Metal
 {
-    namespace
-    {
-        void configureComputeTimestampWrites(MTL::ComputePassDescriptor *nativeDescriptor, const PassTimestampWrites &timestampWrites)
-        {
-            MQuerySet *querySet = validateMetalTimestampWrites("MComputePassEncoder::init", timestampWrites);
-            if (querySet == nullptr)
-            {
-                return;
-            }
-            auto *attachment = nativeDescriptor->sampleBufferAttachments()->object(0);
-            attachment->setSampleBuffer(querySet->getNativeCounterSampleBuffer());
-            attachment->setStartOfEncoderSampleIndex(toMetalCounterSampleIndex(timestampWrites.beginningOfPassWriteIndex));
-            attachment->setEndOfEncoderSampleIndex(toMetalCounterSampleIndex(timestampWrites.endOfPassWriteIndex));
-        }
-
-        void configureComputePassCounterWrites(MTL::ComputePassDescriptor *nativeDescriptor, const PassCounterWrites &counterWrites)
-        {
-            MQuerySet *stageQuerySet = validateMetalPassCounterWrites(
-                "MComputePassEncoder::init",
-                QueryType::PassCounterStageUtilization,
-                counterWrites.stageUtilizationQuerySet,
-                counterWrites.stageUtilizationBeginIndex,
-                counterWrites.stageUtilizationEndIndex);
-            if (stageQuerySet != nullptr)
-            {
-                auto *attachment = nativeDescriptor->sampleBufferAttachments()->object(1);
-                attachment->setSampleBuffer(stageQuerySet->getNativeCounterSampleBuffer());
-                attachment->setStartOfEncoderSampleIndex(toMetalCounterSampleIndex(counterWrites.stageUtilizationBeginIndex));
-                attachment->setEndOfEncoderSampleIndex(toMetalCounterSampleIndex(counterWrites.stageUtilizationEndIndex));
-            }
-
-            MQuerySet *statisticQuerySet = validateMetalPassCounterWrites(
-                "MComputePassEncoder::init",
-                QueryType::PassCounterStatistic,
-                counterWrites.statisticQuerySet,
-                counterWrites.statisticBeginIndex,
-                counterWrites.statisticEndIndex);
-            if (statisticQuerySet != nullptr)
-            {
-                auto *attachment = nativeDescriptor->sampleBufferAttachments()->object(2);
-                attachment->setSampleBuffer(statisticQuerySet->getNativeCounterSampleBuffer());
-                attachment->setStartOfEncoderSampleIndex(toMetalCounterSampleIndex(counterWrites.statisticBeginIndex));
-                attachment->setEndOfEncoderSampleIndex(toMetalCounterSampleIndex(counterWrites.statisticEndIndex));
-            }
-        }
-
-        bool hasComputePassCounterWrites(const PassCounterWrites &counterWrites)
-        {
-            return counterWrites.stageUtilizationQuerySet != nullptr || counterWrites.statisticQuerySet != nullptr;
-        }
-    } // namespace
-
-    MComputePassEncoder::MComputePassEncoder()
-    {
-    }
+    MComputePassEncoder::MComputePassEncoder() = default;
 
     MComputePassEncoder::~MComputePassEncoder()
     {
-        if (mNativeComputeEncoder != nullptr) { mNativeComputeEncoder->release(); }
+        GVM_REQUIRE(mEnded, "MComputePassEncoder destroyed without calling end().");
+        if (mNativeComputeEncoder != nullptr)
+        {
+            mNativeComputeEncoder->release();
+            mNativeComputeEncoder = nullptr;
+        }
     }
 
-    void MComputePassEncoder::init(MDevice *device, GVM::RHI::CommandEncoder commandEncoder, const ComputePassDescriptor &descriptor)
+    void MComputePassEncoder::init(MDevice *device, MCommandEncoder *commandEncoder, const ComputePassDescriptor &descriptor)
     {
         const auto autoreleasePool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-        this->mDevice = device;
-        this->mWeakCommandEncoder = eastl::static_pointer_cast<GVM::RHI::Metal::MCommandEncoder>(commandEncoder).get();
-        this->mCommandBuffer = mWeakCommandEncoder->getNativeCommandEncoder();
-        this->mLabelName = descriptor.label;
-        mValidator.init(descriptor.label, Private::ComputePassLimits{.maxBindGroups = MetalBindGroupCount});
+        mDevice = device;
+        mWeakCommandEncoder = commandEncoder;
+        mCommandBuffer = mWeakCommandEncoder->getNativeCommandEncoder();
+        mLabelName = descriptor.label;
 
-        if (descriptor.timestampWrites.querySet == nullptr && !hasComputePassCounterWrites(descriptor.counterWrites))
+        if (!hasMetalPassQueryWrites(descriptor.timestampWrites, descriptor.counterWrites))
         {
-            this->mNativeComputeEncoder = this->mCommandBuffer->computeCommandEncoder();
+            mNativeComputeEncoder = mCommandBuffer->computeCommandEncoder();
         }
         else
         {
-            auto *computePassDescriptor = MTL::ComputePassDescriptor::alloc()->init();
-            configureComputeTimestampWrites(computePassDescriptor, descriptor.timestampWrites);
-            configureComputePassCounterWrites(computePassDescriptor, descriptor.counterWrites);
-            if (descriptor.timestampWrites.querySet != nullptr)
-            {
-                mWeakCommandEncoder->retainQuerySet(descriptor.timestampWrites.querySet);
-            }
-            if (descriptor.counterWrites.stageUtilizationQuerySet != nullptr)
-            {
-                mWeakCommandEncoder->retainQuerySet(descriptor.counterWrites.stageUtilizationQuerySet);
-            }
-            if (descriptor.counterWrites.statisticQuerySet != nullptr)
-            {
-                mWeakCommandEncoder->retainQuerySet(descriptor.counterWrites.statisticQuerySet);
-            }
-            this->mNativeComputeEncoder = this->mCommandBuffer->computeCommandEncoder(computePassDescriptor);
-            computePassDescriptor->release();
+            const auto desc = NS::TransferPtr(MTL::ComputePassDescriptor::alloc()->init());
+            configureMetalPassQueryWrites(
+                "MComputePassEncoder::init", "MComputePassEncoder::init",
+                descriptor.timestampWrites, descriptor.counterWrites,
+                [&](uint32_t slot, MQuerySet *qs, uint32_t beginIdx, uint32_t endIdx, bool)
+                {
+                    auto *att = desc->sampleBufferAttachments()->object(slot);
+                    att->setSampleBuffer(qs->getNativeCounterSampleBuffer());
+                    att->setStartOfEncoderSampleIndex(toMetalCounterSampleIndex(beginIdx));
+                    att->setEndOfEncoderSampleIndex(toMetalCounterSampleIndex(endIdx));
+                },
+                [&](const QuerySet &qs) { mWeakCommandEncoder->retainQuerySet(qs); });
+            mNativeComputeEncoder = mCommandBuffer->computeCommandEncoder(desc.get());
         }
-        this->mNativeComputeEncoder->retain();
-        if (descriptor.label.empty() == false)
+        mNativeComputeEncoder->retain();
+        if (mWeakCommandEncoder != nullptr)
+        {
+            if (MTL::Fence *fence = mWeakCommandEncoder->getBindlessWriteFence())
+            {
+                mNativeComputeEncoder->waitForFence(fence);
+            }
+        }
+        if (!descriptor.label.empty())
         {
             mNativeComputeEncoder->setLabel(NS::String::string(descriptor.label.c_str(), NS::UTF8StringEncoding));
         }
@@ -115,141 +68,195 @@ namespace GVM::RHI::Metal
 
     void MComputePassEncoder::setPipeline(ComputePipeline pipeline)
     {
-        ensureOpen("MComputePassEncoder::setPipeline");
-        const auto *selectedPipeline = static_cast<MComputePipeline *>(pipeline.get());
-        const PipelineLayout selectedLayout = selectedPipeline != nullptr ? selectedPipeline->getLayout() : PipelineLayout{};
-        const auto *selectedLayoutImpl = static_cast<MPipelineLayout *>(selectedLayout.get());
-        mValidator.setPipeline(pipeline, selectedLayout, selectedLayoutImpl != nullptr ? &selectedLayoutImpl->getDescriptor() : nullptr);
-        const auto autoreleasePool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-        if (mCacheData.pipeline == nullptr || mCacheData.pipeline != pipeline)
+        GVM_REQUIRE(!mEnded, "MComputePassEncoder::setPipeline called on an ended pass.");
+        GVM_REQUIRE(pipeline != nullptr, "MComputePassEncoder::setPipeline requires a non-null compute pipeline.");
+        const auto *selected = static_cast<MComputePipeline *>(pipeline.get());
+        if (mCacheData.pipeline != pipeline)
         {
             mCacheData.pipeline = pipeline;
             mCacheData.bindgroups.clear();
             mCurrentArguments = nullptr;
-
-            auto pNativePipeline = eastl::static_pointer_cast<MComputePipeline>(pipeline)->getNativePipelineState();
-            this->mNativeComputeEncoder->setComputePipelineState(pNativePipeline);
-            mLastThreadGroupSize = eastl::static_pointer_cast<MComputePipeline>(pipeline)->getLocalThreadGroupSize();
+            mCurrentArgumentsWriteBindlessTexture = false;
+            mCurrentBindGroupWritesBindlessTexture = false;
+            mNativeComputeEncoder->setComputePipelineState(selected->getNativePipelineState());
+            mLastThreadGroupSize = selected->getLocalThreadGroupSize();
         }
     }
 
     void MComputePassEncoder::setBindGroup(BindGroup group, uint32_t groupIndex)
     {
-        ensureOpen("MComputePassEncoder::setBindGroup");
-        mValidator.checkBindGroup(group, groupIndex);
-        const auto autoreleasePool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-        const auto &it = mCacheData.bindgroups.find(groupIndex);
-        bool doBindgroup = false;
-        if (it != mCacheData.bindgroups.end() && it->second != group)
+        GVM_REQUIRE(!mEnded, "MComputePassEncoder::setBindGroup called on an ended pass.");
+        GVM_REQUIRE(group != nullptr && groupIndex < MetalBindGroupCount,
+            "MComputePassEncoder::setBindGroup requires a valid bind group within MetalBindGroupCount.");
+        auto *bindGroup = static_cast<MBindGroup *>(group.get());
+        const auto it = mCacheData.bindgroups.find(groupIndex);
+        if (it == mCacheData.bindgroups.end() || it->second != group)
         {
-            doBindgroup = true;
             mCacheData.bindgroups[groupIndex] = group;
+            if (mWeakCommandEncoder != nullptr)
+            {
+                mWeakCommandEncoder->retainBindGroup(group);
+            }
+            bindGroup->trackUsage(mNativeComputeEncoder);
+            mNativeComputeEncoder->setBuffer(bindGroup->getNativeBuffer(), 0u, groupIndex);
         }
-        if (it == mCacheData.bindgroups.end())
+        if (bindGroup->writesComputeBindless())
         {
-            mCacheData.bindgroups.emplace(groupIndex, group);
-            doBindgroup = true;
+            mWroteBindlessTexture = true;
+            mCurrentBindGroupWritesBindlessTexture = true;
         }
-        if (doBindgroup)
+        else
         {
-            eastl::static_pointer_cast<MBindGroup>(group)->trackUsage(this->mNativeComputeEncoder);
-            this->mNativeComputeEncoder->setBuffer(eastl::static_pointer_cast<MBindGroup>(group)->getNativeBuffer(), 0, groupIndex);
+            mCurrentBindGroupWritesBindlessTexture = false;
+            for (const auto &entry : mCacheData.bindgroups)
+            {
+                auto *boundGroup = static_cast<MBindGroup *>(entry.second.get());
+                if (boundGroup != nullptr && boundGroup->writesComputeBindless())
+                {
+                    mCurrentBindGroupWritesBindlessTexture = true;
+                    break;
+                }
+            }
         }
-        const auto *bindGroup = static_cast<MBindGroup *>(group.get());
-        mValidator.setBindGroup(group, groupIndex, bindGroup->getDescriptor().layout, bindGroup->getComputeTextureUses());
     }
 
     void MComputePassEncoder::setArguments(Arguments arguments)
     {
-        ensureOpen("MComputePassEncoder::setArguments");
-        if (mEnded)
-        {
-            throw std::logic_error("Select a compute pipeline before recording Args on an open pass.");
-        }
-        auto *snapshot = dynamic_cast<MArguments *>(arguments.get());
-        if (snapshot == nullptr)
-        {
-            throw std::invalid_argument("Compute Args snapshot does not belong to the selected pipeline layout.");
-        }
-        mValidator.checkArguments(snapshot->getLayout());
-        const auto allocation = mWeakCommandEncoder->allocateArguments(arguments);
+        GVM_REQUIRE(!mEnded, "MComputePassEncoder::setArguments called on an ended pass.");
+        GVM_REQUIRE(mCacheData.pipeline != nullptr, "MComputePassEncoder::setArguments requires a bound compute pipeline.");
+        auto *snapshot = static_cast<MArguments *>(arguments.get());
+        GVM_REQUIRE(snapshot != nullptr, "Compute Args snapshot cannot be null.");
+        const auto *pipeline = static_cast<const MComputePipeline *>(mCacheData.pipeline.get());
+        GVM_REQUIRE(snapshot->getLayout() == pipeline->getLayout(),
+            "Compute Args snapshot does not belong to the selected pipeline layout.");
+        const auto allocation = mWeakCommandEncoder->allocateArguments(eastl::move(arguments));
         snapshot->trackUsage(*mNativeComputeEncoder);
         if (allocation.buffer != nullptr)
         {
             mNativeComputeEncoder->setBuffer(allocation.buffer, allocation.offset, MetalArgumentRootBufferIndex);
         }
         mCurrentArguments = snapshot;
-        mValidator.setArguments(snapshot->getComputeTextureUses());
+        mCurrentArgumentsWriteBindlessTexture = snapshot->writesComputeBindless();
+        if (mCurrentArgumentsWriteBindlessTexture)
+        {
+            mWroteBindlessTexture = true;
+        }
     }
 
     bool MComputePassEncoder::pipelineDeclaresArguments() const
     {
         const auto *pipeline = static_cast<MComputePipeline *>(mCacheData.pipeline.get());
         return pipeline != nullptr && pipeline->getLayout() != nullptr &&
-            static_cast<MPipelineLayout *>(pipeline->getLayout().get())->getDescriptor().arguments.byteSize != 0;
+            static_cast<MPipelineLayout *>(pipeline->getLayout().get())->getDescriptor().arguments.byteSize != 0u;
     }
 
     void MComputePassEncoder::dispatchWorkgroups(uint32_t x, uint32_t y, uint32_t z)
     {
-        ensureOpen("MComputePassEncoder::dispatchWorkgroups");
-        mValidator.checkDispatch(x, y, z);
-        const auto autoreleasePool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-        this->mNativeComputeEncoder->dispatchThreadgroups(MTL::Size(x, y, z), mLastThreadGroupSize);
+        GVM_REQUIRE(!mEnded, "MComputePassEncoder::dispatchWorkgroups called on an ended pass.");
+        GVM_REQUIRE(mCacheData.pipeline != nullptr, "MComputePassEncoder::dispatchWorkgroups requires a bound compute pipeline.");
+        Private::requireArgumentSnapshot(pipelineDeclaresArguments(), mCurrentArguments != nullptr);
+        if (x == 0u || y == 0u || z == 0u)
+        {
+            return;
+        }
+        if (mPendingBindlessTextureBarrier)
+        {
+            mNativeComputeEncoder->memoryBarrier(MTL::BarrierScopeTextures);
+            mPendingBindlessTextureBarrier = false;
+        }
+        mNativeComputeEncoder->dispatchThreadgroups(MTL::Size(x, y, z), mLastThreadGroupSize);
+        if (mCurrentArgumentsWriteBindlessTexture || mCurrentBindGroupWritesBindlessTexture)
+        {
+            mPendingBindlessTextureBarrier = true;
+        }
     }
 
     void MComputePassEncoder::dispatchWorkgroupsIndirect(BufferRange indirectBuffer)
     {
-        ensureOpen("MComputePassEncoder::dispatchWorkgroupsIndirect");
-        if (mEnded)
-        {
-            throw std::logic_error("Indirect dispatch requires a pipeline on an open compute pass.");
-        }
-        mValidator.checkDispatchIndirect(indirectBuffer);
+        GVM_REQUIRE(!mEnded, "MComputePassEncoder::dispatchWorkgroupsIndirect called on an ended pass.");
         auto &source = resolveBufferRange(*mDevice, indirectBuffer, BufferUsage::Indirect, 4u);
+        GVM_REQUIRE(indirectBuffer.size >= 12u, "Indirect dispatch buffer range must be at least 12 bytes.");
+        if (mWeakCommandEncoder != nullptr)
+        {
+            mWeakCommandEncoder->retainBuffer(indirectBuffer.buffer);
+        }
         recordDispatchIndirect(*source.getNativeBuffer(), indirectBuffer.offset);
+    }
+
+    void MComputePassEncoder::copyBufferToBufferMultipleRegion(Buffer source, Buffer destination, Buffer regions, uint32_t regionCount)
+    {
+        GVM_REQUIRE(!mEnded, "MComputePassEncoder::copyBufferToBufferMultipleRegion called on an ended pass.");
+        if (regionCount == 0u)
+        {
+            return;
+        }
+        auto *srcBuf = static_cast<MBuffer *>(source.get());
+        auto *dstBuf = static_cast<MBuffer *>(destination.get());
+        auto *regBuf = static_cast<MBuffer *>(regions.get());
+        GVM_REQUIRE(srcBuf != nullptr && srcBuf->getNativeBuffer() != nullptr && &srcBuf->getDevice() == mDevice &&
+            dstBuf != nullptr && dstBuf->getNativeBuffer() != nullptr && &dstBuf->getDevice() == mDevice &&
+            regBuf != nullptr && regBuf->getNativeBuffer() != nullptr && &regBuf->getDevice() == mDevice,
+            "MComputePassEncoder::copyBufferToBufferMultipleRegion requires live buffers from the same device.");
+        Private::BufferCopyMultipleRegionInputs inputs = {};
+        inputs.source = source;
+        inputs.destination = destination;
+        inputs.regions = regions;
+        inputs.sourceUsage = srcBuf->getUsage();
+        inputs.destinationUsage = dstBuf->getUsage();
+        inputs.regionsUsage = regBuf->getUsage();
+        inputs.regionCount = regionCount;
+        Private::validateBufferCopyMultipleRegion(inputs);
+        if (mWeakCommandEncoder != nullptr)
+        {
+            mWeakCommandEncoder->retainBuffer(source);
+            mWeakCommandEncoder->retainBuffer(destination);
+            mWeakCommandEncoder->retainBuffer(regions);
+        }
+        Private::encodeBufferCopyMultipleRegion(*mDevice, *this, mDevice->getOrCreateBufferCopyMultipleRegionResources(), inputs);
     }
 
     void MComputePassEncoder::recordDispatchIndirect(MTL::Buffer &buffer, uint64_t offset)
     {
-        if (mEnded || mCacheData.pipeline == nullptr)
-        {
-            throw std::logic_error("Indirect dispatch requires a pipeline on an open compute pass.");
-        }
+        GVM_REQUIRE(!mEnded && mCacheData.pipeline != nullptr,
+            "Indirect dispatch requires a pipeline on an open compute pass.");
         Private::requireArgumentSnapshot(pipelineDeclaresArguments(), mCurrentArguments != nullptr);
-        if (buffer.device() != mDevice->getNativeDevice())
+        GVM_REQUIRE(buffer.device() == mDevice->getNativeDevice(),
+            "Indirect dispatch requires a native buffer from the same device.");
+        if (mPendingBindlessTextureBarrier)
         {
-            throw std::invalid_argument("Indirect dispatch requires a native buffer from the same device.");
+            mNativeComputeEncoder->memoryBarrier(MTL::BarrierScopeTextures);
+            mPendingBindlessTextureBarrier = false;
         }
         mNativeComputeEncoder->dispatchThreadgroups(&buffer, offset, mLastThreadGroupSize);
+        if (mCurrentArgumentsWriteBindlessTexture || mCurrentBindGroupWritesBindlessTexture)
+        {
+            mPendingBindlessTextureBarrier = true;
+        }
     }
 
     void MComputePassEncoder::end()
     {
-        const auto autoreleasePool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         if (mEnded)
         {
             return;
         }
-        this->mNativeComputeEncoder->endEncoding();
+        if (mWroteBindlessTexture && mWeakCommandEncoder != nullptr)
+        {
+            if (MTL::Fence *fence = mWeakCommandEncoder->acquireBindlessWriteFence())
+            {
+                mNativeComputeEncoder->updateFence(fence);
+            }
+        }
+        mNativeComputeEncoder->endEncoding();
         if (mWeakCommandEncoder != nullptr)
         {
             mWeakCommandEncoder->notifyPassEnded();
         }
         mCurrentArguments = nullptr;
+        mCacheData = {};
+        mCurrentArgumentsWriteBindlessTexture = false;
+        mCurrentBindGroupWritesBindlessTexture = false;
+        mPendingBindlessTextureBarrier = false;
         mEnded = true;
     }
-
-    MTL::ComputeCommandEncoder *MComputePassEncoder::getNativeEncoder() const
-    {
-        return this->mNativeComputeEncoder;
-    }
-
-    void MComputePassEncoder::ensureOpen(const char *apiName) const
-    {
-        if (mEnded)
-        {
-            throw std::runtime_error((eastl::string(apiName) + " was called on an ended compute pass encoder.").c_str());
-        }
-    }
-
 } // namespace GVM::RHI::Metal

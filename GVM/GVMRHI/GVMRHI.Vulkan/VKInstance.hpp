@@ -2,7 +2,6 @@
 #include <EASTL/atomic.h>
 
 #include "VKCommon.hpp"
-#include "VKDefines.hpp"
 
 #include "Private/GVMRHIDefines.hpp"
 
@@ -11,7 +10,7 @@
 
 namespace GVM::RHI::Vulkan
 {
-    class VKInstance final : public InstanceImpl
+    class GVM_RHI_TEST_API VKInstance final : public InstanceImpl
     {
     public:
         VKInstance();

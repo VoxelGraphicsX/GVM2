@@ -53,7 +53,7 @@ namespace UGL
         UGL_MAKE_TEXTURE_FORMAT(BGRA8Unorm, half4)
         UGL_MAKE_TEXTURE_FORMAT(BGRA8UnormSrgb, half4)
         UGL_MAKE_TEXTURE_FORMAT(PreferredSwapchain, half4)
-        UGL_MAKE_TEXTURE_FORMAT(RGB10A2Uint, uint2)
+        UGL_MAKE_TEXTURE_FORMAT(RGB10A2Uint, uint4)
         UGL_MAKE_TEXTURE_FORMAT(RGB10A2Unorm, half4)
         UGL_MAKE_TEXTURE_FORMAT(RG11B10Ufloat, half3)
         UGL_MAKE_TEXTURE_FORMAT(RGB9E5Ufloat, half4)

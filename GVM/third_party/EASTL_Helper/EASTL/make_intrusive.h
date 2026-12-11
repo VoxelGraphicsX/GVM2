@@ -1,6 +1,7 @@
 #ifndef EASTL_HELPER_EASTL_MAKE_INTRUSIVE_H
 #define EASTL_HELPER_EASTL_MAKE_INTRUSIVE_H
 #include <EASTL/intrusive_ptr.h>
+#include <utility>
 namespace eastl
 {
 

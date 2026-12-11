@@ -42,10 +42,8 @@ namespace GVM::RHI::Metal
         MIndirectBufferConvertShaderExecutorImpl();
         ~MIndirectBufferConvertShaderExecutorImpl();
         void init(MDevice *device, const MIndirectBufferConvertShaderExecutorDescriptor &descriptor);
-        void execute(CommandEncoder encoder, const eastl::string &renderpassLabel, const eastl::vector<MIndirectIndexedRenderCommandConvertOptions> &options);
-        void resetICB(BlitPassEncoder encoder, const MIndirectIndexedRenderCommandConvertOptions &options);
-        void convertICB(ComputePassEncoder encoder, const MIndirectIndexedRenderCommandConvertOptions &options);
-        void optimizeICB(BlitPassEncoder encoder, const MIndirectIndexedRenderCommandConvertOptions &options);
+        /** Encodes native reset, compute conversion, and optimize passes directly onto commandBuffer. */
+        void execute(MTL::CommandBuffer &commandBuffer, const eastl::string &renderpassLabel, const eastl::vector<MIndirectIndexedRenderCommandConvertOptions> &options);
         static constexpr uint32_t MaxThreads = 8192u;
 
     private:

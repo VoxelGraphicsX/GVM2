@@ -1,34 +1,27 @@
 #include "VKRenderPipeline.hpp"
 
-#include "VKDevice.hpp"
-#include "VKBindGroupLayout.hpp"
-#include "VKEnumUtils.hpp"
-#include "VKPipelineLayout.hpp"
 #include "VKArguments.hpp"
-#include "VKShaderModule.hpp"
-#include "VKShaderReflection.hpp"
+#include "VKBindGroup.hpp"
+#include "VKDevice.hpp"
+#include "VKEnumUtils.hpp"
 #include "VKRenderToSwapchainShaders.hpp"
+#include "VKShaderReflection.hpp"
 #include "Private/PixelLocalPassAccess.hpp"
 
 #include <EASTL/algorithm.h>
 #include <EASTL/string.h>
-#include <stdexcept>
 
 namespace GVM::RHI::Vulkan
 {
     namespace
     {
+        /** Returns true when a primitive topology uses strip restart semantics. */
         bool isStripTopology(PrimitiveTopology topology)
         {
             return topology == PrimitiveTopology::LineStrip || topology == PrimitiveTopology::TriangleStrip;
         }
 
-        /// Resolves the Vulkan color-output ABI for render pipeline creation.
-        eastl::vector<ColorTargetState> resolveVulkanPipelineColorTargets(const RenderPipelineDescriptor &descriptor)
-        {
-            return descriptor.fragment.targets;
-        }
-
+        /** Synthesizes the internal fullscreen vertex shader used by vertex-less pixelLocal pipelines. */
         ShaderModule createPixelLocalFullscreenVertexShader(VKDevice &device, const RenderPipelineDescriptor &descriptor)
         {
             const eastl::string label = descriptor.label.empty()
@@ -42,7 +35,7 @@ namespace GVM::RHI::Vulkan
             });
         }
 
-        /// Owns the transient arrays and state records referenced by a Vulkan graphics pipeline create-info.
+        /** Owns the transient arrays and state records referenced by a Vulkan graphics pipeline create-info. */
         struct GraphicsPipelineCreateInfoStorage
         {
             eastl::vector<vk::PipelineShaderStageCreateInfo> shaderStages;
@@ -56,392 +49,254 @@ namespace GVM::RHI::Vulkan
             vk::PipelineDepthStencilStateCreateInfo depthStencilState = {};
             eastl::vector<vk::PipelineColorBlendAttachmentState> colorBlendAttachments;
             vk::PipelineColorBlendStateCreateInfo colorBlendState = {};
-            eastl::vector<vk::DynamicState> dynamicStates;
+            vk::DynamicState dynamicStates[2] = {vk::DynamicState::eViewport, vk::DynamicState::eScissor};
             vk::PipelineDynamicStateCreateInfo dynamicState = {};
             vk::PipelineTessellationStateCreateInfo tessellationState = {};
             vk::GraphicsPipelineCreateInfo createInfo = {};
         };
 
-        /// Builds one complete Vulkan graphics pipeline create-info from an RHI render pipeline descriptor.
-        void buildGraphicsPipelineCreateInfo(
-            GraphicsPipelineCreateInfoStorage &storage,
-            const RenderPipelineDescriptor &descriptor,
-            vk::PipelineLayout nativePipelineLayout,
-            vk::RenderPass renderPass,
-            uint32_t subpassIndex)
+        /** Appends one shader stage entry to a graphics pipeline stage list. */
+        void appendShaderStage(
+            eastl::vector<vk::PipelineShaderStageCreateInfo> &stages, vk::ShaderStageFlagBits stage,
+            const ShaderModule &moduleHandle, const eastl::string &entryPoint)
         {
-            storage = GraphicsPipelineCreateInfoStorage{};
+            stages.push_back(vk::PipelineShaderStageCreateInfo{
+                {}, stage, static_cast<const VKShaderModule &>(*moduleHandle).getNativeShaderModule(), entryPoint.c_str()});
+        }
 
-            const auto &vertexShader = static_cast<const VKShaderModule &>(*descriptor.vertex.module);
-            const auto &fragmentShader = static_cast<const VKShaderModule &>(*descriptor.fragment.module);
-
-            storage.shaderStages.reserve(descriptor.tessellation.has_value() ? 4u : 2u);
-            storage.shaderStages.push_back(vk::PipelineShaderStageCreateInfo{
-                {},
-                vk::ShaderStageFlagBits::eVertex,
-                vertexShader.getNativeShaderModule(),
-                descriptor.vertex.entryPoint.c_str()});
-
+        /** Builds one complete Vulkan graphics pipeline create-info from an RHI render pipeline descriptor. */
+        void buildGraphicsPipelineCreateInfo(
+            GraphicsPipelineCreateInfoStorage &s, const RenderPipelineDescriptor &descriptor,
+            vk::PipelineLayout nativePipelineLayout, vk::RenderPass renderPass, uint32_t subpassIndex)
+        {
+            s = GraphicsPipelineCreateInfoStorage{};
+            s.shaderStages.reserve(descriptor.tessellation.has_value() ? 4u : 2u);
+            appendShaderStage(s.shaderStages, vk::ShaderStageFlagBits::eVertex, descriptor.vertex.module, descriptor.vertex.entryPoint);
             if (descriptor.tessellation.has_value())
             {
-                const auto &tessellationControlShader = static_cast<const VKShaderModule &>(*descriptor.tessellation->control.module);
-                const auto &tessellationEvaluationShader = static_cast<const VKShaderModule &>(*descriptor.tessellation->evaluation.module);
-                storage.shaderStages.push_back(vk::PipelineShaderStageCreateInfo{
-                    {},
-                    vk::ShaderStageFlagBits::eTessellationControl,
-                    tessellationControlShader.getNativeShaderModule(),
-                    descriptor.tessellation->control.entryPoint.c_str()});
-                storage.shaderStages.push_back(vk::PipelineShaderStageCreateInfo{
-                    {},
-                    vk::ShaderStageFlagBits::eTessellationEvaluation,
-                    tessellationEvaluationShader.getNativeShaderModule(),
-                    descriptor.tessellation->evaluation.entryPoint.c_str()});
+                appendShaderStage(s.shaderStages, vk::ShaderStageFlagBits::eTessellationControl, descriptor.tessellation->control.module, descriptor.tessellation->control.entryPoint);
+                appendShaderStage(s.shaderStages, vk::ShaderStageFlagBits::eTessellationEvaluation, descriptor.tessellation->evaluation.module, descriptor.tessellation->evaluation.entryPoint);
             }
+            appendShaderStage(s.shaderStages, vk::ShaderStageFlagBits::eFragment, descriptor.fragment.module, descriptor.fragment.entryPoint);
 
-            storage.shaderStages.push_back(vk::PipelineShaderStageCreateInfo{
-                {},
-                vk::ShaderStageFlagBits::eFragment,
-                fragmentShader.getNativeShaderModule(),
-                descriptor.fragment.entryPoint.c_str()});
-
-            storage.bindingDescriptions.reserve(descriptor.vertex.buffers.size());
-            for (uint32_t bindingIndex = 0; bindingIndex < descriptor.vertex.buffers.size(); ++bindingIndex)
+            s.bindingDescriptions.reserve(descriptor.vertex.buffers.size());
+            for (uint32_t bindingIndex = 0u; bindingIndex < descriptor.vertex.buffers.size(); ++bindingIndex)
             {
                 const VertexBufferLayout &bufferLayout = descriptor.vertex.buffers[bindingIndex];
                 if (bufferLayout.stepMode == VertexStepMode::VertexBufferNotUsed)
                 {
                     continue;
                 }
-
-                storage.bindingDescriptions.push_back(vk::VertexInputBindingDescription{
-                    bindingIndex,
-                    static_cast<uint32_t>(bufferLayout.arrayStride),
-                    translateVertexStepMode(bufferLayout.stepMode)});
+                s.bindingDescriptions.push_back(vk::VertexInputBindingDescription{
+                    bindingIndex, static_cast<uint32_t>(bufferLayout.arrayStride), translateVertexStepMode(bufferLayout.stepMode)});
                 for (const VertexAttribute &attribute : bufferLayout.attributes)
                 {
-                    storage.attributeDescriptions.push_back(translateVertexAttribute(attribute, bindingIndex));
+                    s.attributeDescriptions.push_back(translateVertexAttribute(attribute, bindingIndex));
                 }
             }
 
-            storage.vertexInputState.vertexBindingDescriptionCount = static_cast<uint32_t>(storage.bindingDescriptions.size());
-            storage.vertexInputState.pVertexBindingDescriptions = storage.bindingDescriptions.data();
-            storage.vertexInputState.vertexAttributeDescriptionCount = static_cast<uint32_t>(storage.attributeDescriptions.size());
-            storage.vertexInputState.pVertexAttributeDescriptions = storage.attributeDescriptions.data();
-
-            storage.inputAssemblyState.topology = translatePrimitiveTopology(descriptor.primitive.topology);
-            storage.inputAssemblyState.primitiveRestartEnable = isStripTopology(descriptor.primitive.topology) && descriptor.primitive.stripIndexFormat != IndexFormat::Undefined;
-
-            storage.viewportState.viewportCount = 1;
-            storage.viewportState.scissorCount = 1;
-
-            storage.rasterizationState.depthClampEnable = vk::False;
-            storage.rasterizationState.rasterizerDiscardEnable = vk::False;
-            storage.rasterizationState.polygonMode = vk::PolygonMode::eFill;
-            storage.rasterizationState.cullMode = translateCullMode(descriptor.primitive.cullMode);
-            storage.rasterizationState.frontFace = translateFrontFace(descriptor.primitive.frontFace);
-            storage.rasterizationState.depthBiasEnable =
-                descriptor.depthStencil.depthBias != 0 ||
-                descriptor.depthStencil.depthBiasClamp != 0.0f ||
-                descriptor.depthStencil.depthBiasSlopeScale != 0.0f;
-            storage.rasterizationState.depthBiasConstantFactor = static_cast<float>(descriptor.depthStencil.depthBias);
-            storage.rasterizationState.depthBiasClamp = descriptor.depthStencil.depthBiasClamp;
-            storage.rasterizationState.depthBiasSlopeFactor = descriptor.depthStencil.depthBiasSlopeScale;
-            storage.rasterizationState.lineWidth = 1.0f;
-
-            storage.multisampleState.rasterizationSamples = vk::SampleCountFlagBits::e1;
+            s.vertexInputState = {{}, static_cast<uint32_t>(s.bindingDescriptions.size()), s.bindingDescriptions.data(),
+                static_cast<uint32_t>(s.attributeDescriptions.size()), s.attributeDescriptions.data()};
+            s.inputAssemblyState = {{}, translatePrimitiveTopology(descriptor.primitive.topology),
+                isStripTopology(descriptor.primitive.topology) && descriptor.primitive.stripIndexFormat != IndexFormat::Undefined};
+            s.viewportState = {{}, 1u, nullptr, 1u, nullptr};
+            s.rasterizationState.polygonMode = vk::PolygonMode::eFill;
+            s.rasterizationState.cullMode = translateCullMode(descriptor.primitive.cullMode);
+            s.rasterizationState.frontFace = translateFrontFace(descriptor.primitive.frontFace);
+            s.rasterizationState.depthBiasEnable =
+                descriptor.depthStencil.depthBias != 0 || descriptor.depthStencil.depthBiasClamp != 0.0f || descriptor.depthStencil.depthBiasSlopeScale != 0.0f;
+            s.rasterizationState.depthBiasConstantFactor = static_cast<float>(descriptor.depthStencil.depthBias);
+            s.rasterizationState.depthBiasClamp = descriptor.depthStencil.depthBiasClamp;
+            s.rasterizationState.depthBiasSlopeFactor = descriptor.depthStencil.depthBiasSlopeScale;
+            s.rasterizationState.lineWidth = 1.0f;
+            s.multisampleState.rasterizationSamples = vk::SampleCountFlagBits::e1;
 
             if (descriptor.depthStencil.format != TextureFormat::Undefined)
             {
-                storage.depthStencilState.depthTestEnable = descriptor.depthStencil.depthTestEnabled ? vk::True : vk::False;
-                storage.depthStencilState.depthWriteEnable = descriptor.depthStencil.depthWriteEnabled ? vk::True : vk::False;
-                storage.depthStencilState.depthCompareOp = translateCompareFunction(descriptor.depthStencil.depthCompare);
-                storage.depthStencilState.depthBoundsTestEnable = vk::False;
-                storage.depthStencilState.stencilTestEnable = hasStencilAspect(descriptor.depthStencil.format) ? vk::True : vk::False;
+                s.depthStencilState.depthTestEnable = descriptor.depthStencil.depthTestEnabled ? vk::True : vk::False;
+                s.depthStencilState.depthWriteEnable = descriptor.depthStencil.depthWriteEnabled ? vk::True : vk::False;
+                s.depthStencilState.depthCompareOp = translateCompareFunction(descriptor.depthStencil.depthCompare);
             }
 
-            const eastl::vector<ColorTargetState> colorTargets = resolveVulkanPipelineColorTargets(descriptor);
-            const uint32_t colorBlendAttachmentCount = static_cast<uint32_t>(colorTargets.size());
-            storage.colorBlendAttachments.reserve(colorBlendAttachmentCount);
-            for (uint32_t targetIndex = 0u; targetIndex < colorBlendAttachmentCount; ++targetIndex)
+            s.colorBlendAttachments.reserve(descriptor.fragment.targets.size());
+            for (const ColorTargetState &target : descriptor.fragment.targets)
             {
-                const ColorTargetState &target = colorTargets[targetIndex];
-                vk::PipelineColorBlendAttachmentState attachment = {};
-                attachment.blendEnable = target.blendEnabled ? vk::True : vk::False;
-                attachment.srcColorBlendFactor = translateBlendFactor(target.blend.color.srcFactor);
-                attachment.dstColorBlendFactor = translateBlendFactor(target.blend.color.dstFactor);
-                attachment.colorBlendOp = translateBlendOperation(target.blend.color.operation);
-                attachment.srcAlphaBlendFactor = translateBlendFactor(target.blend.alpha.srcFactor);
-                attachment.dstAlphaBlendFactor = translateBlendFactor(target.blend.alpha.dstFactor);
-                attachment.alphaBlendOp = translateBlendOperation(target.blend.alpha.operation);
-                attachment.colorWriteMask = translateColorWriteMask(target.writeMask);
-                storage.colorBlendAttachments.push_back(attachment);
+                s.colorBlendAttachments.push_back(vk::PipelineColorBlendAttachmentState{
+                    target.blendEnabled ? vk::True : vk::False,
+                    translateBlendFactor(target.blend.color.srcFactor), translateBlendFactor(target.blend.color.dstFactor),
+                    translateBlendOperation(target.blend.color.operation),
+                    translateBlendFactor(target.blend.alpha.srcFactor), translateBlendFactor(target.blend.alpha.dstFactor),
+                    translateBlendOperation(target.blend.alpha.operation),
+                    translateColorWriteMask(target.writeMask)});
             }
-
-            storage.colorBlendState.attachmentCount = static_cast<uint32_t>(storage.colorBlendAttachments.size());
-            storage.colorBlendState.pAttachments = storage.colorBlendAttachments.data();
-
-            storage.dynamicStates.push_back(vk::DynamicState::eViewport);
-            storage.dynamicStates.push_back(vk::DynamicState::eScissor);
-            storage.dynamicState.dynamicStateCount = static_cast<uint32_t>(storage.dynamicStates.size());
-            storage.dynamicState.pDynamicStates = storage.dynamicStates.data();
-
+            s.colorBlendState.attachmentCount = static_cast<uint32_t>(s.colorBlendAttachments.size());
+            s.colorBlendState.pAttachments = s.colorBlendAttachments.data();
+            s.dynamicState = {{}, 2u, s.dynamicStates};
             if (descriptor.tessellation.has_value())
             {
-                storage.tessellationState.patchControlPoints = descriptor.tessellation->patchControlPoints;
+                s.tessellationState.patchControlPoints = descriptor.tessellation->patchControlPoints;
             }
-
-            storage.createInfo.stageCount = static_cast<uint32_t>(storage.shaderStages.size());
-            storage.createInfo.pStages = storage.shaderStages.data();
-            storage.createInfo.pVertexInputState = &storage.vertexInputState;
-            storage.createInfo.pInputAssemblyState = &storage.inputAssemblyState;
-            storage.createInfo.pViewportState = &storage.viewportState;
-            storage.createInfo.pRasterizationState = &storage.rasterizationState;
-            storage.createInfo.pMultisampleState = &storage.multisampleState;
-            storage.createInfo.pDepthStencilState = descriptor.depthStencil.format == TextureFormat::Undefined ? nullptr : &storage.depthStencilState;
-            storage.createInfo.pColorBlendState = &storage.colorBlendState;
-            storage.createInfo.pDynamicState = &storage.dynamicState;
-            storage.createInfo.pTessellationState = descriptor.tessellation.has_value() ? &storage.tessellationState : nullptr;
-            storage.createInfo.layout = nativePipelineLayout;
-            storage.createInfo.renderPass = renderPass;
-            storage.createInfo.subpass = subpassIndex;
+            s.createInfo = vk::GraphicsPipelineCreateInfo{
+                {}, static_cast<uint32_t>(s.shaderStages.size()), s.shaderStages.data(),
+                &s.vertexInputState, &s.inputAssemblyState,
+                descriptor.tessellation.has_value() ? &s.tessellationState : nullptr,
+                &s.viewportState, &s.rasterizationState, &s.multisampleState,
+                descriptor.depthStencil.format == TextureFormat::Undefined ? nullptr : &s.depthStencilState,
+                &s.colorBlendState, &s.dynamicState, nativePipelineLayout, renderPass, subpassIndex};
         }
 
+        /** Creates and names one native Vulkan graphics pipeline for (renderPass, subpassIndex). */
+        vk::UniquePipeline createGraphicsPipeline(
+            VKDevice &device, const RenderPipelineDescriptor &descriptor, vk::PipelineLayout layout,
+            vk::RenderPass renderPass, uint32_t subpassIndex, const eastl::string &debugLabel)
+        {
+            GraphicsPipelineCreateInfoStorage storage;
+            buildGraphicsPipelineCreateInfo(storage, descriptor, layout, renderPass, subpassIndex);
+            vk::UniquePipeline pipeline = vkUnwrap(
+                device.getNativeDevice().createGraphicsPipelineUnique(device.getNativePipelineCache(), storage.createInfo),
+                "vkCreateGraphicsPipelines");
+            device.setDebugObjectName(vk::ObjectType::ePipeline, reinterpret_cast<uint64_t>(static_cast<VkPipeline>(pipeline.get())), debugLabel.c_str());
+            return pipeline;
+        }
     } // namespace
+
+    void VKShaderModule::init(VKDevice &device, const ShaderModuleDescriptor &descriptor)
+    {
+        GVM_REQUIRE(!descriptor.spirv.empty(), "VKShaderModule::init requires non-empty descriptor.spirv.");
+        mDevice = &device;
+        mDescriptor = descriptor;
+        mLabelName = descriptor.label;
+
+        vk::ShaderModuleCreateInfo createInfo = {};
+        createInfo.codeSize = descriptor.spirv.size() * sizeof(uint32_t);
+        createInfo.pCode = descriptor.spirv.data();
+        mShaderModule = vkUnwrap(device.getNativeDevice().createShaderModuleUnique(createInfo), "vkCreateShaderModule");
+        mDevice->setDebugObjectName(vk::ObjectType::eShaderModule, reinterpret_cast<uint64_t>(static_cast<VkShaderModule>(mShaderModule.get())), mLabelName.c_str());
+    }
+
+    vk::ShaderModule VKShaderModule::getNativeShaderModule() const { return mShaderModule.get(); }
+    const ShaderModuleDescriptor &VKShaderModule::getDescriptor() const { return mDescriptor; }
 
     void VKRenderPipeline::init(VKDevice &device, const RenderPipelineDescriptor &descriptor)
     {
-        if (descriptor.layout == nullptr)
-        {
-            throw std::invalid_argument("VKRenderPipeline::init requires a valid pipeline layout.");
-        }
-        if (descriptor.fragment.module == nullptr)
-        {
-            throw std::invalid_argument("VKRenderPipeline::init currently requires a fragment shader.");
-        }
-        if (!isStripTopology(descriptor.primitive.topology) && descriptor.primitive.stripIndexFormat != IndexFormat::Undefined)
-        {
-            throw std::invalid_argument("VKRenderPipeline::init received stripIndexFormat for a non-strip topology.");
-        }
+        GVM_REQUIRE(descriptor.layout != nullptr && descriptor.fragment.module != nullptr,
+            "VKRenderPipeline::init requires a valid pipeline layout and fragment shader.");
+        GVM_REQUIRE(!hasStencilAspect(descriptor.depthStencil.format),
+            "VKRenderPipeline::init: stencil texture formats are not supported yet.");
+        GVM_REQUIRE(isStripTopology(descriptor.primitive.topology) || descriptor.primitive.stripIndexFormat == IndexFormat::Undefined,
+            "VKRenderPipeline::init received stripIndexFormat for a non-strip topology.");
 
         RenderPipelineDescriptor effectiveDescriptor = descriptor;
+        const bool isPixelLocal = GVM::RHI::Private::isPixelLocalRenderPipelineDescriptor(effectiveDescriptor);
         if (effectiveDescriptor.vertex.module == nullptr)
         {
-            if (!GVM::RHI::Private::isPixelLocalRenderPipelineDescriptor(effectiveDescriptor))
-            {
-                throw std::invalid_argument("VKRenderPipeline::init requires a valid vertex shader for non-pixelLocal pipelines.");
-            }
+            GVM_REQUIRE(isPixelLocal, "VKRenderPipeline::init requires a valid vertex shader for non-pixelLocal pipelines.");
             effectiveDescriptor.vertex.module = createPixelLocalFullscreenVertexShader(device, descriptor);
             effectiveDescriptor.vertex.entryPoint = "vertexMain";
         }
-        if (GVM::RHI::Private::isPixelLocalRenderPipelineDescriptor(effectiveDescriptor))
+        if (effectiveDescriptor.tessellation.has_value())
         {
-            effectiveDescriptor.fragment.targets = resolveVulkanPipelineColorTargets(effectiveDescriptor);
+            GVM_REQUIRE(effectiveDescriptor.tessellation->control.module != nullptr && effectiveDescriptor.tessellation->evaluation.module != nullptr,
+                "VKRenderPipeline::init requires both tessellation stages when tessellation is enabled.");
         }
 
         const auto &pipelineLayout = static_cast<const VKPipelineLayout &>(*effectiveDescriptor.layout);
-        const auto &vertexShader = static_cast<const VKShaderModule &>(*effectiveDescriptor.vertex.module);
-        const Detail::ReflectedEntryPoint &vertexEntryPoint = Detail::requireShaderEntryPoint(
-            vertexShader.getReflection(),
-            effectiveDescriptor.vertex.entryPoint,
-            vk::ShaderStageFlagBits::eVertex,
-            "VKRenderPipeline::init");
-        if (descriptor.vertex.module != nullptr)
-        {
-            Detail::validateArgumentAbiAgainstEntryPoint(pipelineLayout, vertexEntryPoint, "VKRenderPipeline::init");
-        }
-
-        const auto &fragmentShader = static_cast<const VKShaderModule &>(*effectiveDescriptor.fragment.module);
-        const Detail::ReflectedEntryPoint &fragmentEntryPoint = Detail::requireShaderEntryPoint(
-            fragmentShader.getReflection(),
-            effectiveDescriptor.fragment.entryPoint,
-            vk::ShaderStageFlagBits::eFragment,
-            "VKRenderPipeline::init");
-        Detail::validateArgumentAbiAgainstEntryPoint(pipelineLayout, fragmentEntryPoint, "VKRenderPipeline::init");
-
         mDevice = &device;
         mDescriptor = effectiveDescriptor;
         mLabelName = effectiveDescriptor.label;
         mPipelineLayout = effectiveDescriptor.layout;
-        initPixelLocalInputLayout(fragmentEntryPoint);
-
-        if (effectiveDescriptor.tessellation.has_value())
+        if (isPixelLocal)
         {
-            if (effectiveDescriptor.tessellation->control.module == nullptr ||
-                effectiveDescriptor.tessellation->evaluation.module == nullptr)
-            {
-                throw std::invalid_argument("VKRenderPipeline::init requires both tessellation stages when tessellation is enabled.");
-            }
-
-            const auto &tessellationControlShader = static_cast<const VKShaderModule &>(*effectiveDescriptor.tessellation->control.module);
-            const Detail::ReflectedEntryPoint &tessellationControlEntryPoint = Detail::requireShaderEntryPoint(
-                tessellationControlShader.getReflection(),
-                effectiveDescriptor.tessellation->control.entryPoint,
-                vk::ShaderStageFlagBits::eTessellationControl,
-                "VKRenderPipeline::init");
-            Detail::validateArgumentAbiAgainstEntryPoint(pipelineLayout, tessellationControlEntryPoint, "VKRenderPipeline::init");
-
-            const auto &tessellationEvaluationShader = static_cast<const VKShaderModule &>(*effectiveDescriptor.tessellation->evaluation.module);
-            const Detail::ReflectedEntryPoint &tessellationEvaluationEntryPoint = Detail::requireShaderEntryPoint(
-                tessellationEvaluationShader.getReflection(),
-                effectiveDescriptor.tessellation->evaluation.entryPoint,
-                vk::ShaderStageFlagBits::eTessellationEvaluation,
-                "VKRenderPipeline::init");
-            Detail::validateArgumentAbiAgainstEntryPoint(pipelineLayout, tessellationEvaluationEntryPoint, "VKRenderPipeline::init");
+            const auto &fragmentShader = static_cast<const VKShaderModule &>(*effectiveDescriptor.fragment.module);
+            initPixelLocalInputLayout(Detail::reflectFragmentInputAttachments(fragmentShader.getDescriptor().spirv, effectiveDescriptor.fragment.entryPoint));
         }
-
         if (!usesPixelLocalInputAttachments())
         {
-            GraphicsPipelineCreateInfoStorage createInfoStorage;
-            buildGraphicsPipelineCreateInfo(
-                createInfoStorage,
-                effectiveDescriptor,
-                pipelineLayout.getNativePipelineLayout(),
-                device.getRenderPassFramebufferCache().getOrCreatePipelineRenderPass(effectiveDescriptor),
-                0u);
-            mPipeline = device.getNativeDevice().createGraphicsPipelineUnique(device.getNativePipelineCache(), createInfoStorage.createInfo).value;
-            mDevice->setDebugObjectName(vk::ObjectType::ePipeline, reinterpret_cast<uint64_t>(static_cast<VkPipeline>(mPipeline.get())), mLabelName.c_str());
+            mPipeline = createGraphicsPipeline(device, effectiveDescriptor, pipelineLayout.getNativePipelineLayout(),
+                device.getRenderPassFramebufferCache().getOrCreatePipelineRenderPass(effectiveDescriptor), 0u, mLabelName);
         }
     }
 
-    void VKRenderPipeline::initPixelLocalInputLayout(const Detail::ReflectedEntryPoint &fragmentEntryPoint)
+    void VKRenderPipeline::initPixelLocalInputLayout(const eastl::vector<Detail::ReflectedInputAttachment> &inputAttachments)
     {
         mPixelLocalInputBindings.clear();
         mPixelLocalInputDescriptorPoolSizes.clear();
         mPixelLocalInputDescriptorSetIndex = 0u;
         mPixelLocalInputDescriptorSetLayout.reset();
         mPixelLocalPipelineLayout.reset();
-
-        bool hasInputDescriptorSet = false;
-        uint32_t inputDescriptorSet = 0u;
-        for (const Detail::ReflectedDescriptorBinding &binding : fragmentEntryPoint.descriptorBindings)
-        {
-            if (binding.descriptorType != vk::DescriptorType::eInputAttachment)
-            {
-                continue;
-            }
-            if (!hasInputDescriptorSet)
-            {
-                inputDescriptorSet = binding.set;
-                hasInputDescriptorSet = true;
-            }
-            else if (inputDescriptorSet != binding.set)
-            {
-                throw std::invalid_argument("VKRenderPipeline::initPixelLocalInputLayout requires all pixelLocal input attachments to use one internal descriptor set.");
-            }
-            mPixelLocalInputBindings.push_back(PixelLocalInputBinding{
-                .binding = binding.binding,
-                .inputAttachmentIndex = binding.inputAttachmentIndex,
-            });
-        }
-
-        if (mPixelLocalInputBindings.empty())
+        if (inputAttachments.empty())
         {
             return;
         }
 
-        const auto &pipelineLayout = static_cast<const VKPipelineLayout &>(*mPipelineLayout);
-        const uint32_t expectedInputDescriptorSet = pipelineLayout.getBindGroupLayoutCount() + (pipelineLayout.getArgumentTable() != nullptr ? 1u : 0u);
-        if (inputDescriptorSet != expectedInputDescriptorSet)
+        const uint32_t inputDescriptorSet = inputAttachments.front().set;
+        for (const Detail::ReflectedInputAttachment &binding : inputAttachments)
         {
-            throw std::invalid_argument((eastl::string("VKRenderPipeline::initPixelLocalInputLayout expected pixelLocal input attachments to use descriptor set ") + eastl::to_string(expectedInputDescriptorSet) + " after all user bind groups, but the shader uses set " + eastl::to_string(inputDescriptorSet) + ".").c_str());
+            GVM_REQUIRE(binding.set == inputDescriptorSet,
+                "VKRenderPipeline::initPixelLocalInputLayout requires all pixelLocal input attachments to use one descriptor set.");
+            mPixelLocalInputBindings.push_back(PixelLocalInputBinding{binding.binding, binding.inputAttachmentIndex});
         }
+
+        const auto &pipelineLayout = static_cast<const VKPipelineLayout &>(*mPipelineLayout);
+        const uint32_t expectedSet = pipelineLayout.getBindGroupLayoutCount() + (pipelineLayout.getArgumentTable() != nullptr ? 1u : 0u);
+        GVM_REQUIRE(inputDescriptorSet == expectedSet,
+            "VKRenderPipeline::initPixelLocalInputLayout expected pixelLocal input attachments in the set immediately after user bind groups.");
         mPixelLocalInputDescriptorSetIndex = inputDescriptorSet;
 
         eastl::vector<vk::DescriptorSetLayoutBinding> nativeBindings;
         nativeBindings.reserve(mPixelLocalInputBindings.size());
         for (const PixelLocalInputBinding &binding : mPixelLocalInputBindings)
         {
-            nativeBindings.push_back(vk::DescriptorSetLayoutBinding{
-                binding.binding,
-                vk::DescriptorType::eInputAttachment,
-                1u,
-                vk::ShaderStageFlagBits::eFragment,
-                nullptr});
+            nativeBindings.push_back(vk::DescriptorSetLayoutBinding{binding.binding, vk::DescriptorType::eInputAttachment, 1u, vk::ShaderStageFlagBits::eFragment, nullptr});
         }
-
-        vk::DescriptorSetLayoutCreateInfo inputLayoutCreateInfo = {};
-        inputLayoutCreateInfo.bindingCount = static_cast<uint32_t>(nativeBindings.size());
-        inputLayoutCreateInfo.pBindings = nativeBindings.data();
-        mPixelLocalInputDescriptorSetLayout = mDevice->getNativeDevice().createDescriptorSetLayoutUnique(inputLayoutCreateInfo);
-        mPixelLocalInputDescriptorPoolSizes.push_back(vk::DescriptorPoolSize{
-            vk::DescriptorType::eInputAttachment,
-            static_cast<uint32_t>(mPixelLocalInputBindings.size())});
+        mPixelLocalInputDescriptorSetLayout = vkUnwrap(
+            mDevice->getNativeDevice().createDescriptorSetLayoutUnique(
+                vk::DescriptorSetLayoutCreateInfo{{}, static_cast<uint32_t>(nativeBindings.size()), nativeBindings.data()}),
+            "vkCreateDescriptorSetLayout");
+        mPixelLocalInputDescriptorPoolSizes.push_back(vk::DescriptorPoolSize{vk::DescriptorType::eInputAttachment, static_cast<uint32_t>(mPixelLocalInputBindings.size())});
 
         eastl::vector<vk::DescriptorSetLayout> setLayouts;
-        setLayouts.reserve(expectedInputDescriptorSet + 1u);
+        setLayouts.reserve(expectedSet + 1u);
         if (pipelineLayout.getArgumentTable() != nullptr)
         {
             setLayouts.push_back(pipelineLayout.getArgumentTable()->getLayout());
         }
-        for (uint32_t index = 0; index < pipelineLayout.getBindGroupLayoutCount(); ++index)
+        for (uint32_t index = 0u; index < pipelineLayout.getBindGroupLayoutCount(); ++index)
         {
             const BindGroupLayout &layoutHandle = pipelineLayout.getBindGroupLayoutHandle(index);
-            if (layoutHandle == nullptr)
-            {
-                if (!mPixelLocalEmptyDescriptorSetLayout)
-                {
-                    vk::DescriptorSetLayoutCreateInfo emptyLayoutCreateInfo = {};
-                    mPixelLocalEmptyDescriptorSetLayout = mDevice->getNativeDevice().createDescriptorSetLayoutUnique(emptyLayoutCreateInfo);
-                }
-                setLayouts.push_back(mPixelLocalEmptyDescriptorSetLayout.get());
-                continue;
-            }
-            setLayouts.push_back(static_cast<const VKBindGroupLayout &>(*layoutHandle).getNativeDescriptorSetLayout());
+            setLayouts.push_back(layoutHandle == nullptr
+                ? mDevice->getEmptyDescriptorSetLayout()
+                : static_cast<const VKBindGroupLayout &>(*layoutHandle).getNativeDescriptorSetLayout());
         }
         setLayouts.push_back(mPixelLocalInputDescriptorSetLayout.get());
 
         vk::PipelineLayoutCreateInfo pipelineLayoutCreateInfo = {};
         pipelineLayoutCreateInfo.setLayoutCount = static_cast<uint32_t>(setLayouts.size());
         pipelineLayoutCreateInfo.pSetLayouts = setLayouts.data();
-        const vk::PushConstantRange argumentRoot{ArgumentShaderStages, 0, 8};
-        if (pipelineLayout.getDescriptor().arguments.byteSize != 0)
+        const vk::PushConstantRange argumentRoot{ArgumentShaderStages, 0u, 8u};
+        if (pipelineLayout.getDescriptor().arguments.byteSize != 0u)
         {
-            pipelineLayoutCreateInfo.pushConstantRangeCount = 1;
+            pipelineLayoutCreateInfo.pushConstantRangeCount = 1u;
             pipelineLayoutCreateInfo.pPushConstantRanges = &argumentRoot;
         }
-        mPixelLocalPipelineLayout = mDevice->getNativeDevice().createPipelineLayoutUnique(pipelineLayoutCreateInfo);
+        mPixelLocalPipelineLayout = vkUnwrap(
+            mDevice->getNativeDevice().createPipelineLayoutUnique(pipelineLayoutCreateInfo),
+            "vkCreatePipelineLayout");
     }
 
     vk::UniquePipeline VKRenderPipeline::createNativePipelineForRenderPassSubpass(vk::RenderPass renderPass, uint32_t subpassIndex)
     {
-        if (mDevice == nullptr || renderPass == vk::RenderPass{})
-        {
-            throw std::invalid_argument("VKRenderPipeline::createNativePipelineForRenderPassSubpass requires a valid device and render pass.");
-        }
-
-        const RenderPipelineDescriptor &descriptor = mDescriptor;
-        vk::PipelineLayout nativePipelineLayout = mPixelLocalPipelineLayout.get();
-        if (!usesPixelLocalInputAttachments())
-        {
-            nativePipelineLayout = static_cast<const VKPipelineLayout &>(*mPipelineLayout).getNativePipelineLayout();
-        }
-
-        GraphicsPipelineCreateInfoStorage createInfoStorage;
-        buildGraphicsPipelineCreateInfo(
-            createInfoStorage,
-            descriptor,
-            nativePipelineLayout,
-            renderPass,
-            subpassIndex);
-        vk::UniquePipeline pipeline = mDevice->getNativeDevice().createGraphicsPipelineUnique(mDevice->getNativePipelineCache(), createInfoStorage.createInfo).value;
-        const eastl::string subpassLabel = mLabelName + " __subpass_" + eastl::to_string(subpassIndex);
-        mDevice->setDebugObjectName(vk::ObjectType::ePipeline, reinterpret_cast<uint64_t>(static_cast<VkPipeline>(pipeline.get())), subpassLabel.c_str());
-        return pipeline;
-    }
-
-    vk::Pipeline VKRenderPipeline::getNativePipeline() const
-    {
-        return mPipeline.get();
+        GVM_REQUIRE(mDevice != nullptr && renderPass != vk::RenderPass{},
+            "VKRenderPipeline::createNativePipelineForRenderPassSubpass requires a valid device and render pass.");
+        return createGraphicsPipeline(*mDevice, mDescriptor, getNativePipelineLayout(), renderPass, subpassIndex,
+            mLabelName + " __subpass_" + eastl::to_string(subpassIndex));
     }
 
     vk::Pipeline VKRenderPipeline::getNativePipelineForRenderPassSubpass(vk::RenderPass renderPass, uint32_t subpassIndex)
     {
         ScopedLock lock(mNativePipelineMutex);
-        if (renderPass == vk::RenderPass{})
-        {
-            throw std::invalid_argument("VKRenderPipeline::getNativePipelineForRenderPassSubpass requires a valid render pass.");
-        }
-
+        GVM_REQUIRE(renderPass != vk::RenderPass{},
+            "VKRenderPipeline::getNativePipelineForRenderPassSubpass requires a valid render pass.");
         for (NativePipelineCacheEntry &cached : mNativePipelineCacheByRenderPassSubpass)
         {
             if (cached.renderPass == renderPass && cached.subpassIndex == subpassIndex)
@@ -449,10 +304,7 @@ namespace GVM::RHI::Vulkan
                 return cached.nativePipeline;
             }
         }
-
-        NativePipelineCacheEntry cached = {};
-        cached.renderPass = renderPass;
-        cached.subpassIndex = subpassIndex;
+        NativePipelineCacheEntry cached = {renderPass, subpassIndex, {}, nullptr};
         if (mPipeline && subpassIndex == 0u && mDevice->getRenderPassFramebufferCache().isPipelineRenderPassCompatible(renderPass, mDescriptor))
         {
             cached.nativePipeline = mPipeline.get();
@@ -466,49 +318,19 @@ namespace GVM::RHI::Vulkan
         return mNativePipelineCacheByRenderPassSubpass.back().nativePipeline;
     }
 
+    vk::Pipeline VKRenderPipeline::getNativePipeline() const { return mPipeline.get(); }
     vk::PipelineLayout VKRenderPipeline::getNativePipelineLayout() const
     {
-        if (usesPixelLocalInputAttachments())
-        {
-            return mPixelLocalPipelineLayout.get();
-        }
-        return static_cast<const VKPipelineLayout &>(*mPipelineLayout).getNativePipelineLayout();
+        return usesPixelLocalInputAttachments() ? mPixelLocalPipelineLayout.get() : static_cast<const VKPipelineLayout &>(*mPipelineLayout).getNativePipelineLayout();
     }
-
-    bool VKRenderPipeline::usesPixelLocalInputAttachments() const
-    {
-        return !mPixelLocalInputBindings.empty();
-    }
-
-    vk::DescriptorSetLayout VKRenderPipeline::getPixelLocalInputDescriptorSetLayout() const
-    {
-        return mPixelLocalInputDescriptorSetLayout.get();
-    }
-
-    uint32_t VKRenderPipeline::getPixelLocalInputDescriptorSetIndex() const
-    {
-        return mPixelLocalInputDescriptorSetIndex;
-    }
-
-    const eastl::vector<vk::DescriptorPoolSize> &VKRenderPipeline::getPixelLocalInputDescriptorPoolSizes() const
-    {
-        return mPixelLocalInputDescriptorPoolSizes;
-    }
-
-    const eastl::vector<VKRenderPipeline::PixelLocalInputBinding> &VKRenderPipeline::getPixelLocalInputBindings() const
-    {
-        return mPixelLocalInputBindings;
-    }
-
-    const PipelineLayout &VKRenderPipeline::getPipelineLayoutHandle() const
-    {
-        return mPipelineLayout;
-    }
-
-    const RenderPipelineDescriptor &VKRenderPipeline::getDescriptor() const
-    {
-        return mDescriptor;
-    }
+    bool VKRenderPipeline::usesPixelLocalInputAttachments() const { return !mPixelLocalInputBindings.empty(); }
+    vk::DescriptorSetLayout VKRenderPipeline::getPixelLocalInputDescriptorSetLayout() const { return mPixelLocalInputDescriptorSetLayout.get(); }
+    uint32_t VKRenderPipeline::getPixelLocalInputDescriptorSetIndex() const { return mPixelLocalInputDescriptorSetIndex; }
+    const eastl::vector<vk::DescriptorPoolSize> &VKRenderPipeline::getPixelLocalInputDescriptorPoolSizes() const { return mPixelLocalInputDescriptorPoolSizes; }
+    const eastl::vector<VKRenderPipeline::PixelLocalInputBinding> &VKRenderPipeline::getPixelLocalInputBindings() const { return mPixelLocalInputBindings; }
+    const PipelineLayout &VKRenderPipeline::getPipelineLayoutHandle() const { return mPipelineLayout; }
+    const RenderPipelineDescriptor &VKRenderPipeline::getDescriptor() const { return mDescriptor; }
+    size_t VKRenderPipeline::getNativePipelineCacheSizeForTesting() const { ScopedLock lock(mNativePipelineMutex); return mNativePipelineCacheByRenderPassSubpass.size(); }
 
     size_t VKRenderPipeline::getNativePipelineCountForTesting() const
     {
@@ -521,9 +343,31 @@ namespace GVM::RHI::Vulkan
         return count;
     }
 
-    size_t VKRenderPipeline::getNativePipelineCacheSizeForTesting() const
+    void VKComputePipeline::init(VKDevice &device, const ComputePipelineDescriptor &descriptor)
     {
-        ScopedLock lock(mNativePipelineMutex);
-        return mNativePipelineCacheByRenderPassSubpass.size();
+        GVM_REQUIRE(descriptor.layout != nullptr && descriptor.compute.module != nullptr,
+            "VKComputePipeline::init requires a valid pipeline layout and compute shader.");
+        const auto &pipelineLayout = static_cast<const VKPipelineLayout &>(*descriptor.layout);
+
+        mDevice = &device;
+        mDescriptor = descriptor;
+        mLabelName = descriptor.label;
+        mPipelineLayout = descriptor.layout;
+        mComputeShader = descriptor.compute.module;
+
+        const vk::PipelineShaderStageCreateInfo shaderStage{
+            {}, vk::ShaderStageFlagBits::eCompute,
+            static_cast<const VKShaderModule &>(*descriptor.compute.module).getNativeShaderModule(),
+            descriptor.compute.entryPoint.c_str()};
+        mPipeline = vkUnwrap(
+            device.getNativeDevice().createComputePipelineUnique(
+                device.getNativePipelineCache(), vk::ComputePipelineCreateInfo{{}, shaderStage, pipelineLayout.getNativePipelineLayout()}),
+            "vkCreateComputePipelines");
+        mDevice->setDebugObjectName(vk::ObjectType::ePipeline, reinterpret_cast<uint64_t>(static_cast<VkPipeline>(mPipeline.get())), mLabelName.c_str());
     }
+
+    vk::Pipeline VKComputePipeline::getNativePipeline() const { return mPipeline.get(); }
+    vk::PipelineLayout VKComputePipeline::getNativePipelineLayout() const { return static_cast<const VKPipelineLayout *>(mPipelineLayout.get())->getNativePipelineLayout(); }
+    const PipelineLayout &VKComputePipeline::getPipelineLayoutHandle() const { return mPipelineLayout; }
+    const ComputePipelineDescriptor &VKComputePipeline::getDescriptor() const { return mDescriptor; }
 } // namespace GVM::RHI::Vulkan

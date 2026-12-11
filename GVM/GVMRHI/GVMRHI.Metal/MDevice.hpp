@@ -1,123 +1,94 @@
 #pragma once
 #include "MDefines.hpp"
 #include "MArguments.hpp"
-#include <GVMRHI/Private/DeviceLostState.hpp>
+#include "MUtilShaders/MIndirectBufferConvertShaderExecutor.hpp"
+#include <GVMRHI/GVMRHI.hpp>
+#include <GVMRHI/Private/BufferCopyMultipleRegionExecutor.hpp>
 #include <GVMRHI/Private/DeviceObjectCache.hpp>
 #include <GVMRHI/Private/FullscreenTextureExecutor.hpp>
-
-#include <EASTL/algorithm.h>
-#include <EASTL/array.h>
+#include <GVMRHI/Private/ResourceSnapshotTracker.hpp>
+#include <EASTL/shared_ptr.h>
+#include <EASTL/unique_ptr.h>
 #include <EASTL/vector.h>
-#include <GVMRHI/GVMRHI.hpp>
 #include <Metal/Metal.hpp>
-#include <Utils/ResourcePool.hpp>
 #include <dispatch/dispatch.h>
+#include <atomic>
+#include <condition_variable>
 #include <mutex>
 
-#include "MUtilShaders/MIndirectBufferConvertShaderExecutor.hpp"
 namespace GVM::RHI::Metal
 {
+    /** Tracks in-flight Metal command-buffer completion handlers so teardown waits until every callback finishes. */
+    struct MCompletionHandlerTracker final
+    {
+        std::mutex mutex;
+        std::condition_variable cv;
+        uint64_t pending = 0u;
 
-    class MDevice final : public DeviceImpl
+        void begin() noexcept;
+        void end() noexcept;
+        void waitUntilIdle() noexcept;
+    };
+
+    class GVM_RHI_TEST_API MDevice final : public DeviceImpl
     {
     public:
-        MDevice();
-        void init(MInstance *instance);
-        virtual Queue getMainQueue() const override;
-        /// Lazily acquires the preferred auxiliary queue for compute and transfer work, keeping graphics, overlay and unavailable requests canonical.
-        Queue getQueue(const QueueDescriptor &descriptor) override;
-        virtual TimestampQuerySupport getTimestampQuerySupport() const override;
-        virtual PassCounterQuerySupport getPassCounterQuerySupport() const override;
-        /// Returns Metal device memory topology as reported by the selected native device.
-        virtual DeviceMemoryProperties getMemoryProperties() const override;
-        /** Wraps a Metal texture owned by another object as a GVM texture handle; ownership is not
-            taken — the caller must keep the native texture alive until the handle is released. */
-        Texture wrapNativeTexture(MTL::Texture &nativeTexture, TextureUsageFlags usage, const eastl::string &label);
-        /** Returns the current per-heap budget and usage (one heap: the Metal working set). */
-        DeviceMemoryBudget getMemoryBudget() const override;
-        /// Returns the diagnostics overlay configuration captured from the owning Metal instance.
-        virtual RuntimeDiagnosticsOverlayConfig getDiagnosticsOverlayConfig() const override;
-        /// Returns a snapshot of live Metal buffers and textures for runtime diagnostics display.
-        virtual DiagnosticsResourceSnapshot getDiagnosticsResourceSnapshot() const override;
-        /// Returns empty data: Metal pipeline state compilation relies on the system shader cache and is not persisted by GVM.
-        eastl::vector<uint8_t> getPipelineCacheData() const override;
-        virtual Buffer createBuffer(const BufferDescriptor &descriptor) override;
-        virtual QuerySet createQuerySet(const QuerySetDescriptor &descriptor) override;
-        virtual Texture createTexture(const TextureDescriptor &descriptor) override;
-        virtual ShaderModule createShaderModule(const ShaderModuleDescriptor &descriptor) override;
-        virtual ComputePipeline createComputePipeline(const ComputePipelineDescriptor &descriptor) override;
-        virtual RenderPipeline createRenderPipeline(const RenderPipelineDescriptor &descriptor) override;
-        virtual BindGroupLayout createBindGroupLayout(const BindGroupLayoutDescriptor &descriptor) override;
-        virtual PipelineLayout createPipelineLayout(const PipelineLayoutDescriptor &descriptor) override;
-        virtual BindGroup createBindGroup(const BindGroupDescriptor &descriptor) override;
-        /** Captures Args values and native buffer allocations when an execution task is created. */
-        Arguments createArguments(const ArgumentsDescriptor &descriptor) override;
-        /** Sets the parameter-page byte limit; nonzero; may change at any time and applies to later page allocations. */
-        void setArgumentMemoryBudget(uint64_t bytes) override;
-        /** Returns current Args snapshot and parameter-page usage. */
-        ArgumentMemoryStatistics getArgumentMemoryStatistics() const override { return mArgumentPagePool->statistics(); }
-        /** Returns the shared page pool retained by snapshots and submission storages. */
-        const eastl::intrusive_ptr<MArgumentPagePool> &getArgumentPagePool() const { return mArgumentPagePool; }
-        virtual Sampler createSampler(const SamplerDescriptor &descriptor) override;
-
-        virtual void freeBuffer(Buffer buffer) override;
-        virtual void freeTexture(Texture texture) override;
-        virtual void freeSampler(Sampler sampler) override;
-        Logger getLogger() const override;
-        virtual void destroy() override;
-        BufferPool mBufferPool;
-        TexturePool mTexturePool;
-        TextureViewPool mTextureViewPool;
-        SamplerPool mSamplerPool;
-        const dispatch_semaphore_t &getFrameSemaphore() const;
-
-        static void activateGCPool()
-        {
-            mMainPool = NS::AutoreleasePool::alloc()->init();
-        }
-        static void releaseGCPool()
-        {
-            if (mMainPool != nullptr)
-            {
-                mMainPool->release();
-                mMainPool = nullptr;
-            }
-        }
-
-        MTL::Device *getNativeDevice() const;
-        /** Returns the argument-buffer tier cached when the Metal device was initialized. */
-        MTL::ArgumentBuffersTier getArgumentBuffersTier() const { return mArgumentBuffersTier; }
-        /** Returns the cached maximum command range accepted by native GPU-count ICB execution. */
-        uint32_t getMaxIndirectCountDraws() const { return mMaxIndirectCountDraws; }
-        /// Returns the raw Metal main queue for backend-internal paths that must not observe wrapper queues.
-        MQueue *getMainQueueImpl() const;
-        uint64_t getFrameIndex() const;
-        void beginFrame();
-        void endFrame();
         static constexpr uint32_t MAX_FRAME_COUNT = 3;
+
+        MDevice();
+        ~MDevice() override;
+        void init(MInstance *instance);
+        Queue getMainQueue() const override;
+        Queue getQueue(const QueueDescriptor &descriptor) override;
+        TimestampQuerySupport getTimestampQuerySupport() const override;
+        PassCounterQuerySupport getPassCounterQuerySupport() const override;
+        DeviceMemoryProperties getMemoryProperties() const override;
+        Texture wrapNativeTexture(MTL::Texture &nativeTexture, TextureUsageFlags usage, const eastl::string &label);
+        DeviceMemoryBudget getMemoryBudget() const override;
+        DiagnosticsResourceSnapshot getDiagnosticsResourceSnapshot() const override;
+        eastl::vector<uint8_t> getPipelineCacheData() const override;
+        Buffer createBuffer(const BufferDescriptor &descriptor) override;
+        QuerySet createQuerySet(const QuerySetDescriptor &descriptor) override;
+        Texture createTexture(const TextureDescriptor &descriptor) override;
+        ShaderModule createShaderModule(const ShaderModuleDescriptor &descriptor) override;
+        ComputePipeline createComputePipeline(const ComputePipelineDescriptor &descriptor) override;
+        RenderPipeline createRenderPipeline(const RenderPipelineDescriptor &descriptor) override;
+        BindGroupLayout createBindGroupLayout(const BindGroupLayoutDescriptor &descriptor) override;
+        PipelineLayout createPipelineLayout(const PipelineLayoutDescriptor &descriptor) override;
+        BindGroup createBindGroup(const BindGroupDescriptor &descriptor) override;
+        Arguments createArguments(const ArgumentsDescriptor &descriptor) override;
+        void setArgumentMemoryBudget(uint64_t bytes) override;
+        ArgumentMemoryStatistics getArgumentMemoryStatistics() const override;
+        const eastl::intrusive_ptr<MArgumentPagePool> &getArgumentPagePool() const;
+        Sampler createSampler(const SamplerDescriptor &descriptor) override;
+        Logger getLogger() const override;
+        void destroy() override;
+        [[nodiscard]] Private::ResourceSnapshotTracker &getResourceSnapshotTracker() noexcept;
+        [[nodiscard]] const eastl::shared_ptr<MCompletionHandlerTracker> &getCompletionHandlerTracker() const;
+        const dispatch_semaphore_t &getFrameSemaphore() const;
+        MTL::Device *getNativeDevice() const;
+        MTL::ArgumentBuffersTier getArgumentBuffersTier() const;
+        uint32_t getMaxIndirectCountDraws() const;
+        MQueue *getMainQueueImpl() const;
+        /** Returns a process-unique identifier for same-device validation. */
+        uint64_t getDeviceId() const noexcept;
         MIndirectBufferConvertShaderExecutor getIndirectIndexedRenderCommandConvertShaderExecutor() const;
         [[nodiscard]] Private::FullscreenTextureExecutor &getFullscreenTextureExecutor();
-        /** Throws DeviceLostError when the device is lost, or std::runtime_error when destroyed. */
+        [[nodiscard]] Private::BufferCopyMultipleRegionResources getOrCreateBufferCopyMultipleRegionResources();
         void ensureUsable(const char *apiName) const;
-        /** Returns the shared device-lost state reached by queues, swapchains, and readbacks. */
-        [[nodiscard]] DeviceLostState &getLostState();
-        /// Retains failure reporting for submission handles that can outlive the device wrapper.
-        [[nodiscard]] const eastl::shared_ptr<DeviceLostState> &getLostStateHandle() const;
-        eastl::optional<DeviceLostInfo> getLostInfo() const override;
-        /** Returns the shared device-object cache so queues can release unreferenced entries after submit. */
-        [[nodiscard]] Private::DeviceObjectCache &getObjectCache() { return mObjectCache; }
+        [[nodiscard]] Private::DeviceObjectCache &getObjectCache();
+        void attachResidencySetToQueue(MTL::CommandQueue *queue);
+        void detachResidencySetFromQueue(MTL::CommandQueue *queue);
+        void registerResidentAllocation(const MTL::Allocation *allocation);
+        void unregisterResidentAllocation(const MTL::Allocation *allocation);
+        void flushResidencySetIfNeeded();
 
     private:
+        /** Lazily creates one auxiliary Metal queue slot under mQueueMutex, or marks it unavailable. */
+        MQueue *getOrCreateSecondaryQueue(eastl::unique_ptr<MQueue> &slot, bool &unavailable, const char *name);
+
         uint32_t mMaxIndirectCountDraws = UINT32_MAX;
         eastl::intrusive_ptr<MArgumentPagePool> mArgumentPagePool;
-        void ensureResourcePoolsInitialized(const char *apiName) const;
-        void trackBuffer(Buffer buffer);
-        void trackTexture(Texture texture);
-        void trackSampler(Sampler sampler);
-        void untrackBuffer(Buffer buffer);
-        void untrackTexture(Texture texture);
-        void untrackSampler(Sampler sampler);
-
         MInstance *mInstance = nullptr;
         MTL::Device *mNativeDevice = nullptr;
         MTL::ArgumentBuffersTier mArgumentBuffersTier = MTL::ArgumentBuffersTier1;
@@ -127,31 +98,26 @@ namespace GVM::RHI::Metal
         TimestampQuerySupport mTimestampQuerySupport = {};
         PassCounterQuerySupport mPassCounterQuerySupport = {};
         DeviceMemoryProperties mMemoryProperties = {};
-        RuntimeDiagnosticsOverlayConfig mDiagnosticsOverlayConfig = {};
-        MQueue *mMainQueue = nullptr;
-        MQueue *mComputeQueue = nullptr;
-        MQueue *mTransferQueue = nullptr;
+        eastl::unique_ptr<MQueue> mMainQueue;
+        eastl::unique_ptr<MQueue> mComputeQueue;
+        eastl::unique_ptr<MQueue> mTransferQueue;
         std::mutex mQueueMutex;
         bool mComputeUnavailable = false;
         bool mTransferUnavailable = false;
-#if GVM_DIAGNOSTICS_OVERLAY_ENABLED
-        Queue mDiagnosticsOverlayQueue = nullptr;
-#endif
         Logger mLogger;
-        uint64_t mFrameIndex = 0;
+        uint64_t mDeviceId = 0;
         dispatch_semaphore_t mFrameSemaphore = nullptr;
-        static thread_local NS::AutoreleasePool *mMainPool;
         MIndirectBufferConvertShaderExecutor mIndirectIndexedRenderCommandConvertShaderExecutor = nullptr;
         Private::FullscreenTextureExecutor mFullscreenTextureExecutor;
+        mutable std::mutex mBufferCopyResourcesMutex;
+        Private::BufferCopyMultipleRegionResources mBufferCopyResources;
         Private::DeviceObjectCache mObjectCache;
-        // Keep tracked buffers and textures alive while a diagnostics snapshot copies their metadata.
-        mutable std::mutex mResourceSnapshotMutex;
-        eastl::vector<Buffer> mLiveBuffers;
-        eastl::vector<Texture> mLiveTextures;
-        eastl::vector<Sampler> mLiveSamplers;
-        bool mResourcePoolsInitialized = false;
-        eastl::shared_ptr<DeviceLostState> mLostState = eastl::make_shared<DeviceLostState>();
-        bool mDestroyed = false;
+        mutable std::mutex mResidencyMutex;
+        MTL::ResidencySet *mResidencySet = nullptr;
+        std::atomic<uint64_t> mResidencyDirtyGen{0};
+        std::atomic<uint64_t> mResidencyCommittedGen{0};
+        eastl::shared_ptr<MCompletionHandlerTracker> mCompletionHandlerTracker = eastl::make_shared<MCompletionHandlerTracker>();
+        Private::ResourceSnapshotTracker mResourceSnapshotTracker;
+        std::atomic<bool> mDestroyed{false};
     };
-
 } // namespace GVM::RHI::Metal

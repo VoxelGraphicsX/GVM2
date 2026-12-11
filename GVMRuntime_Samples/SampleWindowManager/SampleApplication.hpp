@@ -29,10 +29,9 @@ namespace GVM::Samples
     struct SampleApplicationCreateInfo
     {
         const char *sampleName = "GVM Sample";
-        GVM::RHI::GraphicsBackend preferredGraphicsBackend = GVM::RHI::GraphicsBackend::Vulkan;
+        GVM::RHI::GraphicsBackend preferredGraphicsBackend = defaultSampleGraphicsBackend();
         uint32_t imguiFramesInFlight = 3;
         /// Controls whether the RHI diagnostics overlay is composited into the sample output.
-        bool diagnosticsOverlayEnabled = true;
     };
 
     /// Provides frame timing and drawable metadata passed to overridable sample hooks.

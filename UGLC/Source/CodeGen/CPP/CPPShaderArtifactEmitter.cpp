@@ -1,34 +1,26 @@
-#include "CPPShaderArtifactEmitter.hpp"
-
 #include "CPPVisitor.hpp"
 
-#include <CodeGen/CodeWriter.hpp>
 #include <CodeGen/GeneratedShaderArtifactSupport.hpp>
 #include <CodeGen/MSL/MSLPrelude.hpp>
+#include <CodeGen/MSLEmitter/UGLIRToMSLEmitter.hpp>
 #include <CodeGen/MetalShaderCompiler.hpp>
-#include <CodeGen/DSLReservedIdentifierValidator.hpp>
-#if UGLC_ENABLE_LEGACY
-#include <CodeGen/Legacy/HLSL/HLSLTypeConvertor.hpp>
-#endif
-#include <CodeGen/ShaderBackendRegistry.hpp>
+#include <CodeGen/SPIRVEmitter/UGLIRToSPIRVEmitter.hpp>
 #include <CodeGen/ShaderBufferLayoutValidator.hpp>
-#include <CodeGen/ShaderCompilerRegistry.hpp>
-#include <CodeGen/ShaderReferenceVisitor.hpp>
-#include <CodeGen/ShaderSourceEmitter.hpp>
+#include <CodeGen/UGLIR/UGLIRNameUtils.hpp>
+
+#include <clang/AST/DeclCXX.h>
+#include <clang/AST/DeclTemplate.h>
 
 #include <iomanip>
-#include <optional>
 #include <sstream>
-#include <stdexcept>
-
-#ifndef UGLC_ENABLE_LEGACY
-#define UGLC_ENABLE_LEGACY 0
-#endif
 
 namespace UGLC::CodeGen::CPP
 {
     namespace
     {
+        constexpr const char *kMSLPreludeVariableName = "__UGL__Global__MSLHeader";
+
+        /** Formats a 32-bit SPIR-V word as an uppercase 0xXXXXXXXX literal. */
         std::string formatSpirvWordLiteral(uint32_t word)
         {
             std::ostringstream stream;
@@ -36,251 +28,208 @@ namespace UGLC::CodeGen::CPP
             return stream.str();
         }
 
-#if UGLC_ENABLE_LEGACY
-        std::string getHlslBindGroupResourceGlobalName(const std::string &bindGroupName, const std::string &resourceName)
+        /** Stores SPIR-V debug dumps when a debug artifact sink is active; returns false on duplicate path. */
+        bool storeSPIRVDebugArtifacts(
+            IShaderDebugOutputSink *sink,
+            const UGLIR::Module &module,
+            const SPIRVEmitter::UGLIRToSPIRVEmissionResult &emission)
         {
-            return bindGroupName + "_" + resourceName;
+            if (sink == nullptr)
+            {
+                return true;
+            }
+            const std::string dumpStem = UGLIR::makeUGLIRDebugArtifactStem(module.name);
+            if (!emission.rawWordDump.empty() &&
+                !sink->storeShaderDebugOutput("spv/" + dumpStem + ".raw.spv.txt", emission.rawWordDump))
+            {
+                return false;
+            }
+            if (!emission.rawDisassembly.empty() &&
+                !sink->storeShaderDebugOutput("spv/" + dumpStem + ".raw.spvasm", emission.rawDisassembly))
+            {
+                return false;
+            }
+            return sink->storeShaderDebugOutput("spv/" + dumpStem + ".spv.txt", emission.wordDump) &&
+                   sink->storeShaderDebugOutput("spv/" + dumpStem + ".spvasm", emission.disassembly);
         }
-
-        void validateGeneratedHlslStorageTextureDeclarations(BaseASTVisitor &visitor,
-                                                             const BindGroupInfoMap &bindGroupInfoMap,
-                                                             const EmittedShaderSource &hlslShader)
-        {
-            UGLC::CodeGen::HLSL::HLSLTypeConvertor hlslTypeConvertor;
-
-            for (const auto &[slotIndex, bindGroupInfo] : bindGroupInfoMap)
-            {
-                (void)slotIndex;
-                for (const auto &resourceBinding : bindGroupInfo.resourceBindings)
-                {
-                    if (resourceBinding.kind != BaseShaderResourceKind::StorageTexture)
-                    {
-                        continue;
-                    }
-
-                    if (resourceBinding.fieldDecl == nullptr)
-                    {
-                        throw std::runtime_error("Storage texture binding metadata is missing its field declaration while validating generated HLSL.");
-                    }
-
-                    const std::string formatName = resourceBinding.elementTypeName.empty()
-                                                       ? visitor.generateTypeCanonicalName(resourceBinding.elementType)
-                                                       : resourceBinding.elementTypeName;
-                    const std::string imageFormat = UGLC::CodeGen::HLSL::MakeVulkanImageFormatForStorageTexture(formatName);
-                    const std::string typeName = visitor.generateTypeCanonicalName(resourceBinding.fieldDecl->getType(), &hlslTypeConvertor);
-                    const std::string expectedDeclaration = "[[vk::image_format(\"" + imageFormat + "\")]] "
-                                                            + typeName + " "
-                                                            + getHlslBindGroupResourceGlobalName(bindGroupInfo.name, resourceBinding.fieldDecl->getNameAsString())
-                                                            + " : register(u" + std::to_string(resourceBinding.bindingIndex)
-                                                            + ", space" + std::to_string(bindGroupInfo.bindingIndex) + ");";
-
-                    if (hlslShader.sourceText.find(expectedDeclaration) != std::string::npos)
-                    {
-                        continue;
-                    }
-
-                    throw std::runtime_error("Generated HLSL is missing the expected Vulkan storage texture declaration for BindGroup \""
-                                             + bindGroupInfo.name + "\" field \"" + resourceBinding.fieldDecl->getNameAsString()
-                                             + "\". Expected declaration: " + expectedDeclaration);
-                }
-            }
-        }
-
-        std::string formatShaderCompileFailureMessage(const ShaderCompileDiagnostics &diagnostics)
-        {
-            std::ostringstream stream;
-            stream << diagnostics.backendName << " compilation failed";
-            if (!diagnostics.stageName.empty())
-            {
-                stream << " for " << diagnostics.stageName;
-            }
-            if (!diagnostics.entryPoint.empty())
-            {
-                stream << " entry \"" << diagnostics.entryPoint << "\"";
-            }
-            if (!diagnostics.sourceName.empty())
-            {
-                stream << " in \"" << diagnostics.sourceName << "\"";
-            }
-            stream << ".";
-            if (!diagnostics.compilerOutput.empty())
-            {
-                stream << "\n" << diagnostics.compilerOutput;
-            }
-            return stream.str();
-        }
-#endif
     } // namespace
 
-    CPPShaderArtifactEmitter::CPPShaderArtifactEmitter(CPPVisitor &visitor)
-        : mVisitor(visitor)
+    std::string CPPVisitor::buildEmbeddedShaderArtifactMember(
+        const std::string &memberName,
+        const clang::CXXRecordDecl *shaderClassDecl,
+        const clang::FunctionDecl *entryFunction,
+        const BindGroupInfoMap &bindGroupInfoMap,
+        const clang::ClassTemplateSpecializationDecl *templateSpecialization)
     {
-    }
-
-    std::string CPPShaderArtifactEmitter::buildEmbeddedShaderArtifactMember(const std::string &memberName,
-                                                                            const std::string &shaderHeaderVariableName,
-                                                                            const clang::CXXRecordDecl *shaderClassDecl,
-                                                                            const clang::FunctionDecl *entryFunction,
-                                                                            const BindGroupInfoMap &bindGroupInfoMap,
-                                                                            const std::vector<clang::Decl *> &extraDecls,
-                                                                            UGLC::CodeGen::IShaderSourceEmitter &shaderSourceEmitter,
-                                                                            const clang::ClassTemplateSpecializationDecl *templateSpecialization)
-    {
-        const bool usesDirectSpirv = mVisitor.mShaderSourcePipelineOptions.pipelineKind == ShaderSourcePipelineKind::UGLIR;
-        std::vector<const clang::Decl *> shaderDeclarations;
-        if (!usesDirectSpirv)
+        for (const auto &[slotIndex, bindGroupInfo] : bindGroupInfoMap)
         {
-            ShaderReferenceVisitor refVisitor(mVisitor.Context);
-            refVisitor.solveReference(entryFunction, bindGroupInfoMap, extraDecls, templateSpecialization);
-            shaderDeclarations = refVisitor.getRefResult();
-        }
-        validateShaderDSLReservedBindingIdentifiersOrThrow(mVisitor, shaderClassDecl, bindGroupInfoMap);
-        if (!usesDirectSpirv)
-        {
-            validateShaderDSLReservedIdentifiersOrThrow(mVisitor, shaderDeclarations);
-        }
-
-        if (usesDirectSpirv)
-        {
-            // The direct emitter must preserve the layout rejection performed by the legacy MSL visitor.
-            validateMSLShaderBufferLayouts(mVisitor, bindGroupInfoMap);
-            if (mVisitor.requirePreparedClassInterface(*shaderClassDecl).arguments.enabled)
-                validateMSLConstructorArgumentBufferLayouts(mVisitor, *shaderClassDecl);
-        }
-
-        CodeWriter writer;
-        // Keep one shader stage's generated artifacts bundled together so the
-        // current MSL runtime path and future SPIR-V-carrying paths both hang
-        // off the same generated-class contract.
-        const EmittedShaderSource emittedShader = shaderSourceEmitter.generateShader(shaderDeclarations, bindGroupInfoMap, shaderClassDecl, entryFunction, templateSpecialization);
-
-#if UGLC_ENABLE_LEGACY
-        std::optional<EmittedShaderSource> hlslShader;
-#endif
-        std::optional<CompiledShaderBinary> spirvBinary;
-        if (usesDirectSpirv)
-        {
-            auto spirvEmitter = UGLC::CodeGen::createShaderBinaryEmitterForBackend(ShaderBackendKind::HLSLSPIRV, mVisitor.Context, mVisitor.mShaderSourcePipelineOptions);
-            if (!spirvEmitter)
+            (void)slotIndex;
+            if (bindGroupInfo.name != "vertex")
             {
-                mVisitor.throwCodegenError("UGLIR SPIR-V emitter: UGLIR shader pipeline requires the direct SPIR-V writer.");
+                continue;
             }
-            spirvBinary = spirvEmitter->generateShaderBinary(shaderDeclarations, bindGroupInfoMap, shaderClassDecl, entryFunction, templateSpecialization);
-            if (!spirvBinary.has_value() || spirvBinary->spirvWords.empty())
+            const clang::FieldDecl *fieldDecl = nullptr;
+            if (shaderClassDecl != nullptr)
             {
-                mVisitor.throwCodegenError("UGLIR SPIR-V emitter: direct SPIR-V writer produced an empty SPIR-V module.");
-            }
-        }
-#if UGLC_ENABLE_LEGACY
-        if (!usesDirectSpirv)
-        {
-            if (auto hlslEmitter = UGLC::CodeGen::createShaderEmitterForBackend(ShaderBackendKind::HLSLSPIRV, mVisitor.Context, mVisitor.mShaderSourcePipelineOptions))
-            {
-                hlslShader = hlslEmitter->generateShader(shaderDeclarations, bindGroupInfoMap, shaderClassDecl, entryFunction, templateSpecialization);
-                validateGeneratedHlslStorageTextureDeclarations(mVisitor, bindGroupInfoMap, *hlslShader);
-                if (auto spirvEmitter = UGLC::CodeGen::createShaderBinaryEmitterForBackend(ShaderBackendKind::HLSLSPIRV, mVisitor.Context, mVisitor.mShaderSourcePipelineOptions))
+                for (const clang::FieldDecl *candidate : getAllFieldFromRecord(shaderClassDecl))
                 {
-                    spirvBinary = spirvEmitter->generateShaderBinary(shaderDeclarations, bindGroupInfoMap, shaderClassDecl, entryFunction, templateSpecialization);
-                }
-                else if (auto spirvCompiler = createSpirvCompilerForBackend(ShaderBackendKind::HLSLSPIRV))
-                {
-                    ShaderCompileResult compileResult = spirvCompiler->compileToSpirv(*hlslShader);
-                    if (!compileResult.succeeded())
+                    if (candidate != nullptr && candidate->getNameAsString() == bindGroupInfo.name)
                     {
-                        const ShaderCompilerFeatureFlags compilerFeatures = getShaderCompilerFeatureFlags();
-                        if (compilerFeatures.hasDxcCompilerService)
-                        {
-                            mVisitor.throwCodegenError(formatShaderCompileFailureMessage(compileResult.diagnostics));
-                        }
-                    }
-                    else
-                    {
-                        spirvBinary = std::move(compileResult.binary);
+                        fieldDecl = candidate;
+                        break;
                     }
                 }
             }
+            const std::string ctx = shaderClassDecl != nullptr ? " in shader class \"" + shaderClassDecl->getQualifiedNameAsString() + "\"" : "";
+            reportError(fieldDecl != nullptr ? static_cast<const clang::Decl *>(fieldDecl) : static_cast<const clang::Decl *>(shaderClassDecl),
+                "UGL DSL reserves variable identifier \"vertex\" for shader stage names. Rename shader binding variable \"vertex\"" + ctx + ".");
+            return {};
         }
-#endif
 
+        validateMSLShaderBufferLayouts(*this, bindGroupInfoMap);
+        if (hasError())
+        {
+            return {};
+        }
+        if (shaderClassDecl == nullptr || entryFunction == nullptr || mShaderSourcePipelineOptions.preparedShaders == nullptr)
+        {
+            reportError(shaderClassDecl, "UGLIR emitter: missing prepared shader or concrete entry function.");
+            return {};
+        }
+        const UGLIR::Reflection *classReflection = requirePreparedClassInterface(*shaderClassDecl);
+        if (classReflection == nullptr)
+        {
+            return {};
+        }
+        if (classReflection->arguments.enabled)
+        {
+            validateMSLConstructorArgumentBufferLayouts(*this, *shaderClassDecl);
+            if (hasError())
+            {
+                return {};
+            }
+        }
+
+        const clang::CXXRecordDecl *moduleRecordDecl = templateSpecialization != nullptr
+            ? static_cast<const clang::CXXRecordDecl *>(templateSpecialization)
+            : shaderClassDecl;
+        std::string lookupError;
+        const ShaderEmitter::PreparedShader *prepared = ShaderEmitter::findPreparedShader(
+            *mShaderSourcePipelineOptions.preparedShaders,
+            *moduleRecordDecl,
+            entryFunction->getNameAsString(),
+            "UGLIR emitter: ",
+            lookupError);
+        if (prepared == nullptr)
+        {
+            reportError(shaderClassDecl, lookupError);
+            return {};
+        }
+
+        const MSLEmitter::UGLIRToMSLEmissionResult mslEmission = MSLEmitter::emitModuleAsMSL(prepared->module);
+        if (!mslEmission.diagnostics.empty() || !mslEmission.source.has_value())
+        {
+            reportError(MSLEmitter::collectUGLIRToMSLEmissionDiagnosticRecords(mslEmission));
+            return {};
+        }
+        if (mShaderSourcePipelineOptions.debugOutputSink != nullptr)
+        {
+            const std::string dumpStem = UGLIR::makeUGLIRDebugArtifactStem(prepared->module.name);
+            std::string debugSource = MSL::MakeMSLPreludeSource();
+            if (!debugSource.empty() && debugSource.back() != '\n')
+            {
+                debugSource += '\n';
+            }
+            debugSource += mslEmission.source->sourceText;
+            if (!mShaderSourcePipelineOptions.debugOutputSink->storeShaderDebugOutput("msl/" + dumpStem + ".msl", std::move(debugSource)))
+            {
+                reportError(shaderClassDecl, "UGLIR debug output: duplicate artifact path \"msl/" + dumpStem + ".msl\".");
+                return {};
+            }
+        }
+
+        const SPIRVEmitter::UGLIRToSPIRVEmissionResult spirvEmission = SPIRVEmitter::emitModuleAsSPIRV(
+            prepared->module,
+            mShaderSourcePipelineOptions.optimizeSPIRV,
+            mShaderSourcePipelineOptions.debugOutputSink != nullptr);
+        if (!spirvEmission.diagnostics.empty() || !spirvEmission.binary.has_value() || spirvEmission.binary->spirvWords.empty())
+        {
+            if (!spirvEmission.diagnostics.empty())
+            {
+                reportError(SPIRVEmitter::collectUGLIRToSPIRVEmissionDiagnosticRecords(spirvEmission));
+                return {};
+            }
+            reportError(shaderClassDecl, "UGLIR SPIR-V emitter: direct SPIR-V writer produced an empty SPIR-V module.");
+            return {};
+        }
+        if (!storeSPIRVDebugArtifacts(mShaderSourcePipelineOptions.debugOutputSink, prepared->module, spirvEmission))
+        {
+            reportError(shaderClassDecl, "UGLIR debug output: duplicate SPIR-V artifact path for \"" + prepared->module.name + "\".");
+            return {};
+        }
+
+        const std::string space = mSpaceManager.getSpace();
+        std::string out;
         std::string metallibArrayName;
-        if (mVisitor.mShaderSourcePipelineOptions.metalCompiler.enabled)
+        if (mShaderSourcePipelineOptions.metalCompiler.enabled)
         {
-            const auto bytes = compileMetalLibrary(MSL::MakeMSLPreludeSource() + emittedShader.sourceText,
-                                                   mVisitor.mShaderSourcePipelineOptions.metalCompiler);
+            std::string metalError;
+            const auto bytes = compileMetalLibrary(MSL::MakeMSLPreludeSource() + mslEmission.source->sourceText,
+                                                   mShaderSourcePipelineOptions.metalCompiler,
+                                                   metalError);
+            if (!bytes.has_value())
+            {
+                reportError(shaderClassDecl, metalError);
+                return {};
+            }
             metallibArrayName = memberName + "_MetallibBytes";
-            writer.appendLine(mVisitor.mSpaceManager.getSpace() + "static constexpr uint8_t " + metallibArrayName + "[] = {");
-            for (size_t offset = 0; offset < bytes.size(); offset += 24)
+            out += space + "static constexpr uint8_t " + metallibArrayName + "[] = {\n";
+            for (size_t offset = 0; offset < bytes->size(); offset += 24)
             {
-                std::string line = mVisitor.mSpaceManager.getSpace() + "    ";
-                for (size_t i = offset; i < bytes.size() && i < offset + 24; ++i)
+                out += space + "    ";
+                for (size_t i = offset; i < bytes->size() && i < offset + 24; ++i)
                 {
-                    line += std::to_string(bytes[i]) + ",";
+                    out += std::to_string((*bytes)[i]) + ",";
                 }
-                writer.appendLine(line);
+                out += '\n';
             }
-            writer.appendLine(mVisitor.mSpaceManager.getSpace() + "};");
+            out += space + "};\n";
         }
 
-        std::optional<std::string> spirvArrayName;
-        if (spirvBinary.has_value() && !spirvBinary->spirvWords.empty())
+        const auto &spirvWords = spirvEmission.binary->spirvWords;
+        const std::string spirvArrayName = memberName + "_SpirvWords";
+        out += space + "static constexpr uint32_t " + spirvArrayName + "[] = {\n";
+        for (size_t i = 0; i < spirvWords.size(); ++i)
         {
-            spirvArrayName = memberName + "_SpirvWords";
-            writer.appendLine(mVisitor.mSpaceManager.getSpace() + "static constexpr uint32_t " + *spirvArrayName + "[] = {");
-            std::string currentLine = mVisitor.mSpaceManager.getSpace() + "    ";
-            for (size_t i = 0; i < spirvBinary->spirvWords.size(); ++i)
+            if ((i % 8u) == 0u)
             {
-                currentLine += formatSpirvWordLiteral(spirvBinary->spirvWords[i]);
-                if (i + 1 < spirvBinary->spirvWords.size())
-                {
-                    currentLine += ", ";
-                }
-                if (((i + 1) % 8) == 0 || i + 1 == spirvBinary->spirvWords.size())
-                {
-                    writer.appendLine(currentLine);
-                    currentLine = mVisitor.mSpaceManager.getSpace() + "    ";
-                }
+                out += space + "    ";
             }
-            writer.appendLine(mVisitor.mSpaceManager.getSpace() + "};");
+            out += formatSpirvWordLiteral(spirvWords[i]);
+            if (i + 1 < spirvWords.size())
+            {
+                out += ", ";
+            }
+            if (((i + 1) % 8u) == 0u || i + 1 == spirvWords.size())
+            {
+                out += '\n';
+            }
         }
+        out += space + "};\n";
 
-        writer.appendLine(mVisitor.mSpaceManager.getSpace() + "const UGLC::Generated::ShaderArtifact " + memberName + " = UGLC::Generated::MakeShaderArtifact(");
-        writer.appendRaw(mVisitor.mSpaceManager.getSpace() + "    " + shaderHeaderVariableName + " + ");
-        writer.appendRaw(FormatShaderTextExpression("\n" + emittedShader.sourceText));
-        writer.appendLine(",");
-        if (usesDirectSpirv)
-        {
-            writer.appendLine(mVisitor.mSpaceManager.getSpace() + "    eastl::string{},");
-        }
-#if UGLC_ENABLE_LEGACY
-        else
-        {
-            std::string combinedHlsl = "\n";
-            if (hlslShader.has_value())
-            {
-                if (!hlslShader->preludeText.empty())
-                {
-                    combinedHlsl += hlslShader->preludeText;
-                    combinedHlsl += "\n";
-                }
-                combinedHlsl += hlslShader->sourceText;
-            }
-            writer.appendRaw(mVisitor.mSpaceManager.getSpace() + "    ");
-            writer.appendRaw(FormatShaderTextExpression(combinedHlsl));
-            writer.appendLine(",");
-        }
-#else
-        else
-        {
-            writer.appendLine(mVisitor.mSpaceManager.getSpace() + "    eastl::string{},");
-        }
-#endif
-        writer.appendLine(mVisitor.mSpaceManager.getSpace() + "    " + (spirvArrayName.has_value() ? *spirvArrayName : std::string("nullptr")) + ",");
-        writer.appendLine(mVisitor.mSpaceManager.getSpace() + "    " + (spirvBinary.has_value() ? std::to_string(spirvBinary->spirvWords.size()) : std::string("0")));
+        out += space + "inline static const UGLC::Generated::ShaderArtifact " + memberName + " = UGLC::Generated::MakeShaderArtifact(\n";
+        out += space + "    " + std::string(kMSLPreludeVariableName) + " + " + FormatShaderTextExpression("\n" + mslEmission.source->sourceText) + ",\n";
+        out += space + "    " + spirvArrayName + ",\n";
+        out += space + "    " + std::to_string(spirvWords.size());
         if (!metallibArrayName.empty())
         {
-            writer.appendLine(", eastl::vector<uint8_t>(" + metallibArrayName + ", " + metallibArrayName + " + sizeof(" + metallibArrayName + "))");
+            out += "\n, eastl::vector<uint8_t>(" + metallibArrayName + ", " + metallibArrayName + " + sizeof(" + metallibArrayName + "))\n";
         }
-        writer.appendStatement(mVisitor.mSpaceManager.getSpace(), ")");
-        return writer.take();
+        else
+        {
+            out += '\n';
+        }
+        out += space + ");\n";
+        return out;
     }
 } // namespace UGLC::CodeGen::CPP

@@ -2,10 +2,9 @@
 
 #include "SPIRVCapabilityTracker.hpp"
 #include "SPIRVInstructionBuilder.hpp"
-#include "SPIRVTypeSystem.hpp"
 
-#include <CodeGen/UGLIR/UGLIRTypeUtils.hpp>
 #include <CodeGen/UGLIR/UGLIRResourceUsage.hpp>
+#include <CodeGen/UGLIR/UGLIRTypeUtils.hpp>
 #include <CodeGen/UGLC.Constants.hpp>
 
 #include <llvm/ADT/APFloat.h>
@@ -31,6 +30,84 @@ namespace UGLC::CodeGen::SPIRVEmitter
 {
     namespace
     {
+        /** Describes the structured value types used at SPIR-V image instruction boundaries. */
+        struct SPIRVImagePayloadType
+        {
+            UGLIR::ValueTypeDescription visibleValueType;
+            UGLIR::ValueTypeDescription instructionTexelType;
+            UGLIR::ScalarKind sampledScalarKind = UGLIR::ScalarKind::Float;
+            uint32_t visibleWidth = 4u;
+            uint32_t instructionTexelWidth = 4u;
+        };
+
+        /** Returns the compact SPIR-V backend scalar key for one structured scalar category. */
+        std::string spvScalarTypeKey(UGLIR::ScalarKind scalarKind)
+        {
+            switch (scalarKind)
+            {
+            case UGLIR::ScalarKind::Bool: return "bool";
+            case UGLIR::ScalarKind::Int: return "i32";
+            case UGLIR::ScalarKind::UInt: return "u32";
+            case UGLIR::ScalarKind::Float: return "f32";
+            case UGLIR::ScalarKind::Half: return "f16";
+            case UGLIR::ScalarKind::None: return {};
+            }
+            return {};
+        }
+
+        /** Returns the scalar lane type key for one structured scalar, vector, or matrix value type. */
+        std::string spvScalarTypeKey(const UGLIR::ValueTypeDescription &valueType) { return spvScalarTypeKey(valueType.scalarKind); }
+
+        /** Returns the vector lane count carried by one structured value type. */
+        uint32_t spvVectorWidth(const UGLIR::ValueTypeDescription &valueType) { return std::max<uint32_t>(1u, valueType.vectorWidth); }
+
+        /** Returns the compact SPIR-V backend vector key for one scalar category and lane count. */
+        std::string spvVectorTypeKey(UGLIR::ScalarKind scalarKind, uint32_t vectorWidth)
+        {
+            return vectorWidth <= 1u ? spvScalarTypeKey(scalarKind) : spvScalarTypeKey(scalarKind) + "x" + std::to_string(vectorWidth);
+        }
+
+        /** Returns the compact SPIR-V backend type key for one scalar, vector, or matrix value type. */
+        std::string spvValueTypeKey(const UGLIR::ValueTypeDescription &valueType)
+        {
+            if (valueType.matrixColumns != 0u && valueType.matrixRows != 0u)
+            {
+                return spvScalarTypeKey(valueType.scalarKind) + std::to_string(valueType.matrixColumns) + "x" + std::to_string(valueType.matrixRows);
+            }
+            return spvVectorTypeKey(valueType.scalarKind, spvVectorWidth(valueType));
+        }
+
+        /** Returns the SPIR-V image payload types derived from the unified UGLIR TextureFormat table. */
+        std::optional<SPIRVImagePayloadType> imagePayloadType(
+            const UGLIR::ResourceBinding &resource,
+            const std::optional<UGLIR::ValueTypeDescription> &elementValueType,
+            const std::optional<UGLIR::ValueTypeDescription> &expressionValueType = std::nullopt)
+        {
+            std::optional<UGLIR::ValueTypeDescription> visible;
+            if (resource.textureFormat != UGLIR::TextureFormat::Unknown)
+            {
+                static const UGLIR::Module kEmptyModule;
+                visible = UGLIR::describeValueType(kEmptyModule, UGLIR::textureFormatValueTypeName(resource.textureFormat));
+            }
+            else if (elementValueType.has_value() && elementValueType->scalarKind != UGLIR::ScalarKind::None)
+            {
+                visible = elementValueType;
+            }
+            if (!visible.has_value())
+            {
+                return std::nullopt;
+            }
+            if (expressionValueType.has_value() && expressionValueType->scalarKind != UGLIR::ScalarKind::None &&
+                spvVectorWidth(*expressionValueType) > spvVectorWidth(*visible))
+            {
+                visible->vectorWidth = spvVectorWidth(*expressionValueType);
+            }
+            const UGLIR::ScalarKind sampled = visible->scalarKind == UGLIR::ScalarKind::UInt ? UGLIR::ScalarKind::UInt
+                : visible->scalarKind == UGLIR::ScalarKind::Int ? UGLIR::ScalarKind::Int : UGLIR::ScalarKind::Float;
+            const UGLIR::ValueTypeDescription texel{.scalarKind = sampled, .bitWidth = 32u, .vectorWidth = 4u};
+            return SPIRVImagePayloadType{*visible, texel, sampled, spvVectorWidth(*visible), 4u};
+        }
+
         /** Stores one SPIR-V SSA value together with its UGLIR type and pointer state. */
         struct SPIRVValue
         {
@@ -87,11 +164,44 @@ namespace UGLC::CodeGen::SPIRVEmitter
             uint32_t columnCount = 0;
         };
 
-        /** Describes one field in the lowered draw-info storage record. */
-        struct SPIRVDrawInfoField
+        /** Describes one binary operator mapping across numeric and boolean operand categories. */
+        struct BinaryOpcodeRule
         {
-            uint32_t fieldIndex = 0;
-            const char *typeName = "u32";
+            const char *operatorName;
+            spv::Op floatOp;
+            spv::Op uintOp;
+            spv::Op sintOp;
+            spv::Op boolOp;
+        };
+
+        /** Describes one stage-IO semantic mapped to a SPIR-V BuiltIn decoration. */
+        struct StageIOBuiltinRule
+        {
+            UGLIR::BuiltinSemanticKind semanticKind;
+            spv::BuiltIn builtIn;
+            bool flatDecoration;
+        };
+
+        /** Describes one single-operand floating-point GLSL.std.450 intrinsic. */
+        struct GLSLUnaryRule
+        {
+            UGLIR::IntrinsicCallKind kind;
+            uint32_t glslOp;
+        };
+
+        /** Describes one two-operand GLSL.std.450 intrinsic. */
+        struct GLSLBinaryRule
+        {
+            UGLIR::IntrinsicCallKind kind;
+            uint32_t glslOp;
+            bool scalarResult;
+        };
+
+        /** Maps one UGL texture format to its SPIR-V storage image format. */
+        struct SPIRVImageFormatEntry
+        {
+            UGLIR::TextureFormat textureFormat;
+            spv::ImageFormat imageFormat;
         };
 
         /** Stores merge and continue labels for the innermost structured loop. */
@@ -99,6 +209,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
         {
             uint32_t breakLabelId = 0;
             uint32_t continueLabelId = 0;
+            bool breakReached = false;
         };
 
         /** Stores the ids needed to materialize a by-value function parameter into a mutable function local. */
@@ -135,6 +246,8 @@ namespace UGLC::CodeGen::SPIRVEmitter
             std::unordered_map<std::string, SPIRVValue> parameterValues;
             std::unordered_map<std::string, const SPIRVResourceInfo *> resourceAliases;
             std::unordered_map<std::string, SPIRVValue> resourceObjectAliases;
+            std::unordered_map<std::string, uint32_t> resourceObjectAliasScopeDepths;
+            uint32_t controlFlowDepth = 0u;
             std::unordered_map<std::string, SPIRVResourceAliasState> resourceAliasStates;
             std::unordered_map<std::string, SPIRVValue> constantArrayPointers;
             std::unordered_map<std::string, SPIRVValue> pointerArgumentTemporaries;
@@ -150,22 +263,39 @@ namespace UGLC::CodeGen::SPIRVEmitter
             return spvValueTypeKey(valueType);
         }
 
-        /** Returns the runtime entry-point name for a UGLIR entry kind. */
-        std::string entryPointNameForEntryKind(UGLIR::ShaderEntryKind entryKind)
+        /** POD key for interning fixed SPIR-V array types by element id, length, and explicit stride. */
+        struct SPIRVArrayTypeKey
         {
-            switch (entryKind)
+            uint32_t elementTypeId = 0u;
+            uint32_t elementCount = 0u;
+            uint32_t arrayStride = 0u;
+            bool operator==(const SPIRVArrayTypeKey &) const = default;
+        };
+
+        /** Hashes a SPIRVArrayTypeKey without heap allocation. */
+        struct SPIRVArrayTypeKeyHash
+        {
+            size_t operator()(const SPIRVArrayTypeKey &k) const noexcept
             {
-            case UGLIR::ShaderEntryKind::Vertex:
-                return UGLC::CodeGen::VertexShaderEntryName;
-            case UGLIR::ShaderEntryKind::Fragment:
-            case UGLIR::ShaderEntryKind::PixelLocal:
-                return UGLC::CodeGen::FragmentShaderEntryName;
-            case UGLIR::ShaderEntryKind::Compute:
-                return UGLC::CodeGen::ComputeShaderEntryName;
-            default:
-                return UGLC::CodeGen::ComputeShaderEntryName;
+                return (static_cast<size_t>(k.elementTypeId) * 1315423911u) ^
+                       (static_cast<size_t>(k.elementCount) * 2654435761u) ^
+                       static_cast<size_t>(k.arrayStride);
             }
-        }
+        };
+
+        /** Hashes a compact sequence of SPIR-V type ids for OpTypeFunction deduplication. */
+        struct SPIRVIdVectorHash
+        {
+            size_t operator()(const std::vector<uint32_t> &ids) const noexcept
+            {
+                size_t hash = ids.size();
+                for (uint32_t id : ids)
+                {
+                    hash ^= static_cast<size_t>(id) + 0x9e3779b9u + (hash << 6u) + (hash >> 2u);
+                }
+                return hash;
+            }
+        };
 
         /** Maps a UGLIR shader stage to a SPIR-V execution model. */
         spv::ExecutionModel executionModelForStage(UGLIR::ShaderStage stage)
@@ -186,74 +316,77 @@ namespace UGLC::CodeGen::SPIRVEmitter
         /** Maps a structured UGL texture format to the SPIR-V image format enum. */
         spv::ImageFormat spirvImageFormatForTextureFormat(UGLIR::TextureFormat textureFormat)
         {
-            switch (textureFormat)
+            static constexpr std::array<SPIRVImageFormatEntry, 37> kImageFormatTable{{
+                {UGLIR::TextureFormat::RGBA8Unorm, spv::ImageFormatRgba8},
+                {UGLIR::TextureFormat::RGBA8Snorm, spv::ImageFormatRgba8Snorm},
+                {UGLIR::TextureFormat::RGBA8Uint, spv::ImageFormatRgba8ui},
+                {UGLIR::TextureFormat::RGBA8Sint, spv::ImageFormatRgba8i},
+                {UGLIR::TextureFormat::RGBA16Uint, spv::ImageFormatRgba16ui},
+                {UGLIR::TextureFormat::RGBA16Sint, spv::ImageFormatRgba16i},
+                {UGLIR::TextureFormat::RGBA16Float, spv::ImageFormatRgba16f},
+                {UGLIR::TextureFormat::RGBA32Float, spv::ImageFormatRgba32f},
+                {UGLIR::TextureFormat::RGBA32Uint, spv::ImageFormatRgba32ui},
+                {UGLIR::TextureFormat::RGBA32Sint, spv::ImageFormatRgba32i},
+                {UGLIR::TextureFormat::RGB10A2Unorm, spv::ImageFormatRgb10A2},
+                {UGLIR::TextureFormat::RGB10A2Uint, spv::ImageFormatRgb10a2ui},
+                {UGLIR::TextureFormat::RG11B10Ufloat, spv::ImageFormatR11fG11fB10f},
+                {UGLIR::TextureFormat::RG32Float, spv::ImageFormatRg32f},
+                {UGLIR::TextureFormat::RG32Uint, spv::ImageFormatRg32ui},
+                {UGLIR::TextureFormat::RG32Sint, spv::ImageFormatRg32i},
+                {UGLIR::TextureFormat::RG16Float, spv::ImageFormatRg16f},
+                {UGLIR::TextureFormat::RG16Unorm, spv::ImageFormatRg16},
+                {UGLIR::TextureFormat::RG16Snorm, spv::ImageFormatRg16Snorm},
+                {UGLIR::TextureFormat::RG16Uint, spv::ImageFormatRg16ui},
+                {UGLIR::TextureFormat::RG16Sint, spv::ImageFormatRg16i},
+                {UGLIR::TextureFormat::RG8Unorm, spv::ImageFormatRg8},
+                {UGLIR::TextureFormat::RG8Snorm, spv::ImageFormatRg8Snorm},
+                {UGLIR::TextureFormat::RG8Uint, spv::ImageFormatRg8ui},
+                {UGLIR::TextureFormat::RG8Sint, spv::ImageFormatRg8i},
+                {UGLIR::TextureFormat::R32Float, spv::ImageFormatR32f},
+                {UGLIR::TextureFormat::R32Uint, spv::ImageFormatR32ui},
+                {UGLIR::TextureFormat::R32Sint, spv::ImageFormatR32i},
+                {UGLIR::TextureFormat::R16Float, spv::ImageFormatR16f},
+                {UGLIR::TextureFormat::R16Unorm, spv::ImageFormatR16},
+                {UGLIR::TextureFormat::R16Snorm, spv::ImageFormatR16Snorm},
+                {UGLIR::TextureFormat::R16Uint, spv::ImageFormatR16ui},
+                {UGLIR::TextureFormat::R16Sint, spv::ImageFormatR16i},
+                {UGLIR::TextureFormat::R8Unorm, spv::ImageFormatR8},
+                {UGLIR::TextureFormat::R8Snorm, spv::ImageFormatR8Snorm},
+                {UGLIR::TextureFormat::R8Uint, spv::ImageFormatR8ui},
+                {UGLIR::TextureFormat::R8Sint, spv::ImageFormatR8i},
+            }};
+            for (const SPIRVImageFormatEntry &entry : kImageFormatTable)
             {
-            case UGLIR::TextureFormat::RGBA8Unorm:
-                return spv::ImageFormatRgba8;
-            case UGLIR::TextureFormat::RGBA8Snorm:
-                return spv::ImageFormatRgba8Snorm;
-            case UGLIR::TextureFormat::RGBA8Uint:
-                return spv::ImageFormatRgba8ui;
-            case UGLIR::TextureFormat::RGBA8Sint:
-                return spv::ImageFormatRgba8i;
-            case UGLIR::TextureFormat::RGBA32Float:
-                return spv::ImageFormatRgba32f;
-            case UGLIR::TextureFormat::RGBA32Uint:
-                return spv::ImageFormatRgba32ui;
-            case UGLIR::TextureFormat::RGBA32Sint:
-                return spv::ImageFormatRgba32i;
-            case UGLIR::TextureFormat::R32Float:
-                return spv::ImageFormatR32f;
-            case UGLIR::TextureFormat::R32Uint:
-                return spv::ImageFormatR32ui;
-            case UGLIR::TextureFormat::R32Sint:
-                return spv::ImageFormatR32i;
-            case UGLIR::TextureFormat::RG32Float:
-                return spv::ImageFormatRg32f;
-            case UGLIR::TextureFormat::RG32Uint:
-                return spv::ImageFormatRg32ui;
-            case UGLIR::TextureFormat::RG32Sint:
-                return spv::ImageFormatRg32i;
-            case UGLIR::TextureFormat::RG16Float:
-                return spv::ImageFormatRg16f;
-            case UGLIR::TextureFormat::RG16Unorm:
-                return spv::ImageFormatRg16;
-            case UGLIR::TextureFormat::RG16Snorm:
-                return spv::ImageFormatRg16Snorm;
-            case UGLIR::TextureFormat::RG16Uint:
-                return spv::ImageFormatRg16ui;
-            case UGLIR::TextureFormat::RG16Sint:
-                return spv::ImageFormatRg16i;
-            case UGLIR::TextureFormat::RG8Unorm:
-                return spv::ImageFormatRg8;
-            case UGLIR::TextureFormat::RG8Snorm:
-                return spv::ImageFormatRg8Snorm;
-            case UGLIR::TextureFormat::RG8Uint:
-                return spv::ImageFormatRg8ui;
-            case UGLIR::TextureFormat::RG8Sint:
-                return spv::ImageFormatRg8i;
-            case UGLIR::TextureFormat::R16Unorm:
-                return spv::ImageFormatR16;
-            case UGLIR::TextureFormat::R16Snorm:
-                return spv::ImageFormatR16Snorm;
-            case UGLIR::TextureFormat::R16Uint:
-                return spv::ImageFormatR16ui;
-            case UGLIR::TextureFormat::R16Sint:
-                return spv::ImageFormatR16i;
-            case UGLIR::TextureFormat::R16Float:
-                return spv::ImageFormatR16f;
-            case UGLIR::TextureFormat::R8Unorm:
-                return spv::ImageFormatR8;
-            case UGLIR::TextureFormat::R8Snorm:
-                return spv::ImageFormatR8Snorm;
-            case UGLIR::TextureFormat::R8Uint:
-                return spv::ImageFormatR8ui;
-            case UGLIR::TextureFormat::R8Sint:
-                return spv::ImageFormatR8i;
-            case UGLIR::TextureFormat::RGBA16Float:
-                return spv::ImageFormatRgba16f;
+                if (entry.textureFormat == textureFormat)
+                {
+                    return entry.imageFormat;
+                }
+            }
+            return spv::ImageFormatUnknown;
+        }
+
+        /** Returns true when a SPIR-V storage image format requires CapabilityStorageImageExtendedFormats under Vulkan. */
+        bool requiresStorageImageExtendedFormatsCapability(spv::ImageFormat imageFormat)
+        {
+            switch (imageFormat)
+            {
+            case spv::ImageFormatUnknown:
+            case spv::ImageFormatRgba32f:
+            case spv::ImageFormatRgba16f:
+            case spv::ImageFormatR32f:
+            case spv::ImageFormatRgba8:
+            case spv::ImageFormatRgba8Snorm:
+            case spv::ImageFormatRgba32i:
+            case spv::ImageFormatRgba16i:
+            case spv::ImageFormatRgba8i:
+            case spv::ImageFormatR32i:
+            case spv::ImageFormatRgba32ui:
+            case spv::ImageFormatRgba16ui:
+            case spv::ImageFormatRgba8ui:
+            case spv::ImageFormatR32ui:
+                return false;
             default:
-                return spv::ImageFormatUnknown;
+                return true;
             }
         }
 
@@ -312,26 +445,26 @@ namespace UGLC::CodeGen::SPIRVEmitter
             return convertFloatBitsToHalfBits(parseFloatLiteralBits(value));
         }
 
-        /** Returns the vector component index for a supported scalar swizzle name. */
-        uint32_t getVectorComponentIndex(const std::string &name)
+        /** Returns the vector component index for one swizzle character, or UINT32_MAX when invalid. */
+        uint32_t getVectorComponentIndex(char component)
         {
-            if (name == "x" || name == "r")
+            switch (component)
             {
-                return 0;
+            case 'x':
+            case 'r':
+                return 0u;
+            case 'y':
+            case 'g':
+                return 1u;
+            case 'z':
+            case 'b':
+                return 2u;
+            case 'w':
+            case 'a':
+                return 3u;
+            default:
+                return UINT32_MAX;
             }
-            if (name == "y" || name == "g")
-            {
-                return 1;
-            }
-            if (name == "z" || name == "b")
-            {
-                return 2;
-            }
-            if (name == "w" || name == "a")
-            {
-                return 3;
-            }
-            return UINT32_MAX;
         }
 
         /** Returns component indices for a scalar or vector swizzle name. */
@@ -345,7 +478,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
             result.reserve(name.size());
             for (const char component : name)
             {
-                const uint32_t index = getVectorComponentIndex(std::string(1, component));
+                const uint32_t index = getVectorComponentIndex(component);
                 if (index == UINT32_MAX)
                 {
                     result.clear();
@@ -382,7 +515,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     return result;
                 }
 
-                mCapabilityTracker.declareCapability(spv::CapabilityShader);
+                mCapabilityTracker.require(spv::CapabilityShader);
                 mMemoryModel.appendInstruction(spv::OpMemoryModel, {
                     static_cast<uint32_t>(mModule.reflection.arguments.enabled ? spv::AddressingModelPhysicalStorageBuffer64 : spv::AddressingModelLogical),
                     static_cast<uint32_t>(spv::MemoryModelGLSL450),
@@ -390,8 +523,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
 
                 if (mModule.reflection.arguments.enabled)
                 {
-                    mCapabilityTracker.declareCapability(spv::CapabilityPhysicalStorageBufferAddresses);
-                    mCapabilityTracker.declareExtension("SPV_KHR_physical_storage_buffer");
+                    mCapabilityTracker.require(spv::CapabilityPhysicalStorageBufferAddresses);
                     buildArgumentRoot();
                 }
                 registerFunctionSignatures();
@@ -434,31 +566,29 @@ namespace UGLC::CodeGen::SPIRVEmitter
             uint32_t mSubpassCoordinateZeroId = 0;
             uint32_t mArgumentPushConstantId = 0;
             uint32_t mArgumentRootTypeId = 0;
+            uint32_t mBindlessHandleTableBlockTypeId = 0;
             std::unordered_map<uint64_t, uint32_t> mArgumentBufferBlockTypeIds;
             std::unordered_map<std::string, const UGLIR::Type *> mTypesByName;
             mutable std::unordered_map<std::string, UGLIR::ValueTypeDescription> mResolvedValueTypesByKey;
+            mutable std::unordered_map<std::string, UGLIR::StorageLayoutInfo> mStorageLayoutCache;
             std::unordered_map<std::string, uint32_t> mTypeIdsByName;
             // Buffer aggregates have separate ids so memory decorations never affect function values.
             std::unordered_map<std::string, uint32_t> mStorageTypeIdsByName;
-            std::unordered_map<std::string, uint32_t> mVectorTypeIdsByShape;
-            std::unordered_map<std::string, uint32_t> mMatrixTypeIdsByShape;
-            std::unordered_map<std::string, uint32_t> mArrayTypeIdsByShape;
+            std::unordered_map<uint64_t, uint32_t> mVectorTypeIdsByShape;
+            std::unordered_map<uint64_t, uint32_t> mMatrixTypeIdsByShape;
+            std::unordered_map<SPIRVArrayTypeKey, uint32_t, SPIRVArrayTypeKeyHash> mArrayTypeIdsByShape;
             std::unordered_map<uint32_t, uint32_t> mUniformBlockTypeIdsByElementType;
-            std::unordered_map<std::string, uint32_t> mPointerTypeIds;
-            std::unordered_map<std::string, uint32_t> mFunctionTypeIds;
-            std::unordered_map<std::string, uint32_t> mUIntConstants;
-            std::unordered_map<std::string, uint32_t> mIntConstants;
-            std::unordered_map<std::string, uint32_t> mFloatConstants;
-            std::unordered_map<std::string, uint32_t> mHalfConstants;
-            std::unordered_map<std::string, uint32_t> mNullConstants;
-            std::unordered_map<std::string, uint32_t> mImageTypeIds;
+            std::unordered_map<uint64_t, uint32_t> mPointerTypeIds;
+            std::unordered_map<std::vector<uint32_t>, uint32_t, SPIRVIdVectorHash> mFunctionTypeIds;
+            std::unordered_map<uint64_t, uint32_t> mScalarConstants;
+            std::unordered_map<uint32_t, uint32_t> mNullConstants;
+            std::unordered_map<uint64_t, uint32_t> mImageTypeIds;
             std::unordered_map<uint32_t, uint32_t> mSampledImageTypeIds;
             std::unordered_map<std::string, SPIRVFunctionInfo> mFunctionsByName;
             std::unordered_map<std::string, SPIRVResourceInfo> mResourcesByUGLIRName;
             std::unordered_set<uint32_t> mBlockDecoratedTypeIds;
             std::unordered_set<uint32_t> mNonUniformDecoratedIds;
             std::vector<SPIRVStageIOInfo> mStageIOVariables;
-            std::vector<uint32_t> mEntryPointInterfaceIds;
             std::vector<SPIRVModuleBuildDiagnostic> mDiagnostics;
             SPIRVCapabilityTracker mCapabilityTracker;
             SPIRVInstructionBuilder mExtInstImports;
@@ -476,59 +606,145 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 return mNextId++;
             }
 
+            /** Emits a result-producing instruction from a dynamic operand vector and returns its allocated result id. */
+            uint32_t emitResultVec(SPIRVFunctionContext &context,
+                                   spv::Op opcode,
+                                   uint32_t resultTypeId,
+                                   const std::vector<uint32_t> &operands)
+            {
+                const uint32_t resultId = allocateId();
+                std::vector<uint32_t> words;
+                words.reserve(2u + operands.size());
+                words.push_back(resultTypeId);
+                words.push_back(resultId);
+                words.insert(words.end(), operands.begin(), operands.end());
+                context.body.appendInstruction(opcode, words);
+                return resultId;
+            }
+
+            /** Emits a result-producing instruction into a function body and returns its allocated result id. */
+            uint32_t emitResult(SPIRVFunctionContext &context,
+                                spv::Op opcode,
+                                uint32_t resultTypeId,
+                                std::initializer_list<uint32_t> operands)
+            {
+                return emitResultVec(context, opcode, resultTypeId, std::vector<uint32_t>(operands));
+            }
+
+            /** Records an error diagnostic and returns an empty SPIRVValue sentinel. */
+            SPIRVValue failValue(const UGLIR::SourceLocation &location, std::string message)
+            {
+                addDiagnostic(location, std::move(message));
+                return {};
+            }
+
+            /** Emits a type instruction into the global type section and returns its allocated type id. */
+            uint32_t emitType(spv::Op opcode, std::initializer_list<uint32_t> operands)
+            {
+                const uint32_t typeId = allocateId();
+                std::vector<uint32_t> words;
+                words.reserve(1u + operands.size());
+                words.push_back(typeId);
+                words.insert(words.end(), operands.begin(), operands.end());
+                mTypesConstantsGlobals.appendInstruction(opcode, words);
+                return typeId;
+            }
+
+            /** Emits an OpDecorate instruction with zero or one trailing literal operand. */
+            void emitDecorate(uint32_t targetId, spv::Decoration decoration)
+            {
+                mAnnotations.appendInstruction(spv::OpDecorate, {targetId, static_cast<uint32_t>(decoration)});
+            }
+
+            /** Emits an OpDecorate instruction with one trailing literal operand. */
+            void emitDecorate(uint32_t targetId, spv::Decoration decoration, uint32_t literalOperand)
+            {
+                mAnnotations.appendInstruction(spv::OpDecorate, {targetId, static_cast<uint32_t>(decoration), literalOperand});
+            }
+
+            /** Emits an OpMemberDecorate instruction without a trailing literal operand. */
+            void emitMemberDecorate(uint32_t structTypeId, uint32_t memberIndex, spv::Decoration decoration)
+            {
+                mAnnotations.appendInstruction(spv::OpMemberDecorate, {structTypeId, memberIndex, static_cast<uint32_t>(decoration)});
+            }
+
+            /** Emits an OpMemberDecorate instruction with one trailing literal operand. */
+            void emitMemberDecorate(uint32_t structTypeId, uint32_t memberIndex, spv::Decoration decoration, uint32_t literalOperand)
+            {
+                mAnnotations.appendInstruction(spv::OpMemberDecorate, {structTypeId, memberIndex, static_cast<uint32_t>(decoration), literalOperand});
+            }
+
+            /** Emits an OpName debug annotation for one SPIR-V id. */
+            void emitDebugName(uint32_t targetId, const std::string &name)
+            {
+                mDebugNames.appendInstructionWithString(spv::OpName, {targetId}, name);
+            }
+
+            /** Emits an OpVariable in the chosen section and attaches a debug name when non-empty. */
+            uint32_t emitVariable(SPIRVInstructionBuilder &section,
+                                  uint32_t valueTypeId,
+                                  spv::StorageClass storageClass,
+                                  const std::string &debugName = {})
+            {
+                const uint32_t pointerTypeId = getPointerTypeId(valueTypeId, storageClass);
+                const uint32_t variableId = allocateId();
+                section.appendInstruction(spv::OpVariable, {pointerTypeId, variableId, static_cast<uint32_t>(storageClass)});
+                if (!debugName.empty())
+                {
+                    emitDebugName(variableId, debugName);
+                }
+                return variableId;
+            }
+
+            /** Interns and returns a cached 32-bit or 16-bit scalar OpConstant id keyed by (typeId, payloadBits). */
+            uint32_t getOrCreateScalarConstant(uint32_t typeId, uint32_t payloadBits)
+            {
+                const uint64_t key = (static_cast<uint64_t>(typeId) << 32u) | static_cast<uint64_t>(payloadBits);
+                if (const auto existing = mScalarConstants.find(key); existing != mScalarConstants.end())
+                {
+                    return existing->second;
+                }
+                const uint32_t constantId = allocateId();
+                mTypesConstantsGlobals.appendInstruction(spv::OpConstant, {typeId, constantId, payloadBits});
+                mScalarConstants.emplace(key, constantId);
+                return constantId;
+            }
+
+            /** Creates or returns a cached SPIR-V BuiltIn input global variable. */
+            uint32_t getOrCreateBuiltinInputVariable(uint32_t &cachedId,
+                                                     uint32_t valueTypeId,
+                                                     spv::BuiltIn builtIn,
+                                                     const char *debugName)
+            {
+                if (cachedId != 0u)
+                {
+                    return cachedId;
+                }
+                cachedId = emitVariable(mTypesConstantsGlobals, valueTypeId, spv::StorageClassInput, debugName);
+                emitDecorate(cachedId, spv::DecorationBuiltIn, static_cast<uint32_t>(builtIn));
+                return cachedId;
+            }
+
             /** Records an unsupported UGLIR construct diagnostic. */
             void addDiagnostic(const UGLIR::SourceLocation &location, std::string message)
             {
                 mDiagnostics.push_back({location, std::move(message)});
             }
 
-            /** Creates a structured scalar value type description for direct SPIR-V type selection. */
-            static UGLIR::ValueTypeDescription makeScalarValueType(UGLIR::ScalarKind scalarKind)
+            /** Creates a structured scalar or vector value type description for direct SPIR-V type selection. */
+            static UGLIR::ValueTypeDescription makeVectorValueType(UGLIR::ScalarKind scalarKind, uint32_t vectorWidth = 1u)
             {
                 return UGLIR::ValueTypeDescription{
                     .scalarKind = scalarKind,
                     .bitWidth = scalarKind == UGLIR::ScalarKind::Half ? 16u : scalarKind == UGLIR::ScalarKind::Bool ? 1u : 32u,
-                    .vectorWidth = 1u,
+                    .vectorWidth = std::max<uint32_t>(1u, vectorWidth),
                 };
             }
 
-            /** Creates a structured vector value type description for direct SPIR-V type selection. */
-            static UGLIR::ValueTypeDescription makeVectorValueType(UGLIR::ScalarKind scalarKind, uint32_t vectorWidth)
-            {
-                UGLIR::ValueTypeDescription valueType = makeScalarValueType(scalarKind);
-                valueType.vectorWidth = std::max<uint32_t>(1u, vectorWidth);
-                return valueType;
-            }
-
-            /** Returns the backend type key for the structured bool scalar type. */
-            static std::string boolTypeKey()
-            {
-                return valueTypeKey(makeScalarValueType(UGLIR::ScalarKind::Bool));
-            }
-
-            /** Returns the backend type key for the structured uint scalar type. */
-            static std::string uintTypeKey()
-            {
-                return valueTypeKey(makeScalarValueType(UGLIR::ScalarKind::UInt));
-            }
-
-            /** Returns the backend type key for the structured int scalar type. */
-            static std::string intTypeKey()
-            {
-                return valueTypeKey(makeScalarValueType(UGLIR::ScalarKind::Int));
-            }
-
-            /** Returns the backend type key for the structured float scalar type. */
-            static std::string floatTypeKey()
-            {
-                return valueTypeKey(makeScalarValueType(UGLIR::ScalarKind::Float));
-            }
-
-            /** Returns the backend type key for the structured half scalar type. */
-            static std::string halfTypeKey()
-            {
-                return valueTypeKey(makeScalarValueType(UGLIR::ScalarKind::Half));
-            }
+            static std::string boolTypeKey() { return spvScalarTypeKey(UGLIR::ScalarKind::Bool); }
+            static std::string uintTypeKey() { return spvScalarTypeKey(UGLIR::ScalarKind::UInt); }
+            static std::string floatTypeKey() { return spvScalarTypeKey(UGLIR::ScalarKind::Float); }
+            static std::string halfTypeKey() { return spvScalarTypeKey(UGLIR::ScalarKind::Half); }
 
             /** Registers one structured value type under both its backend key and a source type alias. */
             void registerValueTypeAlias(const std::string &typeName, const UGLIR::ValueTypeDescription &valueType) const
@@ -615,55 +831,26 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 return scalarTypeName;
             }
 
-            /** Returns true when a registered value type is a scalar uint value. */
-            bool isUnsignedIntegerScalarValue(const std::string &typeName) const
+            /** Returns true when a registered value type is a scalar of the requested kind. */
+            bool isScalarOf(const std::string &typeName, UGLIR::ScalarKind kind) const
             {
-                return valueTypeScalarKind(typeName) == UGLIR::ScalarKind::UInt && valueTypeVectorWidth(typeName) == 1u;
+                return valueTypeScalarKind(typeName) == kind && valueTypeVectorWidth(typeName) == 1u;
             }
-
-            /** Returns true when a registered value type is a scalar int value. */
-            bool isSignedIntegerScalarValue(const std::string &typeName) const
-            {
-                return valueTypeScalarKind(typeName) == UGLIR::ScalarKind::Int && valueTypeVectorWidth(typeName) == 1u;
-            }
-
-            /** Returns true when a registered value type is a scalar float value. */
-            bool isFloatScalarValue(const std::string &typeName) const
-            {
-                return valueTypeScalarKind(typeName) == UGLIR::ScalarKind::Float && valueTypeVectorWidth(typeName) == 1u;
-            }
-
-            /** Returns true when a registered value type is a scalar half value. */
-            bool isHalfScalarValue(const std::string &typeName) const
-            {
-                return valueTypeScalarKind(typeName) == UGLIR::ScalarKind::Half && valueTypeVectorWidth(typeName) == 1u;
-            }
-
-            /** Returns true when a registered value type is a scalar float or half value. */
-            bool isFloatLikeScalarValue(const std::string &typeName) const
-            {
-                return isFloatScalarValue(typeName) || isHalfScalarValue(typeName);
-            }
-
-            /** Returns true when a registered value type is a vector float or half value. */
-            bool isFloatLikeVectorValue(const std::string &typeName) const
-            {
-                const UGLIR::ScalarKind scalarKind = valueTypeScalarKind(typeName);
-                return valueTypeVectorWidth(typeName) > 1u &&
-                       (scalarKind == UGLIR::ScalarKind::Float || scalarKind == UGLIR::ScalarKind::Half);
-            }
-
-            /** Returns true when a registered value type is a scalar or vector float or half value. */
+            bool isUnsignedIntegerScalarValue(const std::string &typeName) const { return isScalarOf(typeName, UGLIR::ScalarKind::UInt); }
+            bool isSignedIntegerScalarValue(const std::string &typeName) const { return isScalarOf(typeName, UGLIR::ScalarKind::Int); }
+            bool isFloatScalarValue(const std::string &typeName) const { return isScalarOf(typeName, UGLIR::ScalarKind::Float); }
+            bool isHalfScalarValue(const std::string &typeName) const { return isScalarOf(typeName, UGLIR::ScalarKind::Half); }
+            bool isFloatLikeScalarValue(const std::string &typeName) const { return isFloatScalarValue(typeName) || isHalfScalarValue(typeName); }
             bool isFloatLikeScalarOrVectorValue(const std::string &typeName) const
             {
-                return isFloatLikeScalarValue(typeName) || isFloatLikeVectorValue(typeName);
+                const UGLIR::ScalarKind k = valueTypeScalarKind(typeName);
+                return k == UGLIR::ScalarKind::Float || k == UGLIR::ScalarKind::Half;
             }
-
-            /** Returns true when a registered value type is a scalar or vector bool value. */
-            bool isBooleanScalarOrVectorValue(const std::string &typeName) const
-            {
-                return valueTypeScalarKind(typeName) == UGLIR::ScalarKind::Bool;
-            }
+            bool isFloatLikeVectorValue(const std::string &typeName) const { return valueTypeVectorWidth(typeName) > 1u && isFloatLikeScalarOrVectorValue(typeName); }
+            bool isBooleanScalarOrVectorValue(const std::string &typeName) const { return valueTypeScalarKind(typeName) == UGLIR::ScalarKind::Bool; }
+            bool valueTypeContainsHalf(const std::string &typeName) const { return valueTypeScalarKind(typeName) == UGLIR::ScalarKind::Half; }
+            bool isUnsignedIntegerOrVectorTypeName(const std::string &typeName) const { return valueTypeScalarKind(typeName) == UGLIR::ScalarKind::UInt; }
+            bool isSignedIntegerOrVectorTypeName(const std::string &typeName) const { return valueTypeScalarKind(typeName) == UGLIR::ScalarKind::Int; }
 
             /** Returns true when a registered type name denotes a scalar or vector value type. */
             bool hasScalarOrVectorValueType(const std::string &typeName) const
@@ -676,37 +863,6 @@ namespace UGLC::CodeGen::SPIRVEmitter
             std::string boolTypeKeyForValueType(const std::string &typeName) const
             {
                 return spvVectorTypeKey(UGLIR::ScalarKind::Bool, valueTypeVectorWidth(typeName));
-            }
-
-            /** Returns true when a registered scalar/vector/matrix value type contains half lanes. */
-            bool valueTypeContainsHalf(const std::string &typeName) const
-            {
-                return valueTypeScalarKind(typeName) == UGLIR::ScalarKind::Half;
-            }
-
-            /** Returns true when a registered scalar or vector value type uses unsigned integer lanes. */
-            bool isUnsignedIntegerOrVectorTypeName(const std::string &typeName) const
-            {
-                return valueTypeScalarKind(typeName) == UGLIR::ScalarKind::UInt;
-            }
-
-            /** Returns true when a registered scalar or vector value type uses signed integer lanes. */
-            bool isSignedIntegerOrVectorTypeName(const std::string &typeName) const
-            {
-                return valueTypeScalarKind(typeName) == UGLIR::ScalarKind::Int;
-            }
-
-            /** Returns a conservative byte size for registered scalar and vector value types in storage layouts. */
-            uint32_t scalarOrVectorByteSize(const std::string &typeName) const
-            {
-                const std::optional<UGLIR::ValueTypeDescription> valueType = describeTypeName(typeName);
-                if (!valueType.has_value())
-                {
-                    return 0;
-                }
-                const uint32_t laneSize = valueType->scalarKind == UGLIR::ScalarKind::Half ? 2u : 4u;
-                const uint32_t width = spvVectorWidth(*valueType);
-                return laneSize * (width >= 3u ? 4u : width);
             }
 
             /** Returns the Vulkan stage-output ABI type for one reflected stage binding. */
@@ -748,16 +904,6 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 return attachValueType(std::move(value));
             }
 
-            /** Creates a SPIR-V value with caller-provided structured value-type metadata. */
-            SPIRVValue makeTypedValue(uint32_t id, std::string typeName, UGLIR::ValueTypeDescription valueType) const
-            {
-                return SPIRVValue{
-                    .id = id,
-                    .typeName = std::move(typeName),
-                    .valueType = std::move(valueType),
-                };
-            }
-
             /** Creates a SPIR-V pointer value and attaches metadata for its pointee when it is a scalar, vector, or matrix value type. */
             SPIRVValue makePointerValue(uint32_t id,
                                         std::string pointeeTypeName,
@@ -778,17 +924,6 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 return SPIRVValue{.id = 0, .typeName = "void"};
             }
 
-            /** Returns a required structured value type or emits one diagnostic for unsupported value-type emission. */
-            std::optional<UGLIR::ValueTypeDescription> requireValueType(const SPIRVValue &value, const UGLIR::SourceLocation &location)
-            {
-                if (value.valueType.has_value())
-                {
-                    return value.valueType;
-                }
-                addDiagnostic(location, "expected scalar, vector, or matrix value type for \"" + value.typeName + "\".");
-                return std::nullopt;
-            }
-
             /** Returns the GLSL.std.450 extended instruction import id, declaring it once per module. */
             uint32_t getGLSLStd450ImportId()
             {
@@ -805,10 +940,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (id != 0 && mNonUniformDecoratedIds.insert(id).second)
                 {
-                    mAnnotations.appendInstruction(spv::OpDecorate, {
-                        id,
-                        static_cast<uint32_t>(spv::DecorationNonUniform),
-                    });
+                    emitDecorate(id, spv::DecorationNonUniform);
                 }
             }
 
@@ -886,38 +1018,10 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 return isWorkgroupTypeName(typeName) ? spv::StorageClassWorkgroup : spv::StorageClassFunction;
             }
 
-            /** Returns a conservative byte size for a UGLIR type in storage-buffer layout. */
-            uint32_t getStorageLayoutByteSize(const std::string &typeName) const
+            /** Returns the std430-compatible array stride in bytes for a UGLIR element type. */
+            uint32_t getStorageLayoutArrayStride(const std::string &typeName) const
             {
-                const std::string canonicalTypeName = valueTypeKeyForName(typeName);
-                if (canonicalTypeName != typeName)
-                {
-                    return getStorageLayoutByteSize(canonicalTypeName);
-                }
-
-                if (const UGLIR::Type *type = findType(typeName); type != nullptr && type->kind == UGLIR::TypeKind::Workgroup)
-                {
-                    return getStorageLayoutByteSize(type->elementType);
-                }
-                if (const std::optional<SPIRVMatrixShape> matrixShape = matrixShapeForRegisteredType(typeName))
-                {
-                    const uint32_t scalarSize = valueTypeContainsHalf(matrixShape->scalarTypeName) ? 2u : 4u;
-                    return matrixShape->rowCount * (matrixShape->columnCount == 2u ? 2u : 4u) * scalarSize;
-                }
-                if (const UGLIR::Type *type = findType(typeName); type != nullptr && type->kind == UGLIR::TypeKind::Struct)
-                {
-                    uint32_t byteSize = 0;
-                    for (const UGLIR::TypeField &field : type->fields)
-                    {
-                        byteSize = std::max<uint32_t>(byteSize, field.offset + getStorageLayoutByteSize(field.type));
-                    }
-                    return byteSize;
-                }
-                if (const UGLIR::Type *type = findType(typeName); type != nullptr && type->kind == UGLIR::TypeKind::Array)
-                {
-                    return std::max<uint32_t>(1u, type->arrayCount) * getStorageLayoutByteSize(type->elementType);
-                }
-                return scalarOrVectorByteSize(typeName);
+                return UGLIR::computeStorageLayout(mModule, typeName, &mStorageLayoutCache).arrayStride;
             }
 
             /** Returns true when a UGLIR type recursively contains a native half field. */
@@ -951,6 +1055,27 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 return false;
             }
 
+            /** Returns the SPIR-V scalar type id for a registered scalar kind, or 0 for None. */
+            uint32_t getScalarTypeId(UGLIR::ScalarKind scalarKind)
+            {
+                switch (scalarKind)
+                {
+                case UGLIR::ScalarKind::Bool:
+                    return getBoolTypeId();
+                case UGLIR::ScalarKind::UInt:
+                    return getUIntTypeId();
+                case UGLIR::ScalarKind::Int:
+                    return getIntTypeId();
+                case UGLIR::ScalarKind::Float:
+                    return getFloatTypeId();
+                case UGLIR::ScalarKind::Half:
+                    return getHalfTypeId();
+                case UGLIR::ScalarKind::None:
+                default:
+                    return 0u;
+                }
+            }
+
             /** Returns a SPIR-V type id for a supported UGLIR type name. */
             uint32_t getTypeId(const std::string &typeName, const UGLIR::SourceLocation &location)
             {
@@ -959,8 +1084,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 {
                     return getTypeId(canonicalTypeName, location);
                 }
-                const auto existing = mTypeIdsByName.find(typeName);
-                if (existing != mTypeIdsByName.end())
+                if (const auto existing = mTypeIdsByName.find(typeName); existing != mTypeIdsByName.end())
                 {
                     return existing->second;
                 }
@@ -981,43 +1105,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     {
                         return getBuiltinVectorTypeId(typeName, location);
                     }
-                    switch (valueType->scalarKind)
-                    {
-                    case UGLIR::ScalarKind::Bool:
-                        return getBoolTypeId();
-                    case UGLIR::ScalarKind::UInt:
-                        return getUIntTypeId();
-                    case UGLIR::ScalarKind::Int:
-                        return getIntTypeId();
-                    case UGLIR::ScalarKind::Float:
-                        return getFloatTypeId();
-                    case UGLIR::ScalarKind::Half:
-                        return getHalfTypeId();
-                    case UGLIR::ScalarKind::None:
-                        break;
-                    }
-                }
-                if (const UGLIR::Type *builtinType = findType(typeName))
-                {
-                    switch (builtinType->kind)
-                    {
-                    case UGLIR::TypeKind::Void:
-                        return getVoidTypeId();
-                    case UGLIR::TypeKind::Bool:
-                        return getBoolTypeId();
-                    case UGLIR::TypeKind::UInt:
-                        return getUIntTypeId();
-                    case UGLIR::TypeKind::Int:
-                        return getIntTypeId();
-                    case UGLIR::TypeKind::Float:
-                        return getFloatTypeId();
-                    case UGLIR::TypeKind::Half:
-                        return getHalfTypeId();
-                    case UGLIR::TypeKind::Vector:
-                        return getBuiltinVectorTypeId(typeName, location);
-                    default:
-                        break;
-                    }
+                    return getScalarTypeId(valueType->scalarKind);
                 }
                 const UGLIR::Type *type = findType(typeName);
                 if (type == nullptr)
@@ -1032,27 +1120,15 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 case UGLIR::TypeKind::Bool:
                     return getBoolTypeId();
                 case UGLIR::TypeKind::UInt:
-                    if (type->bitWidth == 32)
-                    {
-                        return getUIntTypeId();
-                    }
-                    break;
+                    return getUIntTypeId();
                 case UGLIR::TypeKind::Int:
-                    if (type->bitWidth == 32)
-                    {
-                        return getIntTypeId();
-                    }
-                    break;
+                    return getIntTypeId();
                 case UGLIR::TypeKind::Float:
-                    if (type->bitWidth == 32)
-                    {
-                        return getFloatTypeId();
-                    }
-                    break;
+                    return getFloatTypeId();
                 case UGLIR::TypeKind::Half:
                     return getHalfTypeId();
                 case UGLIR::TypeKind::Vector:
-                    return getVectorTypeId(typeName, *type);
+                    return getBuiltinVectorTypeId(typeName, location);
                 case UGLIR::TypeKind::Matrix:
                     if (const std::optional<SPIRVMatrixShape> matrixShape = matrixShapeForRegisteredType(typeName))
                     {
@@ -1086,121 +1162,53 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 return getUIntTypeId();
             }
 
-            /** Returns the SPIR-V void type id. */
-            uint32_t getVoidTypeId()
+            /** Returns a cached primitive SPIR-V type id, emitting it and registering aliases on first use. */
+            uint32_t getOrCreatePrimitiveType(uint32_t &cachedId, spv::Op opcode, std::initializer_list<uint32_t> operands, std::initializer_list<const char *> aliases)
             {
-                if (mVoidTypeId == 0)
+                if (cachedId == 0u)
                 {
-                    mVoidTypeId = allocateId();
-                    mTypesConstantsGlobals.appendInstruction(spv::OpTypeVoid, {mVoidTypeId});
-                    mTypeIdsByName.emplace("void", mVoidTypeId);
+                    cachedId = emitType(opcode, operands);
+                    for (const char *alias : aliases)
+                    {
+                        mTypeIdsByName.emplace(alias, cachedId);
+                    }
                 }
-                return mVoidTypeId;
+                return cachedId;
             }
-
-            /** Returns the SPIR-V bool type id. */
-            uint32_t getBoolTypeId()
-            {
-                if (mBoolTypeId == 0)
-                {
-                    mBoolTypeId = allocateId();
-                    mTypesConstantsGlobals.appendInstruction(spv::OpTypeBool, {mBoolTypeId});
-                    mTypeIdsByName.emplace(boolTypeKey(), mBoolTypeId);
-                }
-                return mBoolTypeId;
-            }
-
-            /** Returns the SPIR-V unsigned 32-bit integer type id. */
-            uint32_t getUIntTypeId()
-            {
-                if (mUIntTypeId == 0)
-                {
-                    mUIntTypeId = allocateId();
-                    mTypesConstantsGlobals.appendInstruction(spv::OpTypeInt, {mUIntTypeId, 32u, 0u});
-                    mTypeIdsByName.emplace("u32", mUIntTypeId);
-                    mTypeIdsByName.emplace(uintTypeKey(), mUIntTypeId);
-                    mTypeIdsByName.emplace("uint32_t", mUIntTypeId);
-                    mTypeIdsByName.emplace("unsigned int", mUIntTypeId);
-                }
-                return mUIntTypeId;
-            }
-
-            /** Returns the SPIR-V signed 32-bit integer type id. */
-            uint32_t getIntTypeId()
-            {
-                if (mIntTypeId == 0)
-                {
-                    mIntTypeId = allocateId();
-                    mTypesConstantsGlobals.appendInstruction(spv::OpTypeInt, {mIntTypeId, 32u, 1u});
-                    mTypeIdsByName.emplace("i32", mIntTypeId);
-                    mTypeIdsByName.emplace(intTypeKey(), mIntTypeId);
-                    mTypeIdsByName.emplace("int32_t", mIntTypeId);
-                }
-                return mIntTypeId;
-            }
-
-            /** Returns the SPIR-V 32-bit float type id. */
-            uint32_t getFloatTypeId()
-            {
-                if (mFloatTypeId == 0)
-                {
-                    mFloatTypeId = allocateId();
-                    mTypesConstantsGlobals.appendInstruction(spv::OpTypeFloat, {mFloatTypeId, 32u});
-                    mTypeIdsByName.emplace("f32", mFloatTypeId);
-                    mTypeIdsByName.emplace(floatTypeKey(), mFloatTypeId);
-                }
-                return mFloatTypeId;
-            }
-
-            /** Returns the SPIR-V native 16-bit float type id. */
+            uint32_t getVoidTypeId() { return getOrCreatePrimitiveType(mVoidTypeId, spv::OpTypeVoid, {}, {"void"}); }
+            uint32_t getBoolTypeId() { return getOrCreatePrimitiveType(mBoolTypeId, spv::OpTypeBool, {}, {"bool"}); }
+            uint32_t getUIntTypeId() { return getOrCreatePrimitiveType(mUIntTypeId, spv::OpTypeInt, {32u, 0u}, {"u32", "uint32_t", "unsigned int"}); }
+            uint32_t getIntTypeId() { return getOrCreatePrimitiveType(mIntTypeId, spv::OpTypeInt, {32u, 1u}, {"i32", "int32_t"}); }
+            uint32_t getFloatTypeId() { return getOrCreatePrimitiveType(mFloatTypeId, spv::OpTypeFloat, {32u}, {"f32"}); }
             uint32_t getHalfTypeId()
             {
-                if (mHalfTypeId == 0)
+                if (mHalfTypeId == 0u)
                 {
-                    mCapabilityTracker.ensureFloat16Capability();
-                    mHalfTypeId = allocateId();
-                    mTypesConstantsGlobals.appendInstruction(spv::OpTypeFloat, {mHalfTypeId, 16u});
-                    mTypeIdsByName.emplace("f16", mHalfTypeId);
-                    mTypeIdsByName.emplace(halfTypeKey(), mHalfTypeId);
+                    mCapabilityTracker.require(spv::CapabilityFloat16);
                 }
-                return mHalfTypeId;
+                return getOrCreatePrimitiveType(mHalfTypeId, spv::OpTypeFloat, {16u}, {"f16"});
             }
 
-            /** Returns a SPIR-V vector type id, de-duplicated by scalar type and lane count. */
+            /** Returns a SPIR-V vector type id, de-duplicated by element type id and lane count. */
             uint32_t getVectorTypeIdForShape(const std::string &scalarTypeName, uint32_t vectorWidth, const UGLIR::SourceLocation &location)
             {
                 const std::string canonicalScalarTypeName = valueTypeScalarKey(scalarTypeName);
-                const std::string shapeKey = canonicalScalarTypeName + ":" + std::to_string(vectorWidth);
+                const uint32_t elementTypeId = getTypeId(canonicalScalarTypeName, location);
+                const uint64_t shapeKey = (static_cast<uint64_t>(elementTypeId) << 32u) | static_cast<uint64_t>(vectorWidth);
                 if (const auto existing = mVectorTypeIdsByShape.find(shapeKey); existing != mVectorTypeIdsByShape.end())
                 {
                     return existing->second;
                 }
-                const uint32_t elementTypeId = getTypeId(canonicalScalarTypeName, location);
-                const uint32_t vectorTypeId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpTypeVector, {vectorTypeId, elementTypeId, vectorWidth});
+                const uint32_t vectorTypeId = emitType(spv::OpTypeVector, {elementTypeId, vectorWidth});
                 mVectorTypeIdsByShape.emplace(shapeKey, vectorTypeId);
                 mTypeIdsByName.emplace(vectorKeyForScalar(canonicalScalarTypeName, vectorWidth), vectorTypeId);
-                return vectorTypeId;
-            }
-
-            /** Returns a SPIR-V vector type id for a supported vector UGLIR type. */
-            uint32_t getVectorTypeId(const std::string &typeName, const UGLIR::Type &type)
-            {
-                const auto existing = mTypeIdsByName.find(typeName);
-                if (existing != mTypeIdsByName.end())
-                {
-                    return existing->second;
-                }
-                const uint32_t vectorTypeId = getVectorTypeIdForShape(type.elementType, type.vectorWidth, type.sourceLocation);
-                mTypeIdsByName.emplace(typeName, vectorTypeId);
                 return vectorTypeId;
             }
 
             /** Returns a vector type id for a built-in vector type spelling that may not appear in the UGLIR type table. */
             uint32_t getBuiltinVectorTypeId(const std::string &typeName, const UGLIR::SourceLocation &location)
             {
-                const auto existing = mTypeIdsByName.find(typeName);
-                if (existing != mTypeIdsByName.end())
+                if (const auto existing = mTypeIdsByName.find(typeName); existing != mTypeIdsByName.end())
                 {
                     return existing->second;
                 }
@@ -1210,30 +1218,12 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     addDiagnostic(location, "unsupported vector type \"" + typeName + "\".");
                     return getUIntTypeId();
                 }
-                uint32_t elementTypeId = getFloatTypeId();
                 const UGLIR::ScalarKind scalarKind = valueTypeScalarKind(typeName);
-                if (scalarKind == UGLIR::ScalarKind::UInt)
-                {
-                    elementTypeId = getUIntTypeId();
-                }
-                else if (scalarKind == UGLIR::ScalarKind::Half)
-                {
-                    elementTypeId = getHalfTypeId();
-                }
-                else if (scalarKind == UGLIR::ScalarKind::Int)
-                {
-                    elementTypeId = getIntTypeId();
-                }
-                else if (scalarKind == UGLIR::ScalarKind::Bool)
-                {
-                    elementTypeId = getBoolTypeId();
-                }
-                else if (scalarKind != UGLIR::ScalarKind::Float)
+                if (getScalarTypeId(scalarKind) == 0u)
                 {
                     addDiagnostic(location, "unsupported vector scalar type for \"" + typeName + "\".");
                     return getUIntTypeId();
                 }
-                (void)elementTypeId;
                 const uint32_t vectorTypeId = getVectorTypeIdForShape(spvScalarTypeKey(scalarKind), vectorWidth, location);
                 mTypeIdsByName.emplace(typeName, vectorTypeId);
                 return vectorTypeId;
@@ -1244,8 +1234,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                      const SPIRVMatrixShape &matrixShape,
                                      const UGLIR::SourceLocation &location)
             {
-                const auto existing = mTypeIdsByName.find(typeName);
-                if (existing != mTypeIdsByName.end())
+                if (const auto existing = mTypeIdsByName.find(typeName); existing != mTypeIdsByName.end())
                 {
                     return existing->second;
                 }
@@ -1255,20 +1244,14 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     return getUIntTypeId();
                 }
                 const std::string canonicalScalarTypeName = valueTypeScalarKey(matrixShape.scalarTypeName);
-                const std::string columnVectorTypeName = vectorKeyForScalar(canonicalScalarTypeName, matrixShape.rowCount);
-                const uint32_t columnVectorTypeId = getTypeId(columnVectorTypeName, location);
-                const std::string key = std::to_string(columnVectorTypeId) + ":" + std::to_string(matrixShape.columnCount);
+                const uint32_t columnVectorTypeId = getTypeId(vectorKeyForScalar(canonicalScalarTypeName, matrixShape.rowCount), location);
+                const uint64_t key = (static_cast<uint64_t>(columnVectorTypeId) << 32u) | static_cast<uint64_t>(matrixShape.columnCount);
                 if (const auto existingShape = mMatrixTypeIdsByShape.find(key); existingShape != mMatrixTypeIdsByShape.end())
                 {
                     mTypeIdsByName.emplace(typeName, existingShape->second);
                     return existingShape->second;
                 }
-                const uint32_t matrixTypeId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpTypeMatrix, {
-                    matrixTypeId,
-                    columnVectorTypeId,
-                    matrixShape.columnCount,
-                });
+                const uint32_t matrixTypeId = emitType(spv::OpTypeMatrix, {columnVectorTypeId, matrixShape.columnCount});
                 mMatrixTypeIdsByShape.emplace(key, matrixTypeId);
                 mTypeIdsByName.emplace(typeName, matrixTypeId);
                 return matrixTypeId;
@@ -1279,24 +1262,15 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                             uint32_t elementCount,
                                             uint32_t arrayStride)
             {
-                const std::string shapeKey = std::to_string(elementTypeId) + ":" +
-                    std::to_string(elementCount) + ":" + std::to_string(arrayStride);
-                const auto existing = mArrayTypeIdsByShape.find(shapeKey);
-                if (existing != mArrayTypeIdsByShape.end())
+                const SPIRVArrayTypeKey shapeKey{elementTypeId, elementCount, arrayStride};
+                if (const auto existing = mArrayTypeIdsByShape.find(shapeKey); existing != mArrayTypeIdsByShape.end())
                 {
                     return existing->second;
                 }
-                const uint32_t arrayTypeId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpTypeArray, {
-                    arrayTypeId, elementTypeId, getUIntConstant(elementCount),
-                });
+                const uint32_t arrayTypeId = emitType(spv::OpTypeArray, {elementTypeId, getUIntConstant(elementCount)});
                 if (arrayStride != 0u)
                 {
-                    mAnnotations.appendInstruction(spv::OpDecorate, {
-                        arrayTypeId,
-                        static_cast<uint32_t>(spv::DecorationArrayStride),
-                        arrayStride,
-                    });
+                    emitDecorate(arrayTypeId, spv::DecorationArrayStride, arrayStride);
                 }
                 mArrayTypeIdsByShape.emplace(shapeKey, arrayTypeId);
                 return arrayTypeId;
@@ -1356,17 +1330,12 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     operands.push_back(getStorageTypeId(field.type, field.sourceLocation));
                 }
                 mTypesConstantsGlobals.appendInstruction(spv::OpTypeStruct, operands);
-                mDebugNames.appendInstructionWithString(
-                    spv::OpName, {structTypeId}, "Storage_" + sanitizeSPIRVName(typeName));
+                emitDebugName(structTypeId, "Storage_" + sanitizeSPIRVName(typeName));
                 for (uint32_t index = 0; index < type.fields.size(); ++index)
                 {
                     const UGLIR::TypeField &field = type.fields[index];
-                    mDebugNames.appendInstructionWithString(
-                        spv::OpMemberName, {structTypeId, index}, sanitizeSPIRVName(field.name));
-                    mAnnotations.appendInstruction(spv::OpMemberDecorate, {
-                        structTypeId, index,
-                        static_cast<uint32_t>(spv::DecorationOffset), field.offset,
-                    });
+                    mDebugNames.appendInstructionWithString(spv::OpMemberName, {structTypeId, index}, sanitizeSPIRVName(field.name));
+                    emitMemberDecorate(structTypeId, index, spv::DecorationOffset, field.offset);
                     decorateMatrixBlockMemberLayoutIfNeeded(structTypeId, index, field.type);
                 }
                 return structTypeId;
@@ -1402,7 +1371,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 {
                     const uint32_t elementTypeId = getStorageTypeId(type->elementType, location);
                     const uint32_t arrayTypeId = getArrayTypeIdForLayout(
-                        elementTypeId, type->arrayCount, getStorageLayoutByteSize(type->elementType));
+                        elementTypeId, type->arrayCount, getStorageLayoutArrayStride(type->elementType));
                     mStorageTypeIdsByName.emplace(typeName, arrayTypeId);
                     return arrayTypeId;
                 }
@@ -1425,18 +1394,12 @@ namespace UGLC::CodeGen::SPIRVEmitter
             /** Returns a SPIR-V pointer type id for a pointee type and storage class. */
             uint32_t getPointerTypeId(uint32_t pointeeTypeId, spv::StorageClass storageClass)
             {
-                const std::string key = std::to_string(pointeeTypeId) + ":" + std::to_string(static_cast<uint32_t>(storageClass));
-                const auto existing = mPointerTypeIds.find(key);
-                if (existing != mPointerTypeIds.end())
+                const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(storageClass)) << 32u) | static_cast<uint64_t>(pointeeTypeId);
+                if (const auto existing = mPointerTypeIds.find(key); existing != mPointerTypeIds.end())
                 {
                     return existing->second;
                 }
-                const uint32_t pointerTypeId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpTypePointer, {
-                    pointerTypeId,
-                    static_cast<uint32_t>(storageClass),
-                    pointeeTypeId,
-                });
+                const uint32_t pointerTypeId = emitType(spv::OpTypePointer, {static_cast<uint32_t>(storageClass), pointeeTypeId});
                 mPointerTypeIds.emplace(key, pointerTypeId);
                 return pointerTypeId;
             }
@@ -1464,10 +1427,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (mBlockDecoratedTypeIds.insert(typeId).second)
                 {
-                    mAnnotations.appendInstruction(spv::OpDecorate, {
-                        typeId,
-                        static_cast<uint32_t>(spv::DecorationBlock),
-                    });
+                    emitDecorate(typeId, spv::DecorationBlock);
                 }
             }
 
@@ -1475,19 +1435,11 @@ namespace UGLC::CodeGen::SPIRVEmitter
             bool needsMatrixBlockMemberLayout(const std::string &typeName) const
             {
                 const UGLIR::Type *type = findType(typeName);
-                if (type == nullptr)
+                while (type != nullptr && (type->kind == UGLIR::TypeKind::Workgroup || type->kind == UGLIR::TypeKind::Array))
                 {
-                    return false;
+                    type = findType(type->elementType);
                 }
-                if (type->kind == UGLIR::TypeKind::Workgroup)
-                {
-                    return needsMatrixBlockMemberLayout(type->elementType);
-                }
-                if (type->kind == UGLIR::TypeKind::Array)
-                {
-                    return needsMatrixBlockMemberLayout(type->elementType);
-                }
-                return type->kind == UGLIR::TypeKind::Matrix;
+                return type != nullptr && type->kind == UGLIR::TypeKind::Matrix;
             }
 
             /** Emits MatrixStride and RowMajor decorations for matrix-valued block members. */
@@ -1509,17 +1461,8 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 }
                 const uint32_t scalarSize = matrixType->scalarKind == UGLIR::ScalarKind::Half ? 2u : 4u;
                 const uint32_t matrixStride = (matrixType->matrixColumns == 2u ? 2u : 4u) * scalarSize;
-                mAnnotations.appendInstruction(spv::OpMemberDecorate, {
-                    blockTypeId,
-                    memberIndex,
-                    static_cast<uint32_t>(spv::DecorationMatrixStride),
-                    matrixStride,
-                });
-                mAnnotations.appendInstruction(spv::OpMemberDecorate, {
-                    blockTypeId,
-                    memberIndex,
-                    static_cast<uint32_t>(spv::DecorationRowMajor),
-                });
+                emitMemberDecorate(blockTypeId, memberIndex, spv::DecorationMatrixStride, matrixStride);
+                emitMemberDecorate(blockTypeId, memberIndex, spv::DecorationRowMajor);
             }
 
             /** Returns the canonical SPIR-V sampler type id. */
@@ -1527,8 +1470,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (mSamplerTypeId == 0)
                 {
-                    mSamplerTypeId = allocateId();
-                    mTypesConstantsGlobals.appendInstruction(spv::OpTypeSampler, {mSamplerTypeId});
+                    mSamplerTypeId = emitType(spv::OpTypeSampler, {});
                 }
                 return mSamplerTypeId;
             }
@@ -1560,12 +1502,9 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                                           ? spirvImageFormatForTextureFormat(resource.textureFormat)
                                                           : spv::ImageFormatUnknown;
                 if (resource.kind == UGLIR::ResourceKind::StorageTexture &&
-                    imageFormat != spv::ImageFormatUnknown &&
-                    imageFormat != spv::ImageFormatRgba8 &&
-                    imageFormat != spv::ImageFormatRgba8i &&
-                    imageFormat != spv::ImageFormatRgba8ui)
+                    requiresStorageImageExtendedFormatsCapability(imageFormat))
                 {
-                    mCapabilityTracker.ensureStorageImageExtendedFormatsCapability();
+                    mCapabilityTracker.require(spv::CapabilityStorageImageExtendedFormats);
                 }
                 const std::optional<SPIRVImagePayloadType> payloadType = imagePayloadType(resource, describeTypeName(resource.elementType));
                 if (!payloadType.has_value())
@@ -1573,21 +1512,19 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     addDiagnostic(resource.sourceLocation, "texture or image resource \"" + resource.name + "\" is missing structured payload metadata for direct SPIR-V emission.");
                     return getUIntTypeId();
                 }
-                const std::string sampledTypeName = spvScalarTypeKey(payloadType->sampledScalarKind);
-                std::ostringstream keyStream;
-                keyStream << sampledTypeName << ':'
-                          << static_cast<uint32_t>(dimension) << ':'
-                          << depthOperand << ':'
-                          << arrayed << ':'
-                          << (resource.isMultisampled ? 1u : 0u) << ':'
-                          << sampled << ':'
-                          << static_cast<uint32_t>(imageFormat);
-                const std::string key = keyStream.str();
+                const uint32_t sampledTypeId = getTypeId(spvScalarTypeKey(payloadType->sampledScalarKind), resource.sourceLocation);
+                const uint64_t key =
+                    (static_cast<uint64_t>(sampledTypeId) << 32u) |
+                    (static_cast<uint64_t>(static_cast<uint32_t>(dimension) & 0xffu) << 24u) |
+                    (static_cast<uint64_t>(depthOperand & 0x3u) << 22u) |
+                    (static_cast<uint64_t>(arrayed & 0x1u) << 21u) |
+                    (static_cast<uint64_t>(resource.isMultisampled ? 1u : 0u) << 20u) |
+                    (static_cast<uint64_t>(sampled & 0x3u) << 18u) |
+                    static_cast<uint64_t>(static_cast<uint32_t>(imageFormat) & 0x3ffffu);
                 if (const auto existing = mImageTypeIds.find(key); existing != mImageTypeIds.end())
                 {
                     return existing->second;
                 }
-                const uint32_t sampledTypeId = getTypeId(sampledTypeName, resource.sourceLocation);
                 const uint32_t imageTypeId = allocateId();
                 mTypesConstantsGlobals.appendInstruction(spv::OpTypeImage, {
                     imageTypeId,
@@ -1606,74 +1543,26 @@ namespace UGLC::CodeGen::SPIRVEmitter
             /** Returns a sampled-image type id for one image type id. */
             uint32_t getSampledImageTypeId(uint32_t imageTypeId)
             {
-                const auto existing = mSampledImageTypeIds.find(imageTypeId);
-                if (existing != mSampledImageTypeIds.end())
+                if (const auto existing = mSampledImageTypeIds.find(imageTypeId); existing != mSampledImageTypeIds.end())
                 {
                     return existing->second;
                 }
-                const uint32_t sampledImageTypeId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpTypeSampledImage, {sampledImageTypeId, imageTypeId});
+                const uint32_t sampledImageTypeId = emitType(spv::OpTypeSampledImage, {imageTypeId});
                 mSampledImageTypeIds.emplace(imageTypeId, sampledImageTypeId);
                 return sampledImageTypeId;
             }
 
             /** Returns a SPIR-V unsigned integer constant id. */
-            uint32_t getUIntConstant(uint32_t value)
-            {
-                const std::string key = std::to_string(value);
-                const auto existing = mUIntConstants.find(key);
-                if (existing != mUIntConstants.end())
-                {
-                    return existing->second;
-                }
-                const uint32_t constantId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpConstant, {getUIntTypeId(), constantId, value});
-                mUIntConstants.emplace(key, constantId);
-                return constantId;
-            }
+            uint32_t getUIntConstant(uint32_t value) { return getOrCreateScalarConstant(getUIntTypeId(), value); }
 
             /** Returns a SPIR-V signed integer constant id. */
-            uint32_t getIntConstant(uint32_t valueBits)
-            {
-                const std::string key = std::to_string(valueBits);
-                const auto existing = mIntConstants.find(key);
-                if (existing != mIntConstants.end())
-                {
-                    return existing->second;
-                }
-                const uint32_t constantId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpConstant, {getIntTypeId(), constantId, valueBits});
-                mIntConstants.emplace(key, constantId);
-                return constantId;
-            }
+            uint32_t getIntConstant(uint32_t valueBits) { return getOrCreateScalarConstant(getIntTypeId(), valueBits); }
 
             /** Returns a SPIR-V 32-bit floating-point constant id. */
-            uint32_t getFloatConstant(const std::string &value)
-            {
-                const auto existing = mFloatConstants.find(value);
-                if (existing != mFloatConstants.end())
-                {
-                    return existing->second;
-                }
-                const uint32_t constantId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpConstant, {getFloatTypeId(), constantId, parseFloatLiteralBits(value)});
-                mFloatConstants.emplace(value, constantId);
-                return constantId;
-            }
+            uint32_t getFloatConstant(const std::string &value) { return getOrCreateScalarConstant(getFloatTypeId(), parseFloatLiteralBits(value)); }
 
             /** Returns a SPIR-V native 16-bit floating-point constant id. */
-            uint32_t getHalfConstant(const std::string &value)
-            {
-                const auto existing = mHalfConstants.find(value);
-                if (existing != mHalfConstants.end())
-                {
-                    return existing->second;
-                }
-                const uint32_t constantId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpConstant, {getHalfTypeId(), constantId, parseHalfLiteralBits(value)});
-                mHalfConstants.emplace(value, constantId);
-                return constantId;
-            }
+            uint32_t getHalfConstant(const std::string &value) { return getOrCreateScalarConstant(getHalfTypeId(), parseHalfLiteralBits(value)); }
 
             /** Returns the canonical zero coordinate used by Vulkan subpass input attachment reads. */
             uint32_t getSubpassCoordinateZeroId(const UGLIR::SourceLocation &location)
@@ -1711,26 +1600,16 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 return false;
             }
 
-            /** Returns the canonical SPIR-V true constant id. */
-            uint32_t getTrueConstant()
+            /** Returns the canonical SPIR-V boolean constant id. */
+            uint32_t getBoolConstant(bool value)
             {
-                if (mTrueConstantId == 0)
+                uint32_t &cachedId = value ? mTrueConstantId : mFalseConstantId;
+                if (cachedId == 0u)
                 {
-                    mTrueConstantId = allocateId();
-                    mTypesConstantsGlobals.appendInstruction(spv::OpConstantTrue, {getBoolTypeId(), mTrueConstantId});
+                    cachedId = allocateId();
+                    mTypesConstantsGlobals.appendInstruction(value ? spv::OpConstantTrue : spv::OpConstantFalse, {getBoolTypeId(), cachedId});
                 }
-                return mTrueConstantId;
-            }
-
-            /** Returns the canonical SPIR-V false constant id. */
-            uint32_t getFalseConstant()
-            {
-                if (mFalseConstantId == 0)
-                {
-                    mFalseConstantId = allocateId();
-                    mTypesConstantsGlobals.appendInstruction(spv::OpConstantFalse, {getBoolTypeId(), mFalseConstantId});
-                }
-                return mFalseConstantId;
+                return cachedId;
             }
 
             /** Returns true when an lvalue expression ultimately names the requested function parameter. */
@@ -1756,7 +1635,6 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 if ((expression.kind == UGLIR::ExpressionKind::MemberRef ||
                      expression.kind == UGLIR::ExpressionKind::Subscript ||
                      expression.kind == UGLIR::ExpressionKind::Cast ||
-                     expression.kind == UGLIR::ExpressionKind::Load ||
                      expression.kind == UGLIR::ExpressionKind::Construct) &&
                     !expression.operands.empty())
                 {
@@ -1885,58 +1763,19 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 return false;
             }
 
-            /** Returns true when a statement subtree writes to the requested parameter, optionally including writable calls. */
-            bool statementWritesParameter(const UGLIR::Statement &statement,
-                                          const std::string &parameterName,
-                                          bool includeWritableCalls = false) const
-            {
-                for (const UGLIR::Expression &expression : statement.expressions)
-                {
-                    if (expressionWritesParameter(expression, parameterName, includeWritableCalls))
-                    {
-                        return true;
-                    }
-                }
-                for (const UGLIR::Statement &child : statement.children)
-                {
-                    if (statementWritesParameter(child, parameterName, includeWritableCalls))
-                    {
-                        return true;
-                    }
-                }
-                for (const UGLIR::Statement &child : statement.elseChildren)
-                {
-                    if (statementWritesParameter(child, parameterName, includeWritableCalls))
-                    {
-                        return true;
-                    }
-                }
-                for (const UGLIR::SwitchCase &switchCase : statement.switchCases)
-                {
-                    for (const UGLIR::Statement &caseStatement : switchCase.body)
-                    {
-                        if (statementWritesParameter(caseStatement, parameterName, includeWritableCalls))
-                        {
-                            return true;
-                        }
-                    }
-                }
-                return false;
-            }
-
             /** Returns true when a function body writes to one of its parameters, optionally including writable calls. */
             bool functionWritesParameter(const UGLIR::Function &function,
                                          const std::string &parameterName,
                                          bool includeWritableCalls = false) const
             {
-                for (const UGLIR::Statement &statement : function.body)
-                {
-                    if (statementWritesParameter(statement, parameterName, includeWritableCalls))
+                bool writes = false;
+                UGLIR::forEachStatementExpression(function.body, [&](const UGLIR::Expression &expression) {
+                    if (!writes && expressionWritesParameter(expression, parameterName, includeWritableCalls))
                     {
-                        return true;
+                        writes = true;
                     }
-                }
-                return false;
+                });
+                return writes;
             }
 
             /** Returns true when any reference parameter can be written directly or through a writable helper call. */
@@ -2014,13 +1853,10 @@ namespace UGLC::CodeGen::SPIRVEmitter
                             parameterTypeIds.push_back(parameterTypeId);
                         }
                     }
-                    std::ostringstream functionTypeKey;
-                    functionTypeKey << info.returnTypeId;
-                    for (uint32_t parameterTypeId : parameterTypeIds)
-                    {
-                        functionTypeKey << ":" << parameterTypeId;
-                    }
-                    const std::string key = functionTypeKey.str();
+                    std::vector<uint32_t> key;
+                    key.reserve(1u + parameterTypeIds.size());
+                    key.push_back(info.returnTypeId);
+                    key.insert(key.end(), parameterTypeIds.begin(), parameterTypeIds.end());
                     const auto existingFunctionType = mFunctionTypeIds.find(key);
                     if (existingFunctionType != mFunctionTypeIds.end())
                     {
@@ -2032,10 +1868,10 @@ namespace UGLC::CodeGen::SPIRVEmitter
                         std::vector<uint32_t> functionTypeOperands{info.functionTypeId, info.returnTypeId};
                         functionTypeOperands.insert(functionTypeOperands.end(), parameterTypeIds.begin(), parameterTypeIds.end());
                         mTypesConstantsGlobals.appendInstruction(spv::OpTypeFunction, functionTypeOperands);
-                        mFunctionTypeIds.emplace(key, info.functionTypeId);
+                        mFunctionTypeIds.emplace(std::move(key), info.functionTypeId);
                     }
                     mFunctionsByName.emplace(function.name, info);
-                    mDebugNames.appendInstructionWithString(spv::OpName, {info.functionId}, function.isEntryPoint ? entryPointNameForEntryKind(function.entryKind) : sanitizeSPIRVName(function.name));
+                    mDebugNames.appendInstructionWithString(spv::OpName, {info.functionId}, function.isEntryPoint ? UGLIR::entryPointNameForEntryKind(function.entryKind) : sanitizeSPIRVName(function.name));
                     if (function.isEntryPoint)
                     {
                         mEntryPointFunctionId = info.functionId;
@@ -2047,49 +1883,35 @@ namespace UGLC::CodeGen::SPIRVEmitter
             void buildArgumentRoot()
             {
                 const auto &location = mModule.sourceLocation;
-                const auto addressType = getVectorTypeIdForShape("u32", 2, location);
-                const auto pushType = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpTypeStruct, {pushType, addressType});
-                mAnnotations.appendInstruction(spv::OpMemberDecorate, {pushType, 0, static_cast<uint32_t>(spv::DecorationOffset), 0});
+                const uint32_t addressType = getVectorTypeIdForShape("u32", 2, location);
+                const uint32_t pushType = emitType(spv::OpTypeStruct, {addressType});
+                emitMemberDecorate(pushType, 0u, spv::DecorationOffset, 0u);
                 decorateBlockTypeOnce(pushType);
-                mArgumentPushConstantId = allocateId();
-                const auto pushPointer = getPointerTypeId(pushType, spv::StorageClassPushConstant);
-                mTypesConstantsGlobals.appendInstruction(spv::OpVariable, {pushPointer, mArgumentPushConstantId, static_cast<uint32_t>(spv::StorageClassPushConstant)});
-                mDebugNames.appendInstructionWithString(spv::OpName, {mArgumentPushConstantId}, "__ugl_args_root");
-                mEntryPointInterfaceIds.push_back(mArgumentPushConstantId);
-                const auto wordsType = getArrayTypeIdForLayout(getUIntTypeId(), mModule.reflection.arguments.byteSize / 4, 4);
-                mArgumentRootTypeId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpTypeStruct, {mArgumentRootTypeId, wordsType});
-                mAnnotations.appendInstruction(spv::OpMemberDecorate, {mArgumentRootTypeId, 0, static_cast<uint32_t>(spv::DecorationOffset), 0});
-                mAnnotations.appendInstruction(spv::OpMemberDecorate, {mArgumentRootTypeId, 0, static_cast<uint32_t>(spv::DecorationNonWritable)});
+                mArgumentPushConstantId = emitVariable(mTypesConstantsGlobals, pushType, spv::StorageClassPushConstant, "__ugl_args_root");
+                const uint32_t wordsType = getArrayTypeIdForLayout(getUIntTypeId(), mModule.reflection.arguments.byteSize / 4u, 4u);
+                mArgumentRootTypeId = emitType(spv::OpTypeStruct, {wordsType});
+                emitMemberDecorate(mArgumentRootTypeId, 0u, spv::DecorationOffset, 0u);
+                emitMemberDecorate(mArgumentRootTypeId, 0u, spv::DecorationNonWritable);
                 decorateBlockTypeOnce(mArgumentRootTypeId);
             }
 
             /** Loads the root once in the function entry block so it dominates every argument access. */
             void emitArgumentRootLoad(SPIRVFunctionContext &context)
             {
-                const auto addressType = getVectorTypeIdForShape("u32", 2, mModule.sourceLocation);
-                const auto pushPointer = getPointerTypeId(addressType, spv::StorageClassPushConstant);
-                const auto pointer = allocateId();
-                context.body.appendInstruction(spv::OpAccessChain, {pushPointer, pointer, mArgumentPushConstantId, getUIntConstant(0)});
-                const auto address = allocateId();
-                context.body.appendInstruction(spv::OpLoad, {addressType, address, pointer});
-                context.argumentRootPointerId = allocateId();
-                const auto rootPointer = getPointerTypeId(mArgumentRootTypeId, spv::StorageClassPhysicalStorageBuffer);
-                context.body.appendInstruction(spv::OpBitcast, {rootPointer, context.argumentRootPointerId, address});
+                const uint32_t addressType = getVectorTypeIdForShape("u32", 2, mModule.sourceLocation);
+                const uint32_t pushPointer = getPointerTypeId(addressType, spv::StorageClassPushConstant);
+                const uint32_t pointer = emitResult(context, spv::OpAccessChain, pushPointer, {mArgumentPushConstantId, getUIntConstant(0u)});
+                const uint32_t address = emitResult(context, spv::OpLoad, addressType, {pointer});
+                const uint32_t rootPointer = getPointerTypeId(mArgumentRootTypeId, spv::StorageClassPhysicalStorageBuffer);
+                context.argumentRootPointerId = emitResult(context, spv::OpBitcast, rootPointer, {address});
             }
 
             /** Loads one encoded 32-bit word without introducing Int64 or scalar-block-layout requirements. */
             uint32_t emitArgumentWord(SPIRVFunctionContext &context, uint32_t wordOffset)
             {
-                const auto pointerType = getPointerTypeId(getUIntTypeId(), spv::StorageClassPhysicalStorageBuffer);
-                const auto pointer = allocateId();
-                context.body.appendInstruction(spv::OpAccessChain, {pointerType, pointer, context.argumentRootPointerId,
-                    getUIntConstant(0), getUIntConstant(wordOffset)});
-                const auto value = allocateId();
-                context.body.appendInstruction(spv::OpLoad, {getUIntTypeId(), value, pointer,
-                    static_cast<uint32_t>(spv::MemoryAccessAlignedMask), 4});
-                return value;
+                const uint32_t pointerType = getPointerTypeId(getUIntTypeId(), spv::StorageClassPhysicalStorageBuffer);
+                const uint32_t pointer = emitResult(context, spv::OpAccessChain, pointerType, {context.argumentRootPointerId, getUIntConstant(0u), getUIntConstant(wordOffset)});
+                return emitResult(context, spv::OpLoad, getUIntTypeId(), {pointer, static_cast<uint32_t>(spv::MemoryAccessAlignedMask), 4u});
             }
 
             /** Reconstructs one ordinary value or four-word resource handle from the compiler-owned layout. */
@@ -2100,8 +1922,9 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 {
                     if (resource.name == path)
                     {
-                        if (resource.kind == UGLIR::ResourceKind::Texture || resource.kind == UGLIR::ResourceKind::StorageTexture ||
-                            resource.kind == UGLIR::ResourceKind::Sampler)
+                        if ((resource.kind == UGLIR::ResourceKind::Texture || resource.kind == UGLIR::ResourceKind::StorageTexture ||
+                             resource.kind == UGLIR::ResourceKind::Sampler) &&
+                            !UGLIR::isBindlessTextureHandleBufferResource(resource))
                         {
                             return makeValue(emitArgumentWord(context, resource.argumentAddressOffset / 4), typeName, location);
                         }
@@ -2132,22 +1955,18 @@ namespace UGLC::CodeGen::SPIRVEmitter
                             auto component = word;
                             if (shape->scalarKind == UGLIR::ScalarKind::Bool)
                             {
-                                component = allocateId();
-                                context.body.appendInstruction(spv::OpINotEqual, {getBoolTypeId(), component, word, getUIntConstant(0)});
+                                component = emitResult(context, spv::OpINotEqual, getBoolTypeId(), {word, getUIntConstant(0u)});
                             }
                             else if (shape->scalarKind == UGLIR::ScalarKind::Half)
                             {
                                 const auto unpacked = emitGLSLExtInst(context, spvVectorTypeKey(UGLIR::ScalarKind::Float, 2), GLSLstd450UnpackHalf2x16,
                                     {makeValue(word, "u32", location)}, location);
-                                const auto first = allocateId();
-                                context.body.appendInstruction(spv::OpCompositeExtract, {getFloatTypeId(), first, unpacked.id, 0});
-                                component = allocateId();
-                                context.body.appendInstruction(spv::OpFConvert, {getHalfTypeId(), component, first});
+                                const uint32_t first = emitResult(context, spv::OpCompositeExtract, getFloatTypeId(), {unpacked.id, 0u});
+                                component = emitResult(context, spv::OpFConvert, getHalfTypeId(), {first});
                             }
                             else if (shape->scalarKind != UGLIR::ScalarKind::UInt)
                             {
-                                component = allocateId();
-                                context.body.appendInstruction(spv::OpBitcast, {getTypeId(scalarType, location), component, word});
+                                component = emitResult(context, spv::OpBitcast, getTypeId(scalarType, location), {word});
                             }
                             components.push_back(component);
                         }
@@ -2180,23 +1999,22 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 {
                     return emitArgumentValue(context, type->elementType, path);
                 }
-                std::vector<uint32_t> operands{getTypeId(typeName, location), allocateId()};
+                std::vector<uint32_t> elementIds;
                 if (type->kind == UGLIR::TypeKind::Array)
                 {
                     for (uint32_t index = 0; index < type->arrayCount; ++index)
                     {
-                        operands.push_back(emitArgumentValue(context, type->elementType, path + "[" + std::to_string(index) + "]").id);
+                        elementIds.push_back(emitArgumentValue(context, type->elementType, path + "[" + std::to_string(index) + "]").id);
                     }
                 }
                 else
                 {
                     for (const auto &field : type->fields)
                     {
-                        operands.push_back(emitArgumentValue(context, field.type, path + "." + field.name).id);
+                        elementIds.push_back(emitArgumentValue(context, field.type, path + "." + field.name).id);
                     }
                 }
-                context.body.appendInstruction(spv::OpCompositeConstruct, operands);
-                return makeValue(operands[1], typeName, location);
+                return makeValue(emitResultVec(context, spv::OpCompositeConstruct, getTypeId(typeName, location), elementIds), typeName, location);
             }
 
             /** Identifies either a direct reflected buffer or a buffer handle held in an ordinary value. */
@@ -2240,13 +2058,16 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 const auto &location = expression.sourceLocation;
                 const auto *resource = findResourceForExpression(context, expression);
                 const auto *type = findType(expression.type);
-                const auto elementName = resource != nullptr ? resource->binding->elementType : type->elementType;
-                const auto value = resource != nullptr ? emitArgumentValue(context, expression.type, resource->binding->name) : emitRValue(context, expression);
-                const auto address = allocateId();
-                const auto vectorType = getVectorTypeIdForShape("u32", 2, location);
-                context.body.appendInstruction(spv::OpVectorShuffle, {vectorType, address, value.id, value.id, 0, 1});
-                const auto elementType = getStorageTypeId(elementName, location);
-                const bool readOnly = resource != nullptr ? resource->binding->effectiveAccessMode() == UGLIR::AccessMode::Read : type->accessMode == UGLIR::AccessMode::Read;
+                const bool hasBinding = resource != nullptr && resource->binding != nullptr;
+                if (!hasBinding && type == nullptr)
+                {
+                    return failValue(location, "unable to resolve argument buffer type \"" + expression.type + "\".");
+                }
+                const auto elementName = hasBinding ? resource->binding->elementType : type->elementType;
+                const auto value = hasBinding ? emitArgumentValue(context, expression.type, resource->binding->name) : emitRValue(context, expression);
+                const uint32_t address = emitResult(context, spv::OpVectorShuffle, getVectorTypeIdForShape("u32", 2, location), {value.id, value.id, 0u, 1u});
+                const uint32_t elementType = getStorageTypeId(elementName, location);
+                const bool readOnly = hasBinding ? resource->binding->effectiveAccessMode() == UGLIR::AccessMode::Read : type->accessMode == UGLIR::AccessMode::Read;
                 const uint64_t blockKey = (uint64_t(elementType) << 1) | uint64_t(readOnly);
                 uint32_t blockType = 0;
                 if (const auto found = mArgumentBufferBlockTypeIds.find(blockKey); found != mArgumentBufferBlockTypeIds.end())
@@ -2255,25 +2076,20 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 }
                 else
                 {
-                    const auto arrayType = allocateId();
-                    mTypesConstantsGlobals.appendInstruction(spv::OpTypeRuntimeArray, {arrayType, elementType});
-                    mAnnotations.appendInstruction(spv::OpDecorate, {arrayType, static_cast<uint32_t>(spv::DecorationArrayStride), getStorageLayoutByteSize(elementName)});
-                    blockType = allocateId();
-                    mTypesConstantsGlobals.appendInstruction(spv::OpTypeStruct, {blockType, arrayType});
-                    mAnnotations.appendInstruction(spv::OpMemberDecorate, {blockType, 0, static_cast<uint32_t>(spv::DecorationOffset), 0});
+                    const uint32_t arrayType = emitType(spv::OpTypeRuntimeArray, {elementType});
+                    emitDecorate(arrayType, spv::DecorationArrayStride, getStorageLayoutArrayStride(elementName));
+                    blockType = emitType(spv::OpTypeStruct, {arrayType});
+                    emitMemberDecorate(blockType, 0u, spv::DecorationOffset, 0u);
                     if (readOnly)
                     {
-                        mAnnotations.appendInstruction(spv::OpMemberDecorate, {blockType, 0, static_cast<uint32_t>(spv::DecorationNonWritable)});
+                        emitMemberDecorate(blockType, 0u, spv::DecorationNonWritable);
                     }
-                    decorateMatrixBlockMemberLayoutIfNeeded(blockType, 0, elementName);
+                    decorateMatrixBlockMemberLayoutIfNeeded(blockType, 0u, elementName);
                     decorateBlockTypeOnce(blockType);
                     mArgumentBufferBlockTypeIds.emplace(blockKey, blockType);
                 }
-                const auto base = allocateId();
-                context.body.appendInstruction(spv::OpBitcast, {getPointerTypeId(blockType, spv::StorageClassPhysicalStorageBuffer), base, address});
-                const auto pointer = allocateId();
-                context.body.appendInstruction(spv::OpAccessChain, {getPointerTypeId(elementType, spv::StorageClassPhysicalStorageBuffer),
-                    pointer, base, getUIntConstant(0), index});
+                const uint32_t base = emitResult(context, spv::OpBitcast, getPointerTypeId(blockType, spv::StorageClassPhysicalStorageBuffer), {address});
+                const uint32_t pointer = emitResult(context, spv::OpAccessChain, getPointerTypeId(elementType, spv::StorageClassPhysicalStorageBuffer), {base, getUIntConstant(0u), index});
                 return makePointerValue(pointer, elementName, spv::StorageClassPhysicalStorageBuffer, location, false);
             }
 
@@ -2286,7 +2102,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     {
                         if (typeContainsHalf(resource.elementType))
                         {
-                            mCapabilityTracker.ensureStorageBuffer16BitAccessCapability();
+                            mCapabilityTracker.require(spv::CapabilityStorageBuffer16BitAccess);
                         }
                         if (resource.kind == UGLIR::ResourceKind::Texture || resource.kind == UGLIR::ResourceKind::StorageTexture ||
                             resource.kind == UGLIR::ResourceKind::Sampler)
@@ -2349,11 +2165,11 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 }
                 if (resource.kind == UGLIR::ResourceKind::StorageBuffer)
                 {
-                    mCapabilityTracker.ensureStorageBuffer16BitAccessCapability();
+                    mCapabilityTracker.require(spv::CapabilityStorageBuffer16BitAccess);
                 }
                 if (resource.kind == UGLIR::ResourceKind::UniformBuffer)
                 {
-                    mCapabilityTracker.ensureUniformAndStorageBuffer16BitAccessCapability();
+                    mCapabilityTracker.require(spv::CapabilityUniformAndStorageBuffer16BitAccess);
                 }
             }
 
@@ -2370,16 +2186,10 @@ namespace UGLC::CodeGen::SPIRVEmitter
             void registerResourceVariable(SPIRVResourceInfo resourceInfo)
             {
                 const UGLIR::ResourceBinding &resource = *resourceInfo.binding;
-                mAnnotations.appendInstruction(spv::OpDecorate, {
-                    resourceInfo.variableId,
-                    static_cast<uint32_t>(spv::DecorationDescriptorSet), (mModule.reflection.arguments.enabled && resource.kind != UGLIR::ResourceKind::InputAttachment) ? 0u : resource.bindGroupIndex,
-                });
-                mAnnotations.appendInstruction(spv::OpDecorate, {
-                    resourceInfo.variableId,
-                    static_cast<uint32_t>(spv::DecorationBinding), (mModule.reflection.arguments.enabled && resource.kind != UGLIR::ResourceKind::InputAttachment) ? resource.argumentTableBinding : resource.bindingIndex,
-                });
-                mDebugNames.appendInstructionWithString(
-                    spv::OpName, {resourceInfo.variableId}, resourceInfo.variableName);
+                const bool useArgumentTableBinding = mModule.reflection.arguments.enabled && resource.kind != UGLIR::ResourceKind::InputAttachment;
+                emitDecorate(resourceInfo.variableId, spv::DecorationDescriptorSet, useArgumentTableBinding ? 0u : resource.bindGroupIndex);
+                emitDecorate(resourceInfo.variableId, spv::DecorationBinding, useArgumentTableBinding ? resource.argumentTableBinding : resource.bindingIndex);
+                emitDebugName(resourceInfo.variableId, resourceInfo.variableName);
                 mResourcesByUGLIRName.emplace(resource.name, std::move(resourceInfo));
             }
 
@@ -2387,59 +2197,35 @@ namespace UGLC::CodeGen::SPIRVEmitter
             void buildOpaqueResource(const UGLIR::ResourceBinding &resource)
             {
                 SPIRVResourceInfo resourceInfo = makeResourceInfo(resource);
-                resourceInfo.objectTypeId = resource.kind == UGLIR::ResourceKind::Sampler
-                    ? getSamplerTypeId() : getImageTypeId(resource);
+                resourceInfo.objectTypeId = resource.kind == UGLIR::ResourceKind::Sampler ? getSamplerTypeId() : getImageTypeId(resource);
                 uint32_t variableTypeId = resourceInfo.objectTypeId;
                 if ((mModule.reflection.arguments.enabled && resource.kind != UGLIR::ResourceKind::InputAttachment) ||
                     (resource.kind == UGLIR::ResourceKind::Texture && resource.arrayCount > 1u))
                 {
-                    variableTypeId = allocateId();
-                    mCapabilityTracker.ensureRuntimeDescriptorArrayCapability();
-                    mTypesConstantsGlobals.appendInstruction(spv::OpTypeRuntimeArray, {
-                        variableTypeId, resourceInfo.objectTypeId,
-                    });
+                    mCapabilityTracker.require(spv::CapabilityRuntimeDescriptorArray);
+                    variableTypeId = emitType(spv::OpTypeRuntimeArray, {resourceInfo.objectTypeId});
                     resourceInfo.isObjectArray = true;
-                    resourceInfo.elementPointerTypeId = getPointerTypeId(
-                        resourceInfo.objectTypeId, spv::StorageClassUniformConstant);
+                    resourceInfo.elementPointerTypeId = getPointerTypeId(resourceInfo.objectTypeId, spv::StorageClassUniformConstant);
                 }
-                const uint32_t pointerTypeId = getPointerTypeId(
-                    variableTypeId, spv::StorageClassUniformConstant);
-                resourceInfo.variableId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpVariable, {
-                    pointerTypeId, resourceInfo.variableId,
-                    static_cast<uint32_t>(spv::StorageClassUniformConstant),
-                });
+                resourceInfo.variableId = emitVariable(mTypesConstantsGlobals, variableTypeId, spv::StorageClassUniformConstant);
                 if (resource.kind == UGLIR::ResourceKind::InputAttachment)
                 {
-                    mCapabilityTracker.ensureInputAttachmentCapability();
-                    mAnnotations.appendInstruction(spv::OpDecorate, {
-                        resourceInfo.variableId,
-                        static_cast<uint32_t>(spv::DecorationInputAttachmentIndex),
-                        resource.inputAttachmentIndex,
-                    });
+                    mCapabilityTracker.require(spv::CapabilityInputAttachment);
+                    emitDecorate(resourceInfo.variableId, spv::DecorationInputAttachmentIndex, resource.inputAttachmentIndex);
                 }
                 registerResourceVariable(std::move(resourceInfo));
             }
 
             /** Returns the reusable Uniform block wrapper around an explicit-layout element. */
-            uint32_t getUniformBlockTypeId(const UGLIR::ResourceBinding &resource,
-                                           uint32_t elementTypeId)
+            uint32_t getUniformBlockTypeId(const UGLIR::ResourceBinding &resource, uint32_t elementTypeId)
             {
-                const auto existing = mUniformBlockTypeIdsByElementType.find(elementTypeId);
-                if (existing != mUniformBlockTypeIdsByElementType.end())
+                if (const auto existing = mUniformBlockTypeIdsByElementType.find(elementTypeId); existing != mUniformBlockTypeIdsByElementType.end())
                 {
                     return existing->second;
                 }
-                const uint32_t blockTypeId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpTypeStruct, {
-                    blockTypeId, elementTypeId,
-                });
-                mDebugNames.appendInstructionWithString(spv::OpName, {blockTypeId},
-                    "UniformBlock_" + sanitizeSPIRVName(resource.elementType));
-                // A wrapper contains exactly one member starting at byte zero.
-                mAnnotations.appendInstruction(spv::OpMemberDecorate, {
-                    blockTypeId, 0u, static_cast<uint32_t>(spv::DecorationOffset), 0u,
-                });
+                const uint32_t blockTypeId = emitType(spv::OpTypeStruct, {elementTypeId});
+                emitDebugName(blockTypeId, "UniformBlock_" + sanitizeSPIRVName(resource.elementType));
+                emitMemberDecorate(blockTypeId, 0u, spv::DecorationOffset, 0u);
                 decorateMatrixBlockMemberLayoutIfNeeded(blockTypeId, 0u, resource.elementType);
                 decorateBlockTypeOnce(blockTypeId);
                 mUniformBlockTypeIdsByElementType.emplace(elementTypeId, blockTypeId);
@@ -2451,23 +2237,14 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (findType(resource.elementType) == nullptr)
                 {
-                    addDiagnostic(resource.sourceLocation,
-                        "UniformBuffer direct SPIR-V emission requires a known element type.");
+                    addDiagnostic(resource.sourceLocation, "UniformBuffer direct SPIR-V emission requires a known element type.");
                     return;
                 }
                 SPIRVResourceInfo resourceInfo = makeResourceInfo(resource);
-                resourceInfo.elementTypeId = getStorageTypeId(
-                    resource.elementType, resource.sourceLocation);
+                resourceInfo.elementTypeId = getStorageTypeId(resource.elementType, resource.sourceLocation);
                 resourceInfo.blockTypeId = getUniformBlockTypeId(resource, resourceInfo.elementTypeId);
-                resourceInfo.elementPointerTypeId = getPointerTypeId(
-                    resourceInfo.elementTypeId, spv::StorageClassUniform);
-                const uint32_t blockPointerTypeId = getPointerTypeId(
-                    resourceInfo.blockTypeId, spv::StorageClassUniform);
-                resourceInfo.variableId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpVariable, {
-                    blockPointerTypeId, resourceInfo.variableId,
-                    static_cast<uint32_t>(spv::StorageClassUniform),
-                });
+                resourceInfo.elementPointerTypeId = getPointerTypeId(resourceInfo.elementTypeId, spv::StorageClassUniform);
+                resourceInfo.variableId = emitVariable(mTypesConstantsGlobals, resourceInfo.blockTypeId, spv::StorageClassUniform);
                 registerResourceVariable(std::move(resourceInfo));
             }
 
@@ -2475,53 +2252,20 @@ namespace UGLC::CodeGen::SPIRVEmitter
             void buildStorageResource(const UGLIR::ResourceBinding &resource)
             {
                 SPIRVResourceInfo resourceInfo = makeResourceInfo(resource);
-                resourceInfo.elementTypeId = getStorageTypeId(
-                    resource.elementType, resource.sourceLocation);
-                const uint32_t runtimeArrayTypeId = allocateId();
-                resourceInfo.blockTypeId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpTypeRuntimeArray, {
-                    runtimeArrayTypeId, resourceInfo.elementTypeId,
-                });
-                mTypesConstantsGlobals.appendInstruction(spv::OpTypeStruct, {
-                    resourceInfo.blockTypeId, runtimeArrayTypeId,
-                });
-                const uint32_t blockPointerTypeId = getPointerTypeId(
-                    resourceInfo.blockTypeId, spv::StorageClassStorageBuffer);
-                resourceInfo.elementPointerTypeId = getPointerTypeId(
-                    resourceInfo.elementTypeId, spv::StorageClassStorageBuffer);
-                resourceInfo.variableId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpVariable, {
-                    blockPointerTypeId, resourceInfo.variableId,
-                    static_cast<uint32_t>(spv::StorageClassStorageBuffer),
-                });
-                decorateStorageResource(resourceInfo, runtimeArrayTypeId);
-                registerResourceVariable(std::move(resourceInfo));
-            }
-
-            /** Decorates the buffer wrapper while leaving all computation types undecorated. */
-            void decorateStorageResource(const SPIRVResourceInfo &resourceInfo,
-                                          uint32_t runtimeArrayTypeId)
-            {
-                const UGLIR::ResourceBinding &resource = *resourceInfo.binding;
-                mAnnotations.appendInstruction(spv::OpDecorate, {
-                    runtimeArrayTypeId, static_cast<uint32_t>(spv::DecorationArrayStride),
-                    getStorageLayoutByteSize(resource.elementType),
-                });
-                // The runtime array is the wrapper's sole member, at byte zero.
-                mAnnotations.appendInstruction(spv::OpMemberDecorate, {
-                    resourceInfo.blockTypeId, 0u,
-                    static_cast<uint32_t>(spv::DecorationOffset), 0u,
-                });
-                decorateMatrixBlockMemberLayoutIfNeeded(
-                    resourceInfo.blockTypeId, 0u, resource.elementType);
+                resourceInfo.elementTypeId = getStorageTypeId(resource.elementType, resource.sourceLocation);
+                const uint32_t runtimeArrayTypeId = emitType(spv::OpTypeRuntimeArray, {resourceInfo.elementTypeId});
+                resourceInfo.blockTypeId = emitType(spv::OpTypeStruct, {runtimeArrayTypeId});
+                resourceInfo.elementPointerTypeId = getPointerTypeId(resourceInfo.elementTypeId, spv::StorageClassStorageBuffer);
+                resourceInfo.variableId = emitVariable(mTypesConstantsGlobals, resourceInfo.blockTypeId, spv::StorageClassStorageBuffer);
+                emitDecorate(runtimeArrayTypeId, spv::DecorationArrayStride, getStorageLayoutArrayStride(resource.elementType));
+                emitMemberDecorate(resourceInfo.blockTypeId, 0u, spv::DecorationOffset, 0u);
+                decorateMatrixBlockMemberLayoutIfNeeded(resourceInfo.blockTypeId, 0u, resource.elementType);
                 decorateBlockTypeOnce(resourceInfo.blockTypeId);
                 if (resource.effectiveAccessMode() == UGLIR::AccessMode::Read)
                 {
-                    mAnnotations.appendInstruction(spv::OpMemberDecorate, {
-                        resourceInfo.blockTypeId, 0u,
-                        static_cast<uint32_t>(spv::DecorationNonWritable),
-                    });
+                    emitMemberDecorate(resourceInfo.blockTypeId, 0u, spv::DecorationNonWritable);
                 }
+                registerResourceVariable(std::move(resourceInfo));
             }
 
             /** Builds the SPIR-V entry point, execution modes, and stage interface variables. */
@@ -2542,29 +2286,14 @@ namespace UGLC::CodeGen::SPIRVEmitter
             /** Declares one compute entry builtin, preserving the existing semantic contract. */
             void declareComputeEntryBuiltin(const UGLIR::FunctionParameter &parameter)
             {
-                switch (parameter.semanticKind)
+                if (parameter.semanticKind == UGLIR::BuiltinSemanticKind::None || getComputeBuiltinVariableId(parameter) != 0u)
                 {
-                case UGLIR::BuiltinSemanticKind::DispatchThreadID:
-                    getGlobalInvocationIdVariableId(parameter);
-                    return;
-                case UGLIR::BuiltinSemanticKind::GroupThreadID:
-                    getLocalInvocationIdVariableId(parameter);
-                    return;
-                case UGLIR::BuiltinSemanticKind::GroupID:
-                    getWorkgroupIdVariableId(parameter);
-                    return;
-                case UGLIR::BuiltinSemanticKind::GroupIndex:
-                    getLocalInvocationIndexVariableId(parameter);
-                    return;
-                case UGLIR::BuiltinSemanticKind::None:
-                    return;
-                default:
-                    addDiagnostic(parameter.sourceLocation,
-                        "unsupported compute entry semantic \"" +
-                        UGLIR::semanticDisplayName(parameter.semanticKind, parameter.semanticIndex) +
-                        "\" for direct SPIR-V emission.");
                     return;
                 }
+                addDiagnostic(parameter.sourceLocation,
+                              "unsupported compute entry semantic \"" +
+                                  UGLIR::semanticDisplayName(parameter.semanticKind, parameter.semanticIndex) +
+                                  "\" for direct SPIR-V emission.");
             }
 
             /** Declares compute inputs and LocalSize before emitting their function uses. */
@@ -2576,8 +2305,8 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 }
                 if (moduleUsesWaveIntrinsics())
                 {
-                    getSubgroupLocalInvocationIdVariableId(mModule.sourceLocation);
-                    getSubgroupSizeVariableId(mModule.sourceLocation);
+                    getSubgroupBuiltinVariableId(false);
+                    getSubgroupBuiltinVariableId(true);
                 }
                 mExecutionModes.appendInstruction(spv::OpExecutionMode, {
                     mEntryPointFunctionId,
@@ -2603,6 +2332,20 @@ namespace UGLC::CodeGen::SPIRVEmitter
                             mEntryPointFunctionId,
                             static_cast<uint32_t>(spv::ExecutionModeDepthReplacing),
                         });
+                        if (binding.depthWritePattern == UGLIR::DepthWritePattern::Less)
+                        {
+                            mExecutionModes.appendInstruction(spv::OpExecutionMode, {
+                                mEntryPointFunctionId,
+                                static_cast<uint32_t>(spv::ExecutionModeDepthLess),
+                            });
+                        }
+                        else if (binding.depthWritePattern == UGLIR::DepthWritePattern::Greater)
+                        {
+                            mExecutionModes.appendInstruction(spv::OpExecutionMode, {
+                                mEntryPointFunctionId,
+                                static_cast<uint32_t>(spv::ExecutionModeDepthGreater),
+                            });
+                        }
                         return;
                     }
                 }
@@ -2639,11 +2382,11 @@ namespace UGLC::CodeGen::SPIRVEmitter
             /** Emits the entry only after late-declared Workgroup and Private globals are known. */
             void emitEntryPoint(const UGLIR::Function &entryFunction)
             {
-                mEntryPointInterfaceIds = collectEntryPointGlobalVariables();
+                const std::vector<uint32_t> interfaceIds = collectEntryPointGlobalVariables();
                 mEntryPoints.appendInstructionWithString(spv::OpEntryPoint, {
                     static_cast<uint32_t>(executionModelForStage(entryFunction.stage)),
                     mEntryPointFunctionId,
-                }, entryPointNameForEntryKind(entryFunction.entryKind), mEntryPointInterfaceIds);
+                }, UGLIR::entryPointNameForEntryKind(entryFunction.entryKind), interfaceIds);
             }
 
             /** Builds declared SPIR-V input and output variables for vertex/fragment stages. */
@@ -2680,54 +2423,16 @@ namespace UGLC::CodeGen::SPIRVEmitter
             /** Returns true when any reachable UGLIR expression uses a wave/subgroup intrinsic. */
             bool moduleUsesWaveIntrinsics() const
             {
+                bool usesWave = false;
                 for (const UGLIR::Function &function : mModule.functions)
                 {
-                    if (statementListUsesWaveIntrinsics(function.body))
-                    {
-                        return true;
-                    }
-                }
-                return false;
-            }
-
-            /** Returns true when a statement list contains a wave/subgroup intrinsic call. */
-            bool statementListUsesWaveIntrinsics(const std::vector<UGLIR::Statement> &statements) const
-            {
-                for (const UGLIR::Statement &statement : statements)
-                {
-                    for (const UGLIR::Expression &expression : statement.expressions)
-                    {
-                        if (expressionUsesWaveIntrinsics(expression))
+                    UGLIR::forEachStatementExpression(function.body, [&](const UGLIR::Expression &expression) {
+                        if (!usesWave && expression.kind == UGLIR::ExpressionKind::Call && isWaveIntrinsicCallKind(expression.intrinsicCallKind))
                         {
-                            return true;
+                            usesWave = true;
                         }
-                    }
-                    if (statementListUsesWaveIntrinsics(statement.children) ||
-                        statementListUsesWaveIntrinsics(statement.elseChildren))
-                    {
-                        return true;
-                    }
-                    for (const UGLIR::SwitchCase &switchCase : statement.switchCases)
-                    {
-                        if (statementListUsesWaveIntrinsics(switchCase.body))
-                        {
-                            return true;
-                        }
-                    }
-                }
-                return false;
-            }
-
-            /** Returns true when an expression tree contains a wave/subgroup intrinsic call. */
-            bool expressionUsesWaveIntrinsics(const UGLIR::Expression &expression) const
-            {
-                if (expression.kind == UGLIR::ExpressionKind::Call && isWaveIntrinsicCallKind(expression.intrinsicCallKind))
-                {
-                    return true;
-                }
-                for (const UGLIR::Expression &operand : expression.operands)
-                {
-                    if (expressionUsesWaveIntrinsics(operand))
+                    });
+                    if (usesWave)
                     {
                         return true;
                     }
@@ -2752,21 +2457,8 @@ namespace UGLC::CodeGen::SPIRVEmitter
                         return mInstanceIdVariableId;
                     }
                 }
-                const uint32_t pointerTypeId = getPointerTypeId(getUIntTypeId(), spv::StorageClassInput);
-                mInstanceIdVariableId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpVariable, {
-                    pointerTypeId,
-                    mInstanceIdVariableId,
-                    static_cast<uint32_t>(spv::StorageClassInput),
-                });
-                mAnnotations.appendInstruction(spv::OpDecorate, {
-                    mInstanceIdVariableId,
-                    static_cast<uint32_t>(spv::DecorationBuiltIn),
-                    static_cast<uint32_t>(spv::BuiltInInstanceIndex),
-                });
-                mDebugNames.appendInstructionWithString(spv::OpName, {mInstanceIdVariableId}, "gl_InstanceIndex");
-                mEntryPointInterfaceIds.push_back(mInstanceIdVariableId);
-                return mInstanceIdVariableId;
+                const uint32_t variableId = getOrCreateBuiltinInputVariable(mInstanceIdVariableId, getUIntTypeId(), spv::BuiltInInstanceIndex, "gl_InstanceIndex");
+                return variableId;
             }
 
             /** Adds one SPIR-V stage input or output variable from UGLIR reflection. */
@@ -2796,19 +2488,12 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 const std::string valueTypeName = stageIOABITypeName(binding, storageClass);
                 if (valueTypeContainsHalf(valueTypeName))
                 {
-                    mCapabilityTracker.ensureStorageInputOutput16Capability();
+                    mCapabilityTracker.require(spv::CapabilityStorageInputOutput16);
                 }
                 const uint32_t typeId = getTypeId(valueTypeName, binding.sourceLocation);
                 const uint32_t pointerTypeId = getPointerTypeId(typeId, storageClass);
-                const uint32_t variableId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpVariable, {
-                    pointerTypeId,
-                    variableId,
-                    static_cast<uint32_t>(storageClass),
-                });
+                const uint32_t variableId = emitVariable(mTypesConstantsGlobals, typeId, storageClass, sanitizeSPIRVName(binding.name));
                 decorateStageIOVariable(binding, storageClass, variableId);
-                mDebugNames.appendInstructionWithString(spv::OpName, {variableId}, sanitizeSPIRVName(binding.name));
-                mEntryPointInterfaceIds.push_back(variableId);
                 mStageIOVariables.push_back(SPIRVStageIOInfo{
                     .binding = &binding,
                     .variableId = variableId,
@@ -2821,212 +2506,91 @@ namespace UGLC::CodeGen::SPIRVEmitter
             /** Adds SPIR-V BuiltIn or Location decorations for one stage IO variable. */
             void decorateStageIOVariable(const UGLIR::StageIOBinding &binding, spv::StorageClass storageClass, uint32_t variableId)
             {
-                switch (binding.semanticKind)
-                {
-                case UGLIR::BuiltinSemanticKind::VertexID:
-                    mAnnotations.appendInstruction(spv::OpDecorate, {variableId, static_cast<uint32_t>(spv::DecorationBuiltIn), static_cast<uint32_t>(spv::BuiltInVertexIndex)});
-                    return;
-                case UGLIR::BuiltinSemanticKind::InstanceID:
-                    mAnnotations.appendInstruction(spv::OpDecorate, {variableId, static_cast<uint32_t>(spv::DecorationBuiltIn), static_cast<uint32_t>(spv::BuiltInInstanceIndex)});
-                    return;
-                case UGLIR::BuiltinSemanticKind::PixelCoord:
-                    mAnnotations.appendInstruction(spv::OpDecorate, {variableId, static_cast<uint32_t>(spv::DecorationBuiltIn), static_cast<uint32_t>(spv::BuiltInFragCoord)});
-                    return;
-                case UGLIR::BuiltinSemanticKind::SampleIndex:
-                    mAnnotations.appendInstruction(spv::OpDecorate, {variableId, static_cast<uint32_t>(spv::DecorationBuiltIn), static_cast<uint32_t>(spv::BuiltInSampleId)});
-                    return;
-                case UGLIR::BuiltinSemanticKind::PrimitiveID:
-                    mCapabilityTracker.ensureFragmentPrimitiveIdCapability();
-                    mAnnotations.appendInstruction(spv::OpDecorate, {variableId, static_cast<uint32_t>(spv::DecorationBuiltIn), static_cast<uint32_t>(spv::BuiltInPrimitiveId)});
-                    mAnnotations.appendInstruction(spv::OpDecorate, {variableId, static_cast<uint32_t>(spv::DecorationFlat)});
-                    return;
-                case UGLIR::BuiltinSemanticKind::Barycentrics:
-                    mCapabilityTracker.ensureFragmentBarycentricCapability();
-                    mAnnotations.appendInstruction(spv::OpDecorate, {variableId, static_cast<uint32_t>(spv::DecorationBuiltIn), static_cast<uint32_t>(spv::BuiltInBaryCoordKHR)});
-                    return;
-                case UGLIR::BuiltinSemanticKind::Position:
+                if (binding.semanticKind == UGLIR::BuiltinSemanticKind::Position)
                 {
                     const spv::BuiltIn builtIn = storageClass == spv::StorageClassInput && mModule.reflection.stage == UGLIR::ShaderStage::Fragment
                                                      ? spv::BuiltInFragCoord
                                                      : spv::BuiltInPosition;
-                    mAnnotations.appendInstruction(spv::OpDecorate, {variableId, static_cast<uint32_t>(spv::DecorationBuiltIn), static_cast<uint32_t>(builtIn)});
+                    emitDecorate(variableId, spv::DecorationBuiltIn, static_cast<uint32_t>(builtIn));
                     return;
                 }
-                case UGLIR::BuiltinSemanticKind::ClipDistance:
-                    mCapabilityTracker.ensureClipDistanceCapability();
-                    mAnnotations.appendInstruction(spv::OpDecorate,
-                        {variableId, static_cast<uint32_t>(spv::DecorationBuiltIn),
-                         static_cast<uint32_t>(spv::BuiltInClipDistance)});
+                static constexpr std::array<StageIOBuiltinRule, 8> kStageIOBuiltins{{
+                    {UGLIR::BuiltinSemanticKind::VertexID, spv::BuiltInVertexIndex, false},
+                    {UGLIR::BuiltinSemanticKind::InstanceID, spv::BuiltInInstanceIndex, false},
+                    {UGLIR::BuiltinSemanticKind::PixelCoord, spv::BuiltInFragCoord, false},
+                    {UGLIR::BuiltinSemanticKind::SampleIndex, spv::BuiltInSampleId, false},
+                    {UGLIR::BuiltinSemanticKind::PrimitiveID, spv::BuiltInPrimitiveId, true},
+                    {UGLIR::BuiltinSemanticKind::Barycentrics, spv::BuiltInBaryCoordKHR, false},
+                    {UGLIR::BuiltinSemanticKind::ClipDistance, spv::BuiltInClipDistance, false},
+                    {UGLIR::BuiltinSemanticKind::Depth, spv::BuiltInFragDepth, false},
+                }};
+                for (const StageIOBuiltinRule &rule : kStageIOBuiltins)
+                {
+                    if (rule.semanticKind != binding.semanticKind)
+                    {
+                        continue;
+                    }
+                    if (binding.semanticKind == UGLIR::BuiltinSemanticKind::PrimitiveID)
+                    {
+                        mCapabilityTracker.require(spv::CapabilityTessellation);
+                    }
+                    else if (binding.semanticKind == UGLIR::BuiltinSemanticKind::SampleIndex)
+                    {
+                        mCapabilityTracker.require(spv::CapabilitySampleRateShading);
+                    }
+                    else if (binding.semanticKind == UGLIR::BuiltinSemanticKind::Barycentrics)
+                    {
+                        mCapabilityTracker.require(spv::CapabilityFragmentBarycentricKHR);
+                    }
+                    else if (binding.semanticKind == UGLIR::BuiltinSemanticKind::ClipDistance)
+                    {
+                        mCapabilityTracker.require(spv::CapabilityClipDistance);
+                    }
+                    emitDecorate(variableId, spv::DecorationBuiltIn, static_cast<uint32_t>(rule.builtIn));
+                    if (rule.flatDecoration)
+                    {
+                        emitDecorate(variableId, spv::DecorationFlat);
+                    }
                     return;
-                case UGLIR::BuiltinSemanticKind::Depth:
-                    mAnnotations.appendInstruction(spv::OpDecorate, {variableId, static_cast<uint32_t>(spv::DecorationBuiltIn), static_cast<uint32_t>(spv::BuiltInFragDepth)});
-                    return;
-                default:
-                    break;
                 }
-                mAnnotations.appendInstruction(spv::OpDecorate, {
-                    variableId,
-                    static_cast<uint32_t>(spv::DecorationLocation),
-                    binding.location,
-                });
+                emitDecorate(variableId, spv::DecorationLocation, binding.location);
                 const std::string valueTypeName = stageIOABITypeName(binding, storageClass);
-                const bool canUseFlatInterpolation = (mModule.reflection.stage == UGLIR::ShaderStage::Fragment &&
-                                                       storageClass == spv::StorageClassInput) ||
-                                                      (mModule.reflection.stage == UGLIR::ShaderStage::Vertex &&
-                                                       storageClass == spv::StorageClassOutput);
+                const bool canUseFlatInterpolation = (mModule.reflection.stage == UGLIR::ShaderStage::Fragment && storageClass == spv::StorageClassInput) ||
+                                                     (mModule.reflection.stage == UGLIR::ShaderStage::Vertex && storageClass == spv::StorageClassOutput);
                 if (canUseFlatInterpolation &&
                     (isSignedIntegerOrVectorTypeName(valueTypeName) ||
                      isUnsignedIntegerOrVectorTypeName(valueTypeName) ||
                      isBooleanScalarOrVectorValue(valueTypeName)))
                 {
-                    mAnnotations.appendInstruction(spv::OpDecorate, {variableId, static_cast<uint32_t>(spv::DecorationFlat)});
+                    emitDecorate(variableId, spv::DecorationFlat);
                 }
             }
 
-            /** Returns the SPIR-V input variable for the GlobalInvocationId builtin. */
-            uint32_t getGlobalInvocationIdVariableId(const UGLIR::FunctionParameter &parameter)
+            /** Returns the SPIR-V input variable for one compute entry builtin parameter. */
+            uint32_t getComputeBuiltinVariableId(const UGLIR::FunctionParameter &parameter)
             {
-                if (mGlobalInvocationIdVariableId != 0)
+                switch (parameter.semanticKind)
                 {
-                    return mGlobalInvocationIdVariableId;
+                case UGLIR::BuiltinSemanticKind::DispatchThreadID:
+                    return getOrCreateBuiltinInputVariable(mGlobalInvocationIdVariableId, getTypeId(parameter.type, parameter.sourceLocation), spv::BuiltInGlobalInvocationId, "gl_GlobalInvocationId");
+                case UGLIR::BuiltinSemanticKind::GroupThreadID:
+                    return getOrCreateBuiltinInputVariable(mLocalInvocationIdVariableId, getTypeId(parameter.type, parameter.sourceLocation), spv::BuiltInLocalInvocationId, "gl_LocalInvocationId");
+                case UGLIR::BuiltinSemanticKind::GroupID:
+                    return getOrCreateBuiltinInputVariable(mWorkgroupIdVariableId, getTypeId(parameter.type, parameter.sourceLocation), spv::BuiltInWorkgroupId, "gl_WorkgroupId");
+                case UGLIR::BuiltinSemanticKind::GroupIndex:
+                    return getOrCreateBuiltinInputVariable(mLocalInvocationIndexVariableId, getUIntTypeId(), spv::BuiltInLocalInvocationIndex, "gl_LocalInvocationIndex");
+                default:
+                    return 0u;
                 }
-                const uint32_t typeId = getTypeId(parameter.type, parameter.sourceLocation);
-                const uint32_t pointerTypeId = getPointerTypeId(typeId, spv::StorageClassInput);
-                mGlobalInvocationIdVariableId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpVariable, {
-                    pointerTypeId,
-                    mGlobalInvocationIdVariableId,
-                    static_cast<uint32_t>(spv::StorageClassInput),
-                });
-                mAnnotations.appendInstruction(spv::OpDecorate, {
-                    mGlobalInvocationIdVariableId,
-                    static_cast<uint32_t>(spv::DecorationBuiltIn),
-                    static_cast<uint32_t>(spv::BuiltInGlobalInvocationId),
-                });
-                mDebugNames.appendInstructionWithString(spv::OpName, {mGlobalInvocationIdVariableId}, "gl_GlobalInvocationId");
-                return mGlobalInvocationIdVariableId;
             }
 
-            /** Returns the SPIR-V input variable for the LocalInvocationId builtin. */
-            uint32_t getLocalInvocationIdVariableId(const UGLIR::FunctionParameter &parameter)
+            /** Returns the SPIR-V input variable for a subgroup builtin (lane index or subgroup size). */
+            uint32_t getSubgroupBuiltinVariableId(bool isSubgroupSize)
             {
-                if (mLocalInvocationIdVariableId != 0)
-                {
-                    return mLocalInvocationIdVariableId;
-                }
-                const uint32_t typeId = getTypeId(parameter.type, parameter.sourceLocation);
-                const uint32_t pointerTypeId = getPointerTypeId(typeId, spv::StorageClassInput);
-                mLocalInvocationIdVariableId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpVariable, {
-                    pointerTypeId,
-                    mLocalInvocationIdVariableId,
-                    static_cast<uint32_t>(spv::StorageClassInput),
-                });
-                mAnnotations.appendInstruction(spv::OpDecorate, {
-                    mLocalInvocationIdVariableId,
-                    static_cast<uint32_t>(spv::DecorationBuiltIn),
-                    static_cast<uint32_t>(spv::BuiltInLocalInvocationId),
-                });
-                mDebugNames.appendInstructionWithString(spv::OpName, {mLocalInvocationIdVariableId}, "gl_LocalInvocationId");
-                return mLocalInvocationIdVariableId;
-            }
-
-            /** Returns the SPIR-V input variable for the WorkgroupId builtin. */
-            uint32_t getWorkgroupIdVariableId(const UGLIR::FunctionParameter &parameter)
-            {
-                if (mWorkgroupIdVariableId != 0)
-                {
-                    return mWorkgroupIdVariableId;
-                }
-                const uint32_t typeId = getTypeId(parameter.type, parameter.sourceLocation);
-                const uint32_t pointerTypeId = getPointerTypeId(typeId, spv::StorageClassInput);
-                mWorkgroupIdVariableId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpVariable, {
-                    pointerTypeId,
-                    mWorkgroupIdVariableId,
-                    static_cast<uint32_t>(spv::StorageClassInput),
-                });
-                mAnnotations.appendInstruction(spv::OpDecorate, {
-                    mWorkgroupIdVariableId,
-                    static_cast<uint32_t>(spv::DecorationBuiltIn),
-                    static_cast<uint32_t>(spv::BuiltInWorkgroupId),
-                });
-                mDebugNames.appendInstructionWithString(spv::OpName, {mWorkgroupIdVariableId}, "gl_WorkgroupId");
-                return mWorkgroupIdVariableId;
-            }
-
-            /** Returns the SPIR-V input variable for the LocalInvocationIndex builtin. */
-            uint32_t getLocalInvocationIndexVariableId(const UGLIR::FunctionParameter &parameter)
-            {
-                (void)parameter;
-                if (mLocalInvocationIndexVariableId != 0)
-                {
-                    return mLocalInvocationIndexVariableId;
-                }
-                const uint32_t pointerTypeId = getPointerTypeId(getUIntTypeId(), spv::StorageClassInput);
-                mLocalInvocationIndexVariableId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpVariable, {
-                    pointerTypeId,
-                    mLocalInvocationIndexVariableId,
-                    static_cast<uint32_t>(spv::StorageClassInput),
-                });
-                mAnnotations.appendInstruction(spv::OpDecorate, {
-                    mLocalInvocationIndexVariableId,
-                    static_cast<uint32_t>(spv::DecorationBuiltIn),
-                    static_cast<uint32_t>(spv::BuiltInLocalInvocationIndex),
-                });
-                mDebugNames.appendInstructionWithString(spv::OpName, {mLocalInvocationIndexVariableId}, "gl_LocalInvocationIndex");
-                return mLocalInvocationIndexVariableId;
-            }
-
-            /** Returns the SPIR-V input variable for the SubgroupLocalInvocationId builtin. */
-            uint32_t getSubgroupLocalInvocationIdVariableId(const UGLIR::SourceLocation &location)
-            {
-                (void)location;
-                mCapabilityTracker.ensureGroupNonUniformCapability();
-                if (mSubgroupLocalInvocationIdVariableId != 0)
-                {
-                    return mSubgroupLocalInvocationIdVariableId;
-                }
-                const uint32_t pointerTypeId = getPointerTypeId(getUIntTypeId(), spv::StorageClassInput);
-                mSubgroupLocalInvocationIdVariableId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpVariable, {
-                    pointerTypeId,
-                    mSubgroupLocalInvocationIdVariableId,
-                    static_cast<uint32_t>(spv::StorageClassInput),
-                });
-                mAnnotations.appendInstruction(spv::OpDecorate, {
-                    mSubgroupLocalInvocationIdVariableId,
-                    static_cast<uint32_t>(spv::DecorationBuiltIn),
-                    static_cast<uint32_t>(spv::BuiltInSubgroupLocalInvocationId),
-                });
-                mDebugNames.appendInstructionWithString(spv::OpName, {mSubgroupLocalInvocationIdVariableId}, "gl_SubgroupLocalInvocationId");
-                return mSubgroupLocalInvocationIdVariableId;
-            }
-
-            /** Returns the SPIR-V input variable for the SubgroupSize builtin. */
-            uint32_t getSubgroupSizeVariableId(const UGLIR::SourceLocation &location)
-            {
-                (void)location;
-                mCapabilityTracker.ensureGroupNonUniformCapability();
-                if (mSubgroupSizeVariableId != 0)
-                {
-                    return mSubgroupSizeVariableId;
-                }
-                const uint32_t pointerTypeId = getPointerTypeId(getUIntTypeId(), spv::StorageClassInput);
-                mSubgroupSizeVariableId = allocateId();
-                mTypesConstantsGlobals.appendInstruction(spv::OpVariable, {
-                    pointerTypeId,
-                    mSubgroupSizeVariableId,
-                    static_cast<uint32_t>(spv::StorageClassInput),
-                });
-                mAnnotations.appendInstruction(spv::OpDecorate, {
-                    mSubgroupSizeVariableId,
-                    static_cast<uint32_t>(spv::DecorationBuiltIn),
-                    static_cast<uint32_t>(spv::BuiltInSubgroupSize),
-                });
-                mDebugNames.appendInstructionWithString(spv::OpName, {mSubgroupSizeVariableId}, "gl_SubgroupSize");
-                return mSubgroupSizeVariableId;
+                mCapabilityTracker.require(spv::CapabilityGroupNonUniform);
+                return isSubgroupSize
+                           ? getOrCreateBuiltinInputVariable(mSubgroupSizeVariableId, getUIntTypeId(), spv::BuiltInSubgroupSize, "gl_SubgroupSize")
+                           : getOrCreateBuiltinInputVariable(mSubgroupLocalInvocationIdVariableId, getUIntTypeId(), spv::BuiltInSubgroupLocalInvocationId, "gl_SubgroupLocalInvocationId");
             }
 
             /** Emits helper functions before the entry point so call targets are easy to inspect in disassembly. */
@@ -3205,62 +2769,29 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 {
                     return;
                 }
-                const uint32_t typeId = getTypeId(expression.type, expression.sourceLocation);
-                const uint32_t pointerTypeId = getPointerTypeId(typeId, spv::StorageClassFunction);
-                const uint32_t pointerId = allocateId();
-                context.body.appendInstruction(spv::OpVariable, {
-                    pointerTypeId,
-                    pointerId,
-                    static_cast<uint32_t>(spv::StorageClassFunction),
-                });
-                context.constantArrayPointers.emplace(key,
-                                                      makePointerValue(pointerId,
-                                                                       expression.type,
-                                                                       spv::StorageClassFunction,
-                                                                       expression.sourceLocation));
-                mDebugNames.appendInstructionWithString(spv::OpName, {pointerId}, "__uglir_constant_array");
+                const uint32_t pointerId = emitVariable(context.body, getTypeId(expression.type, expression.sourceLocation), spv::StorageClassFunction, "__uglir_constant_array");
+                context.constantArrayPointers.emplace(key, makePointerValue(pointerId, expression.type, spv::StorageClassFunction, expression.sourceLocation));
             }
 
-            /** Scans one expression tree and declares temporaries for constructed arrays that are indexed at runtime. */
-            void declareConstantArrayTemporariesInExpression(SPIRVFunctionContext &context, const UGLIR::Expression &expression)
+            /** Declares all constructed-array temporaries required by a statement subtree before ordinary instructions. */
+            void declareConstantArrayTemporaries(SPIRVFunctionContext &context, const std::vector<UGLIR::Statement> &statements)
             {
-                if (expression.kind == UGLIR::ExpressionKind::Subscript && !expression.operands.empty())
-                {
+                UGLIR::forEachStatementExpression(statements, [&](const UGLIR::Expression &expression) {
+                    if (expression.kind != UGLIR::ExpressionKind::Subscript || expression.operands.empty())
+                    {
+                        return;
+                    }
                     const UGLIR::Expression &baseExpression = expression.operands.front();
                     const UGLIR::Type *baseType = findType(baseExpression.type);
                     if (baseType == nullptr)
                     {
                         baseType = findType(valueTypeKeyForName(baseExpression.type));
                     }
-                    if (baseExpression.kind == UGLIR::ExpressionKind::Construct &&
-                        baseType != nullptr &&
-                        baseType->kind == UGLIR::TypeKind::Array)
+                    if (baseExpression.kind == UGLIR::ExpressionKind::Construct && baseType != nullptr && baseType->kind == UGLIR::TypeKind::Array)
                     {
                         declareConstantArrayTemporary(context, baseExpression);
                     }
-                }
-                for (const UGLIR::Expression &operand : expression.operands)
-                {
-                    declareConstantArrayTemporariesInExpression(context, operand);
-                }
-            }
-
-            /** Declares all constructed-array temporaries required by a statement subtree before ordinary instructions. */
-            void declareConstantArrayTemporaries(SPIRVFunctionContext &context, const std::vector<UGLIR::Statement> &statements)
-            {
-                for (const UGLIR::Statement &statement : statements)
-                {
-                    for (const UGLIR::Expression &expression : statement.expressions)
-                    {
-                        declareConstantArrayTemporariesInExpression(context, expression);
-                    }
-                    declareConstantArrayTemporaries(context, statement.children);
-                    declareConstantArrayTemporaries(context, statement.elseChildren);
-                    for (const UGLIR::SwitchCase &switchCase : statement.switchCases)
-                    {
-                        declareConstantArrayTemporaries(context, switchCase.body);
-                    }
-                }
+                });
             }
 
             /** Declares one function-local temporary used when a pointer helper argument cannot receive a subobject pointer directly. */
@@ -3273,20 +2804,8 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 {
                     return;
                 }
-                const uint32_t typeId = getTypeId(targetType, location);
-                const uint32_t pointerTypeId = getPointerTypeId(typeId, spv::StorageClassFunction);
-                const uint32_t pointerId = allocateId();
-                context.body.appendInstruction(spv::OpVariable, {
-                    pointerTypeId,
-                    pointerId,
-                    static_cast<uint32_t>(spv::StorageClassFunction),
-                });
-                context.pointerArgumentTemporaries.emplace(key,
-                                                           makePointerValue(pointerId,
-                                                                            targetType,
-                                                                            spv::StorageClassFunction,
-                                                                            location));
-                mDebugNames.appendInstructionWithString(spv::OpName, {pointerId}, "__uglir_pointer_arg");
+                const uint32_t pointerId = emitVariable(context.body, getTypeId(targetType, location), spv::StorageClassFunction, "__uglir_pointer_arg");
+                context.pointerArgumentTemporaries.emplace(key, makePointerValue(pointerId, targetType, spv::StorageClassFunction, location));
             }
 
             /** Scans one call expression and declares temporaries for pointer parameters that may receive subobject arguments. */
@@ -3315,45 +2834,22 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                                    iter->second.parameterIsPointer[emittedArgumentIndex];
                     if (argumentIsPointer && targetParameter != nullptr)
                     {
-                        const std::string key = makePointerArgumentTemporaryKey(expression.name,
-                                                                                emittedArgumentIndex,
-                                                                                argument,
-                                                                                targetParameter->type);
+                        const std::string key = makePointerArgumentTemporaryKey(expression.name, emittedArgumentIndex, argument, targetParameter->type);
                         declarePointerArgumentTemporary(context, key, targetParameter->type, argument.sourceLocation);
                     }
                     ++emittedArgumentIndex;
                 }
             }
 
-            /** Scans one expression tree and declares pointer argument temporaries before ordinary instructions are emitted. */
-            void declarePointerArgumentTemporariesInExpression(SPIRVFunctionContext &context, const UGLIR::Expression &expression)
-            {
-                if (expression.kind == UGLIR::ExpressionKind::Call)
-                {
-                    declarePointerArgumentTemporariesForCall(context, expression);
-                }
-                for (const UGLIR::Expression &operand : expression.operands)
-                {
-                    declarePointerArgumentTemporariesInExpression(context, operand);
-                }
-            }
-
             /** Declares all helper pointer argument temporaries required by a statement subtree. */
             void declarePointerArgumentTemporaries(SPIRVFunctionContext &context, const std::vector<UGLIR::Statement> &statements)
             {
-                for (const UGLIR::Statement &statement : statements)
-                {
-                    for (const UGLIR::Expression &expression : statement.expressions)
+                UGLIR::forEachStatementExpression(statements, [&](const UGLIR::Expression &expression) {
+                    if (expression.kind == UGLIR::ExpressionKind::Call)
                     {
-                        declarePointerArgumentTemporariesInExpression(context, expression);
+                        declarePointerArgumentTemporariesForCall(context, expression);
                     }
-                    declarePointerArgumentTemporaries(context, statement.children);
-                    declarePointerArgumentTemporaries(context, statement.elseChildren);
-                    for (const UGLIR::SwitchCase &switchCase : statement.switchCases)
-                    {
-                        declarePointerArgumentTemporaries(context, switchCase.body);
-                    }
-                }
+                });
             }
 
             /** Copies immutable SPIR-V function parameters into the mutable locals used by C++ parameter assignments. */
@@ -3448,62 +2944,32 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     {
                         continue;
                     }
-                    const uint32_t typeId = getTypeId(parameter.type, parameter.sourceLocation);
-                    const uint32_t pointerTypeId = getPointerTypeId(typeId, spv::StorageClassFunction);
-                    const uint32_t pointerId = allocateId();
-                    context.body.appendInstruction(spv::OpVariable, {
-                        pointerTypeId,
-                        pointerId,
-                        static_cast<uint32_t>(spv::StorageClassFunction),
-                    });
-                    context.localPointers.emplace(parameter.name,
-                                                  makePointerValue(pointerId,
-                                                                   parameter.type,
-                                                                   spv::StorageClassFunction,
-                                                                   parameter.sourceLocation));
-                    mDebugNames.appendInstructionWithString(spv::OpName, {pointerId}, sanitizeSPIRVName(parameter.name));
+                    const uint32_t pointerId = emitVariable(context.body, getTypeId(parameter.type, parameter.sourceLocation), spv::StorageClassFunction, sanitizeSPIRVName(parameter.name));
+                    context.localPointers.emplace(parameter.name, makePointerValue(pointerId, parameter.type, spv::StorageClassFunction, parameter.sourceLocation));
                 }
             }
 
             /** Declares every local variable in a function before ordinary instructions as required by SPIR-V. */
             void declareLocalVariables(SPIRVFunctionContext &context, const std::vector<UGLIR::Statement> &statements)
             {
-                for (const UGLIR::Statement &statement : statements)
-                {
-                    if (statement.kind == UGLIR::StatementKind::VariableDeclaration)
+                UGLIR::forEachStatement(statements, [&](const UGLIR::Statement &statement) {
+                    if (statement.kind != UGLIR::StatementKind::VariableDeclaration)
                     {
-                        if (isResourceAliasType(statement.type))
-                        {
-                            declareResourceAliasSelector(context, statement.name);
-                            continue;
-                        }
-                        if (!context.localPointers.contains(statement.name))
-                        {
-                            const uint32_t typeId = getTypeId(statement.type, statement.sourceLocation);
-                            const spv::StorageClass storageClass = storageClassForLocalType(statement.type);
-                            const uint32_t pointerTypeId = getPointerTypeId(typeId, storageClass);
-                            const uint32_t pointerId = allocateId();
-                            SPIRVInstructionBuilder &variableSection = storageClass == spv::StorageClassWorkgroup ? mTypesConstantsGlobals : context.body;
-                            variableSection.appendInstruction(spv::OpVariable, {
-                                pointerTypeId,
-                                pointerId,
-                                static_cast<uint32_t>(storageClass),
-                            });
-                            context.localPointers.emplace(statement.name,
-                                                          makePointerValue(pointerId,
-                                                                           statement.type,
-                                                                           storageClass,
-                                                                           statement.sourceLocation));
-                            mDebugNames.appendInstructionWithString(spv::OpName, {pointerId}, sanitizeSPIRVName(statement.name));
-                        }
+                        return;
                     }
-                    declareLocalVariables(context, statement.children);
-                    declareLocalVariables(context, statement.elseChildren);
-                    for (const UGLIR::SwitchCase &switchCase : statement.switchCases)
+                    if (isResourceAliasType(statement.type))
                     {
-                        declareLocalVariables(context, switchCase.body);
+                        declareResourceAliasSelector(context, statement.name);
+                        return;
                     }
-                }
+                    if (!context.localPointers.contains(statement.name))
+                    {
+                        const spv::StorageClass storageClass = storageClassForLocalType(statement.type);
+                        SPIRVInstructionBuilder &variableSection = storageClass == spv::StorageClassWorkgroup ? mTypesConstantsGlobals : context.body;
+                        const uint32_t pointerId = emitVariable(variableSection, getTypeId(statement.type, statement.sourceLocation), storageClass, sanitizeSPIRVName(statement.name));
+                        context.localPointers.emplace(statement.name, makePointerValue(pointerId, statement.type, storageClass, statement.sourceLocation));
+                    }
+                });
             }
 
             /** Copies supported entry inputs into the local names used by UGLIR expressions. */
@@ -3520,25 +2986,9 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     {
                         continue;
                     }
-
-                    if (parameter.semanticKind == UGLIR::BuiltinSemanticKind::DispatchThreadID)
+                    if (const uint32_t computeVarId = getComputeBuiltinVariableId(parameter); computeVarId != 0u)
                     {
-                        emitBuiltinParameterLoad(context, parameter, localIter->second, getGlobalInvocationIdVariableId(parameter));
-                        continue;
-                    }
-                    if (parameter.semanticKind == UGLIR::BuiltinSemanticKind::GroupThreadID)
-                    {
-                        emitBuiltinParameterLoad(context, parameter, localIter->second, getLocalInvocationIdVariableId(parameter));
-                        continue;
-                    }
-                    if (parameter.semanticKind == UGLIR::BuiltinSemanticKind::GroupID)
-                    {
-                        emitBuiltinParameterLoad(context, parameter, localIter->second, getWorkgroupIdVariableId(parameter));
-                        continue;
-                    }
-                    if (parameter.semanticKind == UGLIR::BuiltinSemanticKind::GroupIndex)
-                    {
-                        emitBuiltinParameterLoad(context, parameter, localIter->second, getLocalInvocationIndexVariableId(parameter));
+                        emitBuiltinParameterLoad(context, parameter, localIter->second, computeVarId);
                         continue;
                     }
 
@@ -3566,10 +3016,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                         parameter.semanticKind == UGLIR::BuiltinSemanticKind::DrawEntityInstanceID)
                     {
                         const uint32_t commandParamsValueId = emitDrawInfoCommandParamsLoad(context, parameter.sourceLocation);
-                        const uint32_t componentId = allocateId();
-                        context.body.appendInstruction(spv::OpCompositeExtract, {
-                            getUIntTypeId(),
-                            componentId,
+                        const uint32_t componentId = emitResult(context, spv::OpCompositeExtract, getUIntTypeId(), {
                             commandParamsValueId,
                             parameter.semanticKind == UGLIR::BuiltinSemanticKind::DrawEntityID ? 0u : 1u,
                         });
@@ -3593,16 +3040,21 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                                        uint32_t indexId,
                                                        const UGLIR::SourceLocation &location)
             {
-                const uint32_t pointerId = allocateId();
-                context.body.appendInstruction(spv::OpAccessChain, {
-                    resource.elementPointerTypeId,
-                    pointerId,
+                if (resource.binding != nullptr && UGLIR::isArgumentBackedResource(*resource.binding))
+                {
+                    UGLIR::Expression bufferRef;
+                    bufferRef.kind = UGLIR::ExpressionKind::DeclRef;
+                    bufferRef.name = resource.binding->name;
+                    bufferRef.type = "resource_selector";
+                    bufferRef.sourceLocation = location;
+                    return emitArgumentBufferPointer(context, bufferRef, indexId);
+                }
+                const uint32_t pointerId = emitResult(context, spv::OpAccessChain, resource.elementPointerTypeId, {
                     resource.variableId,
                     getUIntConstant(0u),
                     indexId,
                 });
-                return makePointerValue(pointerId, resource.binding->elementType,
-                                        spv::StorageClassStorageBuffer, location);
+                return makePointerValue(pointerId, resource.binding->elementType, spv::StorageClassStorageBuffer, location);
             }
 
             /** Loads a buffer element and converts its physical aggregate into a computation value. */
@@ -3628,44 +3080,11 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                                    uint32_t exclusiveBoundId,
                                                    const UGLIR::SourceLocation &)
             {
-                const uint32_t hasElementsId = allocateId();
-                context.body.appendInstruction(spv::OpUGreaterThan, {
-                    getBoolTypeId(),
-                    hasElementsId,
-                    exclusiveBoundId,
-                    getUIntConstant(0),
-                });
-                const uint32_t lastIndexId = allocateId();
-                context.body.appendInstruction(spv::OpISub, {
-                    getUIntTypeId(),
-                    lastIndexId,
-                    exclusiveBoundId,
-                    getUIntConstant(1),
-                });
-                const uint32_t safeLastIndexId = allocateId();
-                context.body.appendInstruction(spv::OpSelect, {
-                    getUIntTypeId(),
-                    safeLastIndexId,
-                    hasElementsId,
-                    lastIndexId,
-                    getUIntConstant(0),
-                });
-                const uint32_t inRangeId = allocateId();
-                context.body.appendInstruction(spv::OpULessThan, {
-                    getBoolTypeId(),
-                    inRangeId,
-                    valueId,
-                    exclusiveBoundId,
-                });
-                const uint32_t resultId = allocateId();
-                context.body.appendInstruction(spv::OpSelect, {
-                    getUIntTypeId(),
-                    resultId,
-                    inRangeId,
-                    valueId,
-                    safeLastIndexId,
-                });
-                return resultId;
+                const uint32_t hasElementsId = emitResult(context, spv::OpUGreaterThan, getBoolTypeId(), {exclusiveBoundId, getUIntConstant(0u)});
+                const uint32_t lastIndexId = emitResult(context, spv::OpISub, getUIntTypeId(), {exclusiveBoundId, getUIntConstant(1u)});
+                const uint32_t safeLastIndexId = emitResult(context, spv::OpSelect, getUIntTypeId(), {hasElementsId, lastIndexId, getUIntConstant(0u)});
+                const uint32_t inRangeId = emitResult(context, spv::OpULessThan, getBoolTypeId(), {valueId, exclusiveBoundId});
+                return emitResult(context, spv::OpSelect, getUIntTypeId(), {inRangeId, valueId, safeLastIndexId});
             }
 
             /** Loads one uint2 entry from the generic component access-bounds buffer. */
@@ -3673,7 +3092,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                                     uint32_t entryIndex,
                                                     const UGLIR::SourceLocation &location)
             {
-                const SPIRVResourceInfo *resource = findComponentABIAuxiliaryResource(UGLIR::ResourceRole::AccessBounds);
+                const SPIRVResourceInfo *resource = findFirstComponentABIResource(UGLIR::ResourceRole::AccessBounds);
                 if (resource == nullptr)
                 {
                     addDiagnostic(location, "component-table direct SPIR-V emission requires access-bounds metadata.");
@@ -3691,22 +3110,15 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 const SPIRVValue bounds = emitComponentAccessBoundLoad(context, entryIndex, location);
                 if (bounds.id == 0)
                 {
-                    return getUIntConstant(0);
+                    return getUIntConstant(0u);
                 }
-                const uint32_t componentId = allocateId();
-                context.body.appendInstruction(spv::OpCompositeExtract, {
-                    getUIntTypeId(),
-                    componentId,
-                    bounds.id,
-                    componentIndex,
-                });
-                return componentId;
+                return emitResult(context, spv::OpCompositeExtract, getUIntTypeId(), {bounds.id, componentIndex});
             }
 
             /** Loads one draw command parameter record at the requested safe command index. */
             SPIRVValue emitDrawCommandParamsAtIndex(SPIRVFunctionContext &context, uint32_t commandIndexId, const UGLIR::SourceLocation &location)
             {
-                const SPIRVResourceInfo *resource = findComponentABIAuxiliaryResource(UGLIR::ResourceRole::CommandParams);
+                const SPIRVResourceInfo *resource = findFirstComponentABIResource(UGLIR::ResourceRole::CommandParams);
                 if (resource == nullptr)
                 {
                     addDiagnostic(location, "draw command parameter loads require command-parameter metadata.");
@@ -3724,31 +3136,10 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 {
                     return context.drawCommandParamsValueId;
                 }
-                const uint32_t instanceIdValueId = allocateId();
-                context.body.appendInstruction(spv::OpLoad, {
-                    getUIntTypeId(),
-                    instanceIdValueId,
-                    ensureInstanceIdInputVariable(location),
-                });
+                const uint32_t instanceIdValueId = emitResult(context, spv::OpLoad, getUIntTypeId(), {ensureInstanceIdInputVariable(location)});
                 const SPIRVValue commandParams = emitDrawCommandParamsAtIndex(context, instanceIdValueId, location);
                 context.drawCommandParamsValueId = commandParams.id == 0 ? getDefaultValueId(spvVectorTypeKey(UGLIR::ScalarKind::UInt, 2u), location) : commandParams.id;
                 return context.drawCommandParamsValueId;
-            }
-
-            /** Loads one draw-info record using the shared access-bounds entity count. */
-            SPIRVValue emitDrawInfoLoad(SPIRVFunctionContext &context,
-                                                uint32_t entityId,
-                                                const UGLIR::SourceLocation &location)
-            {
-                const SPIRVResourceInfo *resource = findComponentABIAuxiliaryResource(UGLIR::ResourceRole::DrawInfo);
-                if (resource == nullptr)
-                {
-                    addDiagnostic(location, "draw-info calls require draw-info metadata.");
-                    return {};
-                }
-                const uint32_t entityCountId = emitComponentAccessBoundValue(context, 0u, 0u, location);
-                const uint32_t safeEntityId = emitUIntClampToExclusiveBound(context, entityId, entityCountId, location);
-                return emitStorageBufferElementLoad(context, *resource, safeEntityId, location);
             }
 
             /** Loads one SPIR-V input variable and stores it into the corresponding entry parameter local. */
@@ -3757,12 +3148,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                           const SPIRVValue &localPointer,
                                           uint32_t inputVariableId)
             {
-                const uint32_t valueId = allocateId();
-                context.body.appendInstruction(spv::OpLoad, {
-                    getTypeId(parameter.type, parameter.sourceLocation),
-                    valueId,
-                    inputVariableId,
-                });
+                const uint32_t valueId = emitResult(context, spv::OpLoad, getTypeId(parameter.type, parameter.sourceLocation), {inputVariableId});
                 context.body.appendInstruction(spv::OpStore, {localPointer.id, valueId});
             }
 
@@ -3795,25 +3181,13 @@ namespace UGLC::CodeGen::SPIRVEmitter
                         }
                         continue;
                     }
-                    const uint32_t fieldTypeId = getTypeId(field.type, field.sourceLocation);
-                    const uint32_t fieldPointerTypeId = getPointerTypeId(fieldTypeId, spv::StorageClassFunction);
-                    const uint32_t fieldPointerId = allocateId();
-                    context.body.appendInstruction(spv::OpAccessChain, {
-                        fieldPointerTypeId,
-                        fieldPointerId,
+                    const uint32_t fieldPointerTypeId = getPointerTypeId(getTypeId(field.type, field.sourceLocation), spv::StorageClassFunction);
+                    const uint32_t fieldPointerId = emitResult(context, spv::OpAccessChain, fieldPointerTypeId, {
                         localPointer.id,
                         getUIntConstant(getStructFieldIndex(parameter.type, field.name, field.sourceLocation)),
                     });
-                    const uint32_t valueId = allocateId();
-                    context.body.appendInstruction(spv::OpLoad, {
-                        getTypeId(stageInput->binding->type, field.sourceLocation),
-                        valueId,
-                        stageInput->variableId,
-                    });
-                    const SPIRVValue value = adaptValueToType(context,
-                                                              makeValue(valueId, stageInput->binding->type, field.sourceLocation),
-                                                              field.type,
-                                                              field.sourceLocation);
+                    const uint32_t valueId = emitResult(context, spv::OpLoad, getTypeId(stageInput->binding->type, field.sourceLocation), {stageInput->variableId});
+                    const SPIRVValue value = adaptValueToType(context, makeValue(valueId, stageInput->binding->type, field.sourceLocation), field.type, field.sourceLocation);
                     context.body.appendInstruction(spv::OpStore, {fieldPointerId, value.id});
                     materializedAnyField = true;
                 }
@@ -3837,13 +3211,56 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 }
             }
 
+            /** Emits a list of UGLIR statements within a scoped resource-object alias snapshot. */
+            void emitScopedStatementList(SPIRVFunctionContext &context,
+                                         const std::vector<UGLIR::Statement> &statements,
+                                         size_t startIndex,
+                                         bool isControlFlowRegion)
+            {
+                const auto savedResourceAliases = context.resourceAliases;
+                const auto savedResourceObjectAliases = context.resourceObjectAliases;
+                const auto savedResourceObjectAliasDepths = context.resourceObjectAliasScopeDepths;
+                if (isControlFlowRegion)
+                {
+                    ++context.controlFlowDepth;
+                }
+                emitStatementList(context, statements, startIndex);
+                if (isControlFlowRegion)
+                {
+                    --context.controlFlowDepth;
+                    context.resourceAliases = savedResourceAliases;
+                    context.resourceObjectAliases = savedResourceObjectAliases;
+                    context.resourceObjectAliasScopeDepths = savedResourceObjectAliasDepths;
+                    return;
+                }
+
+                // Plain lexical block: keep valid rebindings of outer aliases and erase aliases declared inside this block.
+                auto isOuterAlias = [&](const std::string &name)
+                {
+                    return savedResourceAliases.find(name) != savedResourceAliases.end() ||
+                           savedResourceObjectAliasDepths.find(name) != savedResourceObjectAliasDepths.end();
+                };
+                for (auto iter = context.resourceAliases.begin(); iter != context.resourceAliases.end();)
+                {
+                    iter = isOuterAlias(iter->first) ? std::next(iter) : context.resourceAliases.erase(iter);
+                }
+                for (auto iter = context.resourceObjectAliases.begin(); iter != context.resourceObjectAliases.end();)
+                {
+                    iter = isOuterAlias(iter->first) ? std::next(iter) : context.resourceObjectAliases.erase(iter);
+                }
+                for (auto iter = context.resourceObjectAliasScopeDepths.begin(); iter != context.resourceObjectAliasScopeDepths.end();)
+                {
+                    iter = isOuterAlias(iter->first) ? std::next(iter) : context.resourceObjectAliasScopeDepths.erase(iter);
+                }
+            }
+
             /** Emits a single UGLIR statement into the current SPIR-V block. */
             void emitStatement(SPIRVFunctionContext &context, const UGLIR::Statement &statement)
             {
                 switch (statement.kind)
                 {
                 case UGLIR::StatementKind::Block:
-                    emitStatementList(context, statement.children, 0u);
+                    emitScopedStatementList(context, statement.children, 0u, false);
                     return;
                 case UGLIR::StatementKind::VariableDeclaration:
                     emitVariableDeclaration(context, statement);
@@ -3948,6 +3365,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
             /** Records a local alias that names an existing reflected resource instead of allocating function storage. */
             void emitResourceAliasDeclaration(SPIRVFunctionContext &context, const UGLIR::Statement &statement)
             {
+                context.resourceObjectAliasScopeDepths[statement.name] = context.controlFlowDepth;
                 if (statement.expressions.empty())
                 {
                     return;
@@ -3966,7 +3384,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                                    .typeName = resource->binding->elementType};
                     if (textureObject.id != 0)
                     {
-                        context.resourceObjectAliases.emplace(statement.name, textureObject);
+                        context.resourceObjectAliases[statement.name] = textureObject;
                     }
                 }
             }
@@ -3979,8 +3397,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     return resource;
                 }
                 if ((expression.kind == UGLIR::ExpressionKind::Cast ||
-                     expression.kind == UGLIR::ExpressionKind::Construct ||
-                     expression.kind == UGLIR::ExpressionKind::Load) &&
+                     expression.kind == UGLIR::ExpressionKind::Construct) &&
                     !expression.operands.empty())
                 {
                     return findResourceAliasInitializer(context, expression.operands.front());
@@ -4033,12 +3450,8 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 const uint32_t pointerTypeId = getPointerTypeId(elementTypeId, spv::StorageClassOutput);
                 for (uint32_t index = 0u; index < arrayType.arrayCount; ++index)
                 {
-                    const uint32_t elementValueId = allocateId();
-                    context.body.appendInstruction(spv::OpCompositeExtract,
-                        {elementTypeId, elementValueId, outputValue.id, index});
-                    const uint32_t elementPointerId = allocateId();
-                    context.body.appendInstruction(spv::OpAccessChain,
-                        {pointerTypeId, elementPointerId, outputInfo.variableId, getUIntConstant(index)});
+                    const uint32_t elementValueId = emitResult(context, spv::OpCompositeExtract, elementTypeId, {outputValue.id, index});
+                    const uint32_t elementPointerId = emitResult(context, spv::OpAccessChain, pointerTypeId, {outputInfo.variableId, getUIntConstant(index)});
                     context.body.appendInstruction(spv::OpStore, {elementPointerId, elementValueId});
                 }
             }
@@ -4067,13 +3480,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     {
                         continue;
                     }
-                    const uint32_t fieldValueId = allocateId();
-                    context.body.appendInstruction(spv::OpCompositeExtract, {
-                        getTypeId(field->type, field->sourceLocation),
-                        fieldValueId,
-                        returnValue.id,
-                        fieldIndex,
-                    });
+                    const uint32_t fieldValueId = emitResult(context, spv::OpCompositeExtract, getTypeId(field->type, field->sourceLocation), {returnValue.id, fieldIndex});
                     const SPIRVValue outputValue = adaptValueToType(context,
                                                                     makeValue(fieldValueId, field->type, field->sourceLocation),
                                                                     outputInfo.valueTypeName.empty() ? field->type : outputInfo.valueTypeName,
@@ -4109,7 +3516,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 context.blockTerminated = true;
 
                 beginBlock(context, thenLabel);
-                emitStatementList(context, statement.children, 0u);
+                emitScopedStatementList(context, statement.children, 0u, true);
                 const bool thenTerminates = context.blockTerminated;
                 branchTo(context, mergeLabel);
 
@@ -4117,7 +3524,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 if (elseLabel != 0u)
                 {
                     beginBlock(context, elseLabel);
-                    emitStatementList(context, statement.elseChildren, 0u);
+                    emitScopedStatementList(context, statement.elseChildren, 0u, true);
                     elseTerminates = context.blockTerminated;
                     branchTo(context, mergeLabel);
                 }
@@ -4130,15 +3537,14 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 }
             }
 
-            /** Emits a structured SPIR-V loop for a UGLIR for statement. */
-            void emitForStatement(SPIRVFunctionContext &context, const UGLIR::Statement &statement)
+            /** Emits a structured pre-test SPIR-V loop shared by UGLIR for and while statements. */
+            void emitStructuredPreTestLoop(SPIRVFunctionContext &context,
+                                           const std::vector<UGLIR::Statement> &bodyStatements,
+                                           size_t bodyStartIndex,
+                                           const UGLIR::Expression *conditionExpression,
+                                           const UGLIR::Expression *incrementExpression,
+                                           const UGLIR::SourceLocation &location)
             {
-                const bool hasInit = !statement.children.empty() && statement.children.front().kind == UGLIR::StatementKind::VariableDeclaration;
-                if (hasInit)
-                {
-                    emitVariableDeclaration(context, statement.children.front());
-                }
-
                 const uint32_t headerLabel = allocateId();
                 const uint32_t conditionLabel = allocateId();
                 const uint32_t bodyLabel = allocateId();
@@ -4150,29 +3556,36 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 context.body.appendInstruction(spv::OpLoopMerge, {mergeLabel, continueLabel, static_cast<uint32_t>(spv::LoopControlMaskNone)});
                 branchTo(context, conditionLabel);
                 beginBlock(context, conditionLabel);
-                const SPIRVValue condition = statement.expressions.empty()
-                                                 ? makeValue(getTrueConstant(), boolTypeKey(), statement.sourceLocation)
-                                                 : adaptValueToType(context,
-                                                                    emitRValue(context, statement.expressions.front()),
-                                                                    boolTypeKey(),
-                                                                    statement.expressions.front().sourceLocation);
+                const SPIRVValue condition = conditionExpression == nullptr
+                                                 ? makeValue(getBoolConstant(true), boolTypeKey(), location)
+                                                 : adaptValueToType(context, emitRValue(context, *conditionExpression), boolTypeKey(), conditionExpression->sourceLocation);
                 context.body.appendInstruction(spv::OpBranchConditional, {condition.id, bodyLabel, mergeLabel});
                 context.blockTerminated = true;
 
                 beginBlock(context, bodyLabel);
-                context.loopTargets.push_back({mergeLabel, continueLabel});
-                emitStatementList(context, statement.children, hasInit ? 1u : 0u);
+                context.loopTargets.push_back({mergeLabel, continueLabel, false});
+                emitScopedStatementList(context, bodyStatements, bodyStartIndex, true);
                 context.loopTargets.pop_back();
                 branchTo(context, continueLabel);
 
                 beginBlock(context, continueLabel);
-                if (statement.expressions.size() > 1u)
+                if (incrementExpression != nullptr)
                 {
-                    emitExpression(context, statement.expressions[1]);
+                    emitExpression(context, *incrementExpression);
                 }
                 branchTo(context, headerLabel);
-
                 beginBlock(context, mergeLabel);
+            }
+
+            /** Emits a structured SPIR-V loop for a UGLIR for statement. */
+            void emitForStatement(SPIRVFunctionContext &context, const UGLIR::Statement &statement)
+            {
+                const UGLIR::DecodedForStatement decoded = UGLIR::decodeForStatement(statement);
+                for (size_t initIndex = 0u; initIndex < decoded.initCount && !context.blockTerminated; ++initIndex)
+                {
+                    emitStatement(context, statement.children[initIndex]);
+                }
+                emitStructuredPreTestLoop(context, statement.children, decoded.initCount, decoded.condition, decoded.increment, statement.sourceLocation);
             }
 
             /** Emits a structured SPIR-V loop for a UGLIR while statement. */
@@ -4183,35 +3596,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     addDiagnostic(statement.sourceLocation, "while statement is missing its condition.");
                     return;
                 }
-
-                const uint32_t headerLabel = allocateId();
-                const uint32_t conditionLabel = allocateId();
-                const uint32_t bodyLabel = allocateId();
-                const uint32_t continueLabel = allocateId();
-                const uint32_t mergeLabel = allocateId();
-                branchTo(context, headerLabel);
-
-                beginBlock(context, headerLabel);
-                context.body.appendInstruction(spv::OpLoopMerge, {mergeLabel, continueLabel, static_cast<uint32_t>(spv::LoopControlMaskNone)});
-                branchTo(context, conditionLabel);
-                beginBlock(context, conditionLabel);
-                const SPIRVValue condition = adaptValueToType(context,
-                                                               emitRValue(context, statement.expressions.front()),
-                                                               boolTypeKey(),
-                                                               statement.expressions.front().sourceLocation);
-                context.body.appendInstruction(spv::OpBranchConditional, {condition.id, bodyLabel, mergeLabel});
-                context.blockTerminated = true;
-
-                beginBlock(context, bodyLabel);
-                context.loopTargets.push_back({mergeLabel, continueLabel});
-                emitStatementList(context, statement.children, 0u);
-                context.loopTargets.pop_back();
-                branchTo(context, continueLabel);
-
-                beginBlock(context, continueLabel);
-                branchTo(context, headerLabel);
-
-                beginBlock(context, mergeLabel);
+                emitStructuredPreTestLoop(context, statement.children, 0u, &statement.expressions.front(), nullptr, statement.sourceLocation);
             }
 
             /** Emits a structured SPIR-V loop for a UGLIR do-while statement. */
@@ -4234,7 +3619,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 branchTo(context, bodyLabel);
                 beginBlock(context, bodyLabel);
                 context.loopTargets.push_back({mergeLabel, continueLabel});
-                emitStatementList(context, statement.children, 0u);
+                emitScopedStatementList(context, statement.children, 0u, true);
                 context.loopTargets.pop_back();
                 branchTo(context, continueLabel);
 
@@ -4313,19 +3698,20 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 context.body.appendInstruction(spv::OpSwitch, switchOperands);
                 context.blockTerminated = true;
 
-                context.loopTargets.push_back({mergeLabel, 0u});
+                context.loopTargets.push_back({mergeLabel, 0u, false});
                 std::vector<bool> caseBodiesTerminate(statement.switchCases.size(), false);
                 for (size_t index = 0; index < statement.switchCases.size(); ++index)
                 {
                     beginBlock(context, caseLabels[index]);
-                    emitStatementList(context, statement.switchCases[index].body, 0u);
+                    emitScopedStatementList(context, statement.switchCases[index].body, 0u, true);
                     caseBodiesTerminate[index] = context.blockTerminated;
                     const uint32_t fallthroughLabel = index + 1u < caseLabels.size() ? caseLabels[index + 1u] : mergeLabel;
                     branchTo(context, fallthroughLabel);
                 }
+                const bool switchBreakReached = context.loopTargets.back().breakReached;
                 context.loopTargets.pop_back();
 
-                bool allCasesTerminate = hasDefaultCase && !caseBodiesTerminate.empty();
+                bool allCasesTerminate = hasDefaultCase && !switchBreakReached && !caseBodiesTerminate.empty();
                 for (bool caseTerminates : caseBodiesTerminate)
                 {
                     allCasesTerminate = allCasesTerminate && caseTerminates;
@@ -4346,6 +3732,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     addDiagnostic(statement.sourceLocation, "break statement is not inside a loop.");
                     return;
                 }
+                context.loopTargets.back().breakReached = true;
                 branchTo(context, context.loopTargets.back().breakLabelId);
             }
 
@@ -4401,19 +3788,10 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 case UGLIR::ExpressionKind::Construct:
                     result = emitConstructExpression(context, expression);
                     break;
-                case UGLIR::ExpressionKind::Load:
-                    if (expression.operands.empty())
-                    {
-                        addDiagnostic(expression.sourceLocation, "load expression is missing its operand.");
-                        return {};
-                    }
-                    result = emitRValue(context, expression.operands.front());
-                    break;
                 case UGLIR::ExpressionKind::Cast:
                     if (expression.operands.empty())
                     {
-                        addDiagnostic(expression.sourceLocation, "cast expression is missing its operand.");
-                        return {};
+                        return failValue(expression.sourceLocation, "cast expression is missing its operand.");
                     }
                     if (isVoidTypeName(expression.type))
                     {
@@ -4477,8 +3855,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 }
                 if (value.isResourceRoot)
                 {
-                    addDiagnostic(location, "resource values must be accessed through a read, write, sample, or subscript operation in direct SPIR-V emission.");
-                    return {};
+                    return failValue(location, "resource values must be accessed through a read, write, sample, or subscript operation in direct SPIR-V emission.");
                 }
                 const std::string valueTypeName = storageValueTypeName(value.typeName);
                 const uint32_t memoryTypeId = getMemoryValueTypeId(
@@ -4498,6 +3875,115 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 return makeValue(resultId, valueTypeName, location);
             }
 
+            /** Selects the direct SPIR-V conversion opcode between two distinct non-boolean scalar kinds. */
+            static std::optional<spv::Op> selectNumericConversionOpcode(UGLIR::ScalarKind sourceKind, UGLIR::ScalarKind targetKind)
+            {
+                const bool sourceFloat = sourceKind == UGLIR::ScalarKind::Float || sourceKind == UGLIR::ScalarKind::Half;
+                const bool targetFloat = targetKind == UGLIR::ScalarKind::Float || targetKind == UGLIR::ScalarKind::Half;
+                if (sourceFloat && targetFloat)
+                {
+                    return spv::OpFConvert;
+                }
+                if (targetFloat && sourceKind == UGLIR::ScalarKind::UInt)
+                {
+                    return spv::OpConvertUToF;
+                }
+                if (targetFloat && sourceKind == UGLIR::ScalarKind::Int)
+                {
+                    return spv::OpConvertSToF;
+                }
+                if (sourceFloat && targetKind == UGLIR::ScalarKind::UInt)
+                {
+                    return spv::OpConvertFToU;
+                }
+                if (sourceFloat && targetKind == UGLIR::ScalarKind::Int)
+                {
+                    return spv::OpConvertFToS;
+                }
+                if ((sourceKind == UGLIR::ScalarKind::Int && targetKind == UGLIR::ScalarKind::UInt) ||
+                    (sourceKind == UGLIR::ScalarKind::UInt && targetKind == UGLIR::ScalarKind::Int))
+                {
+                    return spv::OpBitcast;
+                }
+                return std::nullopt;
+            }
+
+            /** Returns the SPIR-V constant 0 or 1 id for one scalar numeric kind. */
+            uint32_t getScalarZeroOrOneConstantId(UGLIR::ScalarKind scalarKind, bool oneValue)
+            {
+                switch (scalarKind)
+                {
+                case UGLIR::ScalarKind::Half:
+                    return getHalfConstant(oneValue ? "1.0" : "0.0");
+                case UGLIR::ScalarKind::Float:
+                    return getFloatConstant(oneValue ? "1.0" : "0.0");
+                case UGLIR::ScalarKind::UInt:
+                    return getUIntConstant(oneValue ? 1u : 0u);
+                case UGLIR::ScalarKind::Int:
+                    return getIntConstant(oneValue ? 1u : 0u);
+                default:
+                    return getUIntConstant(0u);
+                }
+            }
+
+            /** Converts a scalar or vector value to a same-width target type using elementwise SPIR-V conversion ops. */
+            SPIRVValue convertSameWidthValue(SPIRVFunctionContext &context,
+                                             const SPIRVValue &value,
+                                             const std::string &canonicalSourceType,
+                                             const std::string &canonicalTargetType,
+                                             const UGLIR::SourceLocation &location)
+            {
+                const UGLIR::ScalarKind sourceKind = valueTypeScalarKind(canonicalSourceType);
+                const UGLIR::ScalarKind targetKind = valueTypeScalarKind(canonicalTargetType);
+                if (canonicalSourceType == canonicalTargetType || sourceKind == targetKind)
+                {
+                    return makeValue(value.id, canonicalTargetType, location);
+                }
+                const uint32_t width = valueTypeVectorWidth(canonicalTargetType);
+                const uint32_t targetTypeId = getTypeId(canonicalTargetType, location);
+                if (sourceKind == UGLIR::ScalarKind::Bool &&
+                    (targetKind == UGLIR::ScalarKind::Float || targetKind == UGLIR::ScalarKind::Half ||
+                     targetKind == UGLIR::ScalarKind::UInt || targetKind == UGLIR::ScalarKind::Int))
+                {
+                    const uint32_t scalarOneId = getScalarZeroOrOneConstantId(targetKind, true);
+                    const uint32_t scalarZeroId = getScalarZeroOrOneConstantId(targetKind, false);
+                    uint32_t oneId = scalarOneId;
+                    uint32_t zeroId = scalarZeroId;
+                    if (width > 1u)
+                    {
+                        std::vector<uint32_t> ones(width, scalarOneId);
+                        std::vector<uint32_t> zeros(width, scalarZeroId);
+                        oneId = emitVectorValueFromComponents(context, canonicalTargetType, ones, location).id;
+                        zeroId = emitVectorValueFromComponents(context, canonicalTargetType, zeros, location).id;
+                    }
+                    const uint32_t resultId = emitResult(context, spv::OpSelect, targetTypeId, {
+                        value.id,
+                        oneId,
+                        zeroId,
+                    });
+                    return makeValue(resultId, canonicalTargetType, location);
+                }
+                if (targetKind == UGLIR::ScalarKind::Bool &&
+                    (sourceKind == UGLIR::ScalarKind::Float || sourceKind == UGLIR::ScalarKind::Half ||
+                     sourceKind == UGLIR::ScalarKind::UInt || sourceKind == UGLIR::ScalarKind::Int))
+                {
+                    const bool sourceFloat = sourceKind == UGLIR::ScalarKind::Float || sourceKind == UGLIR::ScalarKind::Half;
+                    const uint32_t zeroId = width > 1u ? getDefaultValueId(canonicalSourceType, location) : getScalarZeroOrOneConstantId(sourceKind, false);
+                    const uint32_t resultId = emitResult(context, sourceFloat ? spv::OpFUnordNotEqual : spv::OpINotEqual, targetTypeId, {value.id, zeroId});
+                    return makeValue(resultId, canonicalTargetType, location);
+                }
+                if (const std::optional<spv::Op> opcode = selectNumericConversionOpcode(sourceKind, targetKind))
+                {
+                    const uint32_t resultId = emitResult(context, *opcode, targetTypeId, {value.id});
+                    return makeValue(resultId, canonicalTargetType, location);
+                }
+                if (width <= 1u)
+                {
+                    return failValue(location, "cannot convert scalar value from \"" + canonicalSourceType + "\" to \"" + canonicalTargetType + "\" for direct SPIR-V emission.");
+                }
+                return value;
+            }
+
             /** Converts a scalar value to the requested scalar type when SPIR-V requires matching component types. */
             SPIRVValue convertScalarValueToType(SPIRVFunctionContext &context,
                                                 const SPIRVValue &value,
@@ -4508,123 +3994,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 const std::optional<UGLIR::ValueTypeDescription> targetValueType = describeTypeName(targetType);
                 const std::string sourceType = sourceValueType.has_value() ? valueTypeKey(*sourceValueType) : valueTypeKeyForName(value.typeName);
                 const std::string canonicalTargetType = targetValueType.has_value() ? valueTypeKey(*targetValueType) : valueTypeKeyForName(targetType);
-                if (sourceType == canonicalTargetType ||
-                    (isHalfScalarValue(sourceType) && isHalfScalarValue(canonicalTargetType)))
-                {
-                    return makeValue(value.id, canonicalTargetType, location);
-                }
-                if (valueTypeScalarKey(sourceType) == valueTypeScalarKey(canonicalTargetType))
-                {
-                    return makeValue(value.id, canonicalTargetType, location);
-                }
-                const uint32_t resultId = allocateId();
-                if (valueTypeScalarKind(sourceType) == UGLIR::ScalarKind::Bool &&
-                    (isFloatLikeScalarValue(canonicalTargetType) ||
-                     isUnsignedIntegerScalarValue(canonicalTargetType) ||
-                     isSignedIntegerScalarValue(canonicalTargetType)))
-                {
-                    uint32_t trueValue = 0;
-                    uint32_t falseValue = 0;
-                    if (isHalfScalarValue(canonicalTargetType))
-                    {
-                        trueValue = getHalfConstant("1.0");
-                        falseValue = getHalfConstant("0.0");
-                    }
-                    else if (isFloatScalarValue(canonicalTargetType))
-                    {
-                        trueValue = getFloatConstant("1.0");
-                        falseValue = getFloatConstant("0.0");
-                    }
-                    else if (isUnsignedIntegerScalarValue(canonicalTargetType))
-                    {
-                        trueValue = getUIntConstant(1u);
-                        falseValue = getUIntConstant(0u);
-                    }
-                    else
-                    {
-                        trueValue = getIntConstant(1);
-                        falseValue = getIntConstant(0);
-                    }
-                    context.body.appendInstruction(spv::OpSelect, {
-                        getTypeId(canonicalTargetType, location),
-                        resultId,
-                        value.id,
-                        trueValue,
-                        falseValue,
-                    });
-                    return makeValue(resultId, canonicalTargetType, location);
-                }
-                if (isFloatLikeScalarValue(sourceType) && isFloatLikeScalarValue(canonicalTargetType))
-                {
-                    context.body.appendInstruction(spv::OpFConvert, {getTypeId(canonicalTargetType, location), resultId, value.id});
-                    return makeValue(resultId, canonicalTargetType, location);
-                }
-                if (isUnsignedIntegerScalarValue(canonicalTargetType) && isUnsignedIntegerScalarValue(sourceType))
-                {
-                    return makeValue(value.id, canonicalTargetType, location);
-                }
-                if (isSignedIntegerScalarValue(canonicalTargetType) && isSignedIntegerScalarValue(sourceType))
-                {
-                    return makeValue(value.id, canonicalTargetType, location);
-                }
-                if (isFloatScalarValue(canonicalTargetType) && isUnsignedIntegerScalarValue(sourceType))
-                {
-                    context.body.appendInstruction(spv::OpConvertUToF, {getTypeId(canonicalTargetType, location), resultId, value.id});
-                    return makeValue(resultId, canonicalTargetType, location);
-                }
-                if (isFloatScalarValue(canonicalTargetType) && isSignedIntegerScalarValue(sourceType))
-                {
-                    context.body.appendInstruction(spv::OpConvertSToF, {getTypeId(canonicalTargetType, location), resultId, value.id});
-                    return makeValue(resultId, canonicalTargetType, location);
-                }
-                if (isHalfScalarValue(canonicalTargetType) && isUnsignedIntegerScalarValue(sourceType))
-                {
-                    context.body.appendInstruction(spv::OpConvertUToF, {getHalfTypeId(), resultId, value.id});
-                    return makeValue(resultId, canonicalTargetType, location);
-                }
-                if (isHalfScalarValue(canonicalTargetType) && isSignedIntegerScalarValue(sourceType))
-                {
-                    context.body.appendInstruction(spv::OpConvertSToF, {getHalfTypeId(), resultId, value.id});
-                    return makeValue(resultId, canonicalTargetType, location);
-                }
-                if (isUnsignedIntegerScalarValue(canonicalTargetType) && isFloatLikeScalarValue(sourceType))
-                {
-                    context.body.appendInstruction(spv::OpConvertFToU, {getTypeId(canonicalTargetType, location), resultId, value.id});
-                    return makeValue(resultId, canonicalTargetType, location);
-                }
-                if (isSignedIntegerScalarValue(canonicalTargetType) && isFloatLikeScalarValue(sourceType))
-                {
-                    context.body.appendInstruction(spv::OpConvertFToS, {getTypeId(canonicalTargetType, location), resultId, value.id});
-                    return makeValue(resultId, canonicalTargetType, location);
-                }
-                if (valueTypeScalarKind(canonicalTargetType) == UGLIR::ScalarKind::Bool && isUnsignedIntegerScalarValue(sourceType))
-                {
-                    context.body.appendInstruction(spv::OpINotEqual, {getBoolTypeId(), resultId, value.id, getUIntConstant(0)});
-                    return makeValue(resultId, boolTypeKey(), location);
-                }
-                if (valueTypeScalarKind(canonicalTargetType) == UGLIR::ScalarKind::Bool && isSignedIntegerScalarValue(sourceType))
-                {
-                    context.body.appendInstruction(spv::OpINotEqual, {getBoolTypeId(), resultId, value.id, getIntConstant(0)});
-                    return makeValue(resultId, boolTypeKey(), location);
-                }
-                if (valueTypeScalarKind(canonicalTargetType) == UGLIR::ScalarKind::Bool && isFloatScalarValue(sourceType))
-                {
-                    context.body.appendInstruction(spv::OpFUnordNotEqual, {getBoolTypeId(), resultId, value.id, getFloatConstant("0.0")});
-                    return makeValue(resultId, boolTypeKey(), location);
-                }
-                if (valueTypeScalarKind(canonicalTargetType) == UGLIR::ScalarKind::Bool && isHalfScalarValue(sourceType))
-                {
-                    context.body.appendInstruction(spv::OpFUnordNotEqual, {getBoolTypeId(), resultId, value.id, getHalfConstant("0.0")});
-                    return makeValue(resultId, boolTypeKey(), location);
-                }
-                if ((isSignedIntegerScalarValue(canonicalTargetType) && isUnsignedIntegerScalarValue(sourceType)) ||
-                    (isUnsignedIntegerScalarValue(canonicalTargetType) && isSignedIntegerScalarValue(sourceType)))
-                {
-                    context.body.appendInstruction(spv::OpBitcast, {getTypeId(canonicalTargetType, location), resultId, value.id});
-                    return makeValue(resultId, canonicalTargetType, location);
-                }
-                addDiagnostic(location, "cannot convert scalar value from \"" + sourceType + "\" to \"" + canonicalTargetType + "\" for direct SPIR-V emission.");
-                return value;
+                return convertSameWidthValue(context, value, sourceType, canonicalTargetType, location);
             }
 
             /** Broadcasts a value known from syntax to be scalar even when Clang's callee type spelling is imprecise. */
@@ -4640,157 +4010,31 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     return convertScalarValueToType(context, value, canonicalTargetType, location);
                 }
                 const SPIRVValue scalarValue = convertScalarValueToType(context, value, valueTypeScalarKey(canonicalTargetType), location);
-                const uint32_t vectorTypeId = getTypeId(canonicalTargetType, location);
-                std::vector<uint32_t> operands{
-                    vectorTypeId,
-                    allocateId(),
-                };
-                for (uint32_t index = 0; index < targetWidth; ++index)
-                {
-                    operands.push_back(scalarValue.id);
-                }
-                context.body.appendInstruction(spv::OpCompositeConstruct, operands);
-                return makeValue(operands[1], canonicalTargetType, location);
+                return emitVectorValueFromComponents(context, canonicalTargetType, std::vector<uint32_t>(targetWidth, scalarValue.id), location);
             }
 
-            /** Broadcasts or converts one value so a binary/image instruction receives the requested vector type. */
-            /** Adapts a vector value to a same-width target type via scalar-kind conversion. Returns true when handled and result was stored. */
-            bool adaptSameWidthVectorValue(SPIRVFunctionContext &context, const SPIRVValue &value, SPIRVValue &result, const std::string &canonicalSourceType, const std::string &canonicalTargetType, const UGLIR::SourceLocation &location)
+            /** Adapts a vector value to a narrower target type by extracting and converting each component. */
+            SPIRVValue adaptNarrowVectorValue(SPIRVFunctionContext &context,
+                                              const SPIRVValue &value,
+                                              const std::string &canonicalSourceType,
+                                              const std::string &canonicalTargetType,
+                                              uint32_t targetWidth,
+                                              const UGLIR::SourceLocation &location)
             {
-                const uint32_t targetWidth = valueTypeVectorWidth(canonicalTargetType);
-                const uint32_t sourceWidth = valueTypeVectorWidth(canonicalSourceType);
-                if (sourceWidth == targetWidth)
+                const std::string sourceScalarType = valueTypeScalarKey(canonicalSourceType);
+                const std::string targetScalarType = valueTypeScalarKey(canonicalTargetType);
+                const uint32_t sourceScalarTypeId = getTypeId(sourceScalarType, location);
+                std::vector<uint32_t> componentIds;
+                componentIds.reserve(targetWidth);
+                for (uint32_t componentIndex = 0; componentIndex < targetWidth; ++componentIndex)
                 {
-                    const std::string sourceScalarType = valueTypeScalarKey(canonicalSourceType);
-                    const UGLIR::ScalarKind sourceScalarKind = valueTypeScalarKind(canonicalSourceType);
-                    const UGLIR::ScalarKind targetScalarKind = valueTypeScalarKind(canonicalTargetType);
-                    if (targetScalarKind == UGLIR::ScalarKind::Bool && isUnsignedIntegerScalarValue(sourceScalarType))
-                    {
-                        const uint32_t resultId = allocateId();
-                        context.body.appendInstruction(spv::OpINotEqual, {
-                            getTypeId(canonicalTargetType, location),
-                            resultId,
-                            value.id,
-                            getDefaultValueId(canonicalSourceType, location),
-                        });
-                        result = makeValue(resultId, canonicalTargetType, location);
-                        return true;
-                    }
-                    if (targetScalarKind == UGLIR::ScalarKind::Bool && isSignedIntegerScalarValue(sourceScalarType))
-                    {
-                        const uint32_t resultId = allocateId();
-                        context.body.appendInstruction(spv::OpINotEqual, {
-                            getTypeId(canonicalTargetType, location),
-                            resultId,
-                            value.id,
-                            getDefaultValueId(canonicalSourceType, location),
-                        });
-                        result = makeValue(resultId, canonicalTargetType, location);
-                        return true;
-                    }
-                    if (targetScalarKind == UGLIR::ScalarKind::Bool && isFloatLikeScalarValue(sourceScalarType))
-                    {
-                        const uint32_t resultId = allocateId();
-                        context.body.appendInstruction(spv::OpFUnordNotEqual, {
-                            getTypeId(canonicalTargetType, location),
-                            resultId,
-                            value.id,
-                            getDefaultValueId(canonicalSourceType, location),
-                        });
-                        result = makeValue(resultId, canonicalTargetType, location);
-                        return true;
-                    }
-                    if (isFloatLikeVectorValue(canonicalSourceType) && isFloatLikeVectorValue(canonicalTargetType))
-                    {
-                        const uint32_t resultId = allocateId();
-                        context.body.appendInstruction(spv::OpFConvert, {getTypeId(canonicalTargetType, location), resultId, value.id});
-                        result = makeValue(resultId, canonicalTargetType, location);
-                        return true;
-                    }
-                    if ((targetScalarKind == UGLIR::ScalarKind::Float || targetScalarKind == UGLIR::ScalarKind::Half) &&
-                        sourceScalarKind == UGLIR::ScalarKind::UInt)
-                    {
-                        const uint32_t resultId = allocateId();
-                        context.body.appendInstruction(spv::OpConvertUToF, {getTypeId(canonicalTargetType, location), resultId, value.id});
-                        result = makeValue(resultId, canonicalTargetType, location);
-                        return true;
-                    }
-                    if ((targetScalarKind == UGLIR::ScalarKind::Float || targetScalarKind == UGLIR::ScalarKind::Half) &&
-                        sourceScalarKind == UGLIR::ScalarKind::Int)
-                    {
-                        const uint32_t resultId = allocateId();
-                        context.body.appendInstruction(spv::OpConvertSToF, {getTypeId(canonicalTargetType, location), resultId, value.id});
-                        result = makeValue(resultId, canonicalTargetType, location);
-                        return true;
-                    }
-                    if (targetScalarKind == UGLIR::ScalarKind::UInt &&
-                        (sourceScalarKind == UGLIR::ScalarKind::Float || sourceScalarKind == UGLIR::ScalarKind::Half))
-                    {
-                        const uint32_t resultId = allocateId();
-                        context.body.appendInstruction(spv::OpConvertFToU, {getTypeId(canonicalTargetType, location), resultId, value.id});
-                        result = makeValue(resultId, canonicalTargetType, location);
-                        return true;
-                    }
-                    if (targetScalarKind == UGLIR::ScalarKind::Int &&
-                        (sourceScalarKind == UGLIR::ScalarKind::Float || sourceScalarKind == UGLIR::ScalarKind::Half))
-                    {
-                        const uint32_t resultId = allocateId();
-                        context.body.appendInstruction(spv::OpConvertFToS, {getTypeId(canonicalTargetType, location), resultId, value.id});
-                        result = makeValue(resultId, canonicalTargetType, location);
-                        return true;
-                    }
-                    if ((targetScalarKind == UGLIR::ScalarKind::Int && sourceScalarKind == UGLIR::ScalarKind::UInt) ||
-                        (targetScalarKind == UGLIR::ScalarKind::UInt && sourceScalarKind == UGLIR::ScalarKind::Int))
-                    {
-                        const uint32_t resultId = allocateId();
-                        context.body.appendInstruction(spv::OpBitcast, {getTypeId(canonicalTargetType, location), resultId, value.id});
-                        result = makeValue(resultId, canonicalTargetType, location);
-                        return true;
-                    }
-                    result = value;
-                    return true;
+                    const uint32_t extractedId = emitResult(context, spv::OpCompositeExtract, sourceScalarTypeId, {value.id, componentIndex});
+                    componentIds.push_back(convertScalarValueToType(context, makeValue(extractedId, sourceScalarType, location), targetScalarType, location).id);
                 }
-                return false;
+                return emitVectorValueFromComponents(context, canonicalTargetType, componentIds, location);
             }
 
-            /** Adapts a vector value to a narrower target type by extracting and converting each component. Returns true when handled and result was stored. */
-            bool adaptNarrowVectorValue(SPIRVFunctionContext &context, const SPIRVValue &value, SPIRVValue &result, const std::string &canonicalSourceType, const std::string &canonicalTargetType, uint32_t targetWidth, const UGLIR::SourceLocation &location)
-            {
-                const uint32_t sourceWidth = valueTypeVectorWidth(canonicalSourceType);
-                if (sourceWidth > targetWidth)
-                {
-                    const std::string sourceScalarType = valueTypeScalarKey(canonicalSourceType);
-                    const std::string targetScalarType = valueTypeScalarKey(canonicalTargetType);
-                    std::vector<uint32_t> componentIds;
-                    componentIds.reserve(targetWidth);
-                    for (uint32_t componentIndex = 0; componentIndex < targetWidth; ++componentIndex)
-                    {
-                        const uint32_t extractedId = allocateId();
-                        context.body.appendInstruction(spv::OpCompositeExtract, {
-                            getTypeId(sourceScalarType, location),
-                            extractedId,
-                            value.id,
-                            componentIndex,
-                        });
-                        const SPIRVValue convertedComponent = convertScalarValueToType(context,
-                                                                                        makeValue(extractedId, sourceScalarType, location),
-                                                                                        targetScalarType,
-                                                                                        location);
-                        componentIds.push_back(convertedComponent.id);
-                    }
-                    const uint32_t resultId = allocateId();
-                    std::vector<uint32_t> operands{
-                        getTypeId(canonicalTargetType, location),
-                        resultId,
-                    };
-                    operands.insert(operands.end(), componentIds.begin(), componentIds.end());
-                    context.body.appendInstruction(spv::OpCompositeConstruct, operands);
-                    result = makeValue(resultId, canonicalTargetType, location);
-                    return true;
-                }
-                return false;
-            }
-
+            /** Adapts a scalar or vector SSA value to match the requested SPIR-V target type. */
             SPIRVValue adaptValueToType(SPIRVFunctionContext &context,
                                         const SPIRVValue &value,
                                         const std::string &targetType,
@@ -4819,35 +4063,24 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     if (sourceWidth > 1u)
                     {
                         const std::string sourceScalarType = valueTypeScalarKey(canonicalSourceType);
-                        const uint32_t componentId = allocateId();
-                        context.body.appendInstruction(spv::OpCompositeExtract, {
-                            getTypeId(sourceScalarType, location),
-                            componentId,
-                            value.id,
-                            0u,
-                        });
-                        return convertScalarValueToType(context,
-                                                        makeValue(componentId, sourceScalarType, location),
-                                                        canonicalTargetType,
-                                                        location);
+                        const uint32_t componentId = emitResult(context, spv::OpCompositeExtract, getTypeId(sourceScalarType, location), {value.id, 0u});
+                        return convertScalarValueToType(context, makeValue(componentId, sourceScalarType, location), canonicalTargetType, location);
                     }
                     return convertScalarValueToType(context, value, canonicalTargetType, location);
                 }
-                SPIRVValue result;
-                if (adaptSameWidthVectorValue(context, value, result, canonicalSourceType, canonicalTargetType, location))
+                if (sourceWidth == targetWidth)
                 {
-                    return result;
+                    return convertSameWidthValue(context, value, canonicalSourceType, canonicalTargetType, location);
                 }
-                if (adaptNarrowVectorValue(context, value, result, canonicalSourceType, canonicalTargetType, targetWidth, location))
+                if (sourceWidth > targetWidth)
                 {
-                    return result;
+                    return adaptNarrowVectorValue(context, value, canonicalSourceType, canonicalTargetType, targetWidth, location);
                 }
                 if (sourceWidth != 1u)
                 {
                     addDiagnostic(location, "cannot adapt vector value from \"" + canonicalSourceType + "\" to \"" + canonicalTargetType + "\" for direct SPIR-V emission.");
                     return value;
                 }
-
                 return broadcastScalarValueToVector(context, value, canonicalTargetType, location);
             }            /** Adapts a logical value and encodes its buffer layout only at the final memory store. */
             void emitTypedStore(SPIRVFunctionContext &context,
@@ -4910,10 +4143,9 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (expression.operands.size() <= coordinateOperandIndex)
                 {
-                    addDiagnostic(expression.sourceLocation, "texture operation is missing its coordinate operand.");
-                    return {};
+                    return failValue(expression.sourceLocation, "texture operation is missing its coordinate operand.");
                 }
-                const std::string componentType = valueTypeKey(makeScalarValueType(componentScalarKind));
+                const std::string componentType = spvScalarTypeKey(componentScalarKind);
                 SPIRVValue coordinate = emitRValue(context, expression.operands[coordinateOperandIndex]);
                 const bool isArrayTexture = textureResource.binding != nullptr && textureResource.binding->textureDimension == UGLIR::TextureDimension::Texture2DArray;
                 const uint32_t expectedWidth = isArrayTexture ? 3u : valueTypeVectorWidth(coordinate.typeName);
@@ -4923,53 +4155,13 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     return adaptValueToType(context, coordinate, targetCoordinateType, expression.sourceLocation);
                 }
 
-                coordinate = adaptValueToType(context,
-                                              coordinate,
-                                              vectorKeyForScalar(componentType, valueTypeVectorWidth(coordinate.typeName)),
-                                              expression.sourceLocation);
-                uint32_t zeroLayerId = getUIntConstant(0);
-                if (componentScalarKind == UGLIR::ScalarKind::Float || componentScalarKind == UGLIR::ScalarKind::Half)
-                {
-                    zeroLayerId = componentScalarKind == UGLIR::ScalarKind::Half ? getHalfConstant("0.0") : getFloatConstant("0.0");
-                }
-                else if (componentScalarKind == UGLIR::ScalarKind::Int)
-                {
-                    zeroLayerId = getIntConstant(0);
-                }
-                SPIRVValue layerValue{
-                    .id = zeroLayerId,
-                    .typeName = componentType,
-                };
-                layerValue = attachValueType(std::move(layerValue));
-                if (layerOperandIndex < expression.operands.size())
-                {
-                    layerValue = emitRValue(context, expression.operands[layerOperandIndex]);
-                    layerValue = adaptValueToType(context, layerValue, componentType, expression.operands[layerOperandIndex].sourceLocation);
-                }
-
-                const uint32_t resultId = allocateId();
-                const uint32_t component0 = allocateId();
-                const uint32_t component1 = allocateId();
-                const std::string sourceCoordinateComponentType = valueTypeScalarKey(coordinate.typeName);
-                const uint32_t sourceComponentTypeId = getTypeId(sourceCoordinateComponentType, expression.sourceLocation);
-                context.body.appendInstruction(spv::OpCompositeExtract, {sourceComponentTypeId, component0, coordinate.id, 0u});
-                context.body.appendInstruction(spv::OpCompositeExtract, {sourceComponentTypeId, component1, coordinate.id, 1u});
-                const SPIRVValue adaptedComponent0 = adaptValueToType(context,
-                                                                       makeValue(component0, sourceCoordinateComponentType, expression.sourceLocation),
-                                                                       componentType,
-                                                                       expression.sourceLocation);
-                const SPIRVValue adaptedComponent1 = adaptValueToType(context,
-                                                                       makeValue(component1, sourceCoordinateComponentType, expression.sourceLocation),
-                                                                       componentType,
-                                                                       expression.sourceLocation);
-                context.body.appendInstruction(spv::OpCompositeConstruct, {
-                    getTypeId(targetCoordinateType, expression.sourceLocation),
-                    resultId,
-                    adaptedComponent0.id,
-                    adaptedComponent1.id,
-                    layerValue.id,
-                });
-                return makeValue(resultId, targetCoordinateType, expression.sourceLocation);
+                coordinate = adaptValueToType(context, coordinate, vectorKeyForScalar(componentType, valueTypeVectorWidth(coordinate.typeName)), expression.sourceLocation);
+                SPIRVValue layerValue = layerOperandIndex < expression.operands.size()
+                                            ? adaptValueToType(context, emitRValue(context, expression.operands[layerOperandIndex]), componentType, expression.operands[layerOperandIndex].sourceLocation)
+                                            : makeValue(getScalarZeroOrOneConstantId(componentScalarKind, false), componentType, expression.sourceLocation);
+                const SPIRVValue c0 = adaptValueToType(context, emitVectorComponentValue(context, coordinate, 0u, expression.sourceLocation), componentType, expression.sourceLocation);
+                const SPIRVValue c1 = adaptValueToType(context, emitVectorComponentValue(context, coordinate, 1u, expression.sourceLocation), componentType, expression.sourceLocation);
+                return emitVectorValueFromComponents(context, targetCoordinateType, {c0.id, c1.id, layerValue.id}, expression.sourceLocation);
             }
 
             /** Returns true when an expression is the default zero offset used by texture gather wrappers. */
@@ -5002,7 +4194,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 const std::string literalType = valueTypeKeyForName(expression.type);
                 if (valueTypeScalarKind(literalType) == UGLIR::ScalarKind::Bool)
                 {
-                    return makeValue((expression.value == "true" || expression.value == "1") ? getTrueConstant() : getFalseConstant(),
+                    return makeValue(getBoolConstant(expression.value == "true" || expression.value == "1"),
                                      boolTypeKey(),
                                      expression.sourceLocation);
                 }
@@ -5051,6 +4243,13 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 }
                 if (const auto aliasIter = context.resourceAliases.find(expression.name); aliasIter != context.resourceAliases.end())
                 {
+                    if (const auto stateIter = context.resourceAliasStates.find(expression.name);
+                        stateIter != context.resourceAliasStates.end() && stateIter->second.resources.size() > 1u)
+                    {
+                        return failValue(expression.sourceLocation,
+                                         "writing through or taking the address of dynamically rebound resource alias \"" +
+                                             expression.name + "\" is not supported in direct SPIR-V emission.");
+                    }
                     const SPIRVResourceInfo *resource = aliasIter->second;
                     SPIRVValue value = makePointerValue(resource->variableId,
                                                         expression.type,
@@ -5060,8 +4259,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     value.isResourceRoot = true;
                     return value;
                 }
-                addDiagnostic(expression.sourceLocation, "unknown declaration reference \"" + expression.name + "\" in direct SPIR-V emission.");
-                return {};
+                return failValue(expression.sourceLocation, "unknown declaration reference \"" + expression.name + "\" in direct SPIR-V emission.");
             }
 
             /** Finds a field on a user struct type and returns its declaration order index. */
@@ -5168,7 +4366,6 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     expression.kind == UGLIR::ExpressionKind::Subscript ||
                     expression.kind == UGLIR::ExpressionKind::MemberRef ||
                     expression.kind == UGLIR::ExpressionKind::Cast ||
-                    expression.kind == UGLIR::ExpressionKind::Load ||
                     expression.kind == UGLIR::ExpressionKind::Construct)
                 {
                     basePointer = emitLValue(context, expression);
@@ -5187,13 +4384,8 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                          uint32_t memberIndex,
                                          const UGLIR::SourceLocation &location)
             {
-                const uint32_t memberTypeId = getMemoryValueTypeId(
-                    memberTypeName, basePointer.storageClass, location);
-                const uint32_t pointerTypeId = getPointerTypeId(memberTypeId, basePointer.storageClass);
-                const uint32_t resultId = allocateId();
-                context.body.appendInstruction(spv::OpAccessChain, {
-                    pointerTypeId, resultId, basePointer.id, getUIntConstant(memberIndex),
-                });
+                const uint32_t pointerTypeId = getPointerTypeId(getMemoryValueTypeId(memberTypeName, basePointer.storageClass, location), basePointer.storageClass);
+                const uint32_t resultId = emitResult(context, spv::OpAccessChain, pointerTypeId, {basePointer.id, getUIntConstant(memberIndex)});
                 return makePointerValue(resultId, memberTypeName, basePointer.storageClass, location, false);
             }
 
@@ -5202,23 +4394,32 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (const SPIRVResourceInfo *resource = findResourceForExpression(context, expression);
                     resource != nullptr && resource->binding != nullptr && resource->binding->kind == UGLIR::ResourceKind::StorageBuffer)
+                {
                     return true;
+                }
                 if (expression.kind == UGLIR::ExpressionKind::DeclRef)
                 {
                     const auto pointer = context.localPointers.find(expression.name);
                     return pointer != context.localPointers.end() && pointer->second.storageClass == spv::StorageClassWorkgroup;
                 }
-                if (expression.operands.empty()) return false;
+                if (expression.operands.empty())
+                {
+                    return false;
+                }
                 if (expression.kind == UGLIR::ExpressionKind::MemberRef)
                 {
                     if (valueTypeVectorWidth(valueTypeKeyForName(expression.operands.front().type)) > 1u && expression.name.size() != 1u)
+                    {
                         return false;
+                    }
                     return isStorageAccessExpression(context, expression.operands.front());
                 }
-                if (expression.kind == UGLIR::ExpressionKind::Subscript || expression.kind == UGLIR::ExpressionKind::Load ||
+                if (expression.kind == UGLIR::ExpressionKind::Subscript ||
                     (expression.kind == UGLIR::ExpressionKind::Cast &&
                      valueTypeKeyForName(expression.type) == valueTypeKeyForName(expression.operands.front().type)))
+                {
                     return isStorageAccessExpression(context, expression.operands.front());
+                }
                 return false;
             }
 
@@ -5267,7 +4468,9 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     (valueType->scalarKind == UGLIR::ScalarKind::Int || valueType->scalarKind == UGLIR::ScalarKind::UInt) &&
                     isStorageAccessExpression(context, expression.operands.front()) &&
                     (getVectorComponentIndices(expression.name).size() <= 1u || valueType->vectorWidth == 1u))
+                {
                     return loadIfPointer(context, emitStructMemberPointer(context, expression), expression.sourceLocation);
+                }
                 SPIRVValue baseValue = emitExpression(context, expression.operands.front());
                 if (expression.name.empty())
                 {
@@ -5279,8 +4482,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     uint32_t fieldIndex = 0;
                     if (const UGLIR::TypeField *field = findStructField(baseValue.typeName, expression.name, fieldIndex))
                     {
-                        const SPIRVValue memberPointer = emitStructMemberPointer(context, expression);
-                        return loadIfPointer(context, memberPointer, field->sourceLocation);
+                        return loadIfPointer(context, emitMemberPointer(context, baseValue, field->type, fieldIndex, field->sourceLocation), field->sourceLocation);
                     }
                 }
                 else
@@ -5288,29 +4490,13 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     uint32_t fieldIndex = 0;
                     if (const UGLIR::TypeField *field = findStructField(baseValue.typeName, expression.name, fieldIndex))
                     {
-                        const uint32_t resultId = allocateId();
-                        context.body.appendInstruction(spv::OpCompositeExtract, {
-                            getTypeId(field->type, field->sourceLocation),
-                            resultId,
-                            baseValue.id,
-                            fieldIndex,
-                        });
-                        return makeValue(resultId, field->type, field->sourceLocation);
+                        return makeValue(emitResult(context, spv::OpCompositeExtract, getTypeId(field->type, field->sourceLocation), {baseValue.id, fieldIndex}), field->type, field->sourceLocation);
                     }
                 }
 
-                if (const SPIRVStageIOInfo *stageInput = findStageIOVariable(spv::StorageClassInput,
-                                                                             expression.name,
-                                                                             UGLIR::BuiltinSemanticKind::None,
-                                                                             0u))
+                if (const SPIRVStageIOInfo *stageInput = findStageIOVariable(spv::StorageClassInput, expression.name, UGLIR::BuiltinSemanticKind::None, 0u))
                 {
-                    const uint32_t resultId = allocateId();
-                    context.body.appendInstruction(spv::OpLoad, {
-                        getTypeId(stageInput->binding->type, expression.sourceLocation),
-                        resultId,
-                        stageInput->variableId,
-                    });
-                    return makeValue(resultId, stageInput->binding->type, expression.sourceLocation);
+                    return makeValue(emitResult(context, spv::OpLoad, getTypeId(stageInput->binding->type, expression.sourceLocation), {stageInput->variableId}), stageInput->binding->type, expression.sourceLocation);
                 }
 
                 const std::vector<uint32_t> componentIndices = getVectorComponentIndices(expression.name);
@@ -5321,32 +4507,56 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     const std::string resultTypeName = componentIndices.size() == 1u
                                                            ? componentTypeName
                                                            : vectorKeyForScalar(componentTypeName, static_cast<uint32_t>(componentIndices.size()));
-                    const uint32_t resultId = allocateId();
+                    const uint32_t resultTypeId = getTypeId(resultTypeName, expression.sourceLocation);
                     if (componentIndices.size() == 1u)
                     {
-                        context.body.appendInstruction(spv::OpCompositeExtract, {
-                            getTypeId(resultTypeName, expression.sourceLocation),
-                            resultId,
-                            baseValue.id,
-                            componentIndices.front(),
-                        });
+                        return makeValue(emitResult(context, spv::OpCompositeExtract, resultTypeId, {baseValue.id, componentIndices.front()}), resultTypeName, expression.sourceLocation);
                     }
-                    else
-                    {
-                        std::vector<uint32_t> operands{
-                            getTypeId(resultTypeName, expression.sourceLocation),
-                            resultId,
-                            baseValue.id,
-                            baseValue.id,
-                        };
-                        operands.insert(operands.end(), componentIndices.begin(), componentIndices.end());
-                        context.body.appendInstruction(spv::OpVectorShuffle, operands);
-                    }
-                    return makeValue(resultId, resultTypeName, expression.sourceLocation);
+                    std::vector<uint32_t> shuffleOps{baseValue.id, baseValue.id};
+                    shuffleOps.insert(shuffleOps.end(), componentIndices.begin(), componentIndices.end());
+                    return makeValue(emitResultVec(context, spv::OpVectorShuffle, resultTypeId, shuffleOps), resultTypeName, expression.sourceLocation);
                 }
 
-                addDiagnostic(expression.sourceLocation, "unsupported member reference \"" + expression.name + "\" for direct SPIR-V emission.");
-                return {};
+                return failValue(expression.sourceLocation, "unsupported member reference \"" + expression.name + "\" for direct SPIR-V emission.");
+            }
+
+            /** Emits an indexed OpSwitch dispatch with per-case value emission and merges results via OpPhi. */
+            template <typename CaseEmitter>
+            uint32_t emitIndexedSwitchPhi(SPIRVFunctionContext &context,
+                                          uint32_t selectorId,
+                                          uint32_t caseCount,
+                                          uint32_t resultTypeId,
+                                          bool includeZeroCaseLiteral,
+                                          CaseEmitter &&emitCaseValue)
+            {
+                std::vector<uint32_t> caseLabels;
+                caseLabels.reserve(caseCount);
+                for (uint32_t idx = 0u; idx < caseCount; ++idx)
+                {
+                    caseLabels.push_back(allocateId());
+                }
+                const uint32_t mergeLabel = allocateId();
+                std::vector<uint32_t> switchOperands{selectorId, caseLabels.front()};
+                for (uint32_t idx = includeZeroCaseLiteral ? 0u : 1u; idx < caseCount; ++idx)
+                {
+                    switchOperands.push_back(idx);
+                    switchOperands.push_back(caseLabels[idx]);
+                }
+                context.body.appendInstruction(spv::OpSelectionMerge, {mergeLabel, static_cast<uint32_t>(spv::SelectionControlMaskNone)});
+                context.body.appendInstruction(spv::OpSwitch, switchOperands);
+                context.blockTerminated = true;
+
+                std::vector<uint32_t> phiOperands;
+                phiOperands.reserve(caseCount * 2u);
+                for (uint32_t idx = 0u; idx < caseCount; ++idx)
+                {
+                    beginBlock(context, caseLabels[idx]);
+                    phiOperands.push_back(emitCaseValue(idx));
+                    phiOperands.push_back(caseLabels[idx]);
+                    branchTo(context, mergeLabel);
+                }
+                beginBlock(context, mergeLabel);
+                return emitResultVec(context, spv::OpPhi, resultTypeId, phiOperands);
             }
 
             /** Emits a read from a fixed-size array SSA value without materializing it into Function storage. */
@@ -5358,8 +4568,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (arrayType.elementType.empty() || arrayType.arrayCount == 0)
                 {
-                    addDiagnostic(location, "fixed array value subscript requires a known element type and element count.");
-                    return {};
+                    return failValue(location, "fixed array value subscript requires a known element type and element count.");
                 }
                 const std::string elementValueType = storageValueTypeName(arrayType.elementType);
                 const uint32_t elementTypeId = getTypeId(elementValueType, location);
@@ -5367,55 +4576,53 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 {
                     if (*literalIndex >= arrayType.arrayCount)
                     {
-                        addDiagnostic(indexExpression.sourceLocation, "fixed array value subscript index is out of bounds.");
-                        return {};
+                        return failValue(indexExpression.sourceLocation, "fixed array value subscript index is out of bounds.");
                     }
-                    const uint32_t resultId = allocateId();
-                    context.body.appendInstruction(spv::OpCompositeExtract, {
-                        elementTypeId,
-                        resultId,
-                        arrayValue.id,
-                        *literalIndex,
-                    });
-                    return makeValue(resultId, elementValueType, location);
+                    return makeValue(emitResult(context, spv::OpCompositeExtract, elementTypeId, {arrayValue.id, *literalIndex}), elementValueType, location);
                 }
 
-                SPIRVValue index = emitRValue(context, indexExpression);
-                index = adaptValueToType(context, index, "u32", indexExpression.sourceLocation);
-                std::vector<uint32_t> caseLabels;
-                for (uint32_t arrayIndex = 0u; arrayIndex < arrayType.arrayCount; ++arrayIndex) { caseLabels.push_back(allocateId()); }
-                const uint32_t mergeLabel = allocateId();
-                std::vector<uint32_t> switchOperands{index.id, caseLabels.front()};
-                for (uint32_t arrayIndex = 1u; arrayIndex < arrayType.arrayCount; ++arrayIndex)
-                {
-                    switchOperands.push_back(arrayIndex);
-                    switchOperands.push_back(caseLabels[arrayIndex]);
-                }
-                context.body.appendInstruction(spv::OpSelectionMerge, {mergeLabel, static_cast<uint32_t>(spv::SelectionControlMaskNone)});
-                context.body.appendInstruction(spv::OpSwitch, switchOperands);
-                context.blockTerminated = true;
-
-                // Phi accepts aggregate values in SPIR-V 1.3; OpSelect only accepts scalar or vector results.
-                // The default arm preserves the existing element-zero result for an out-of-range dynamic index.
-                const uint32_t resultId = allocateId();
-                std::vector<uint32_t> phiOperands{elementTypeId, resultId};
-                for (uint32_t arrayIndex = 0u; arrayIndex < arrayType.arrayCount; ++arrayIndex)
-                {
-                    beginBlock(context, caseLabels[arrayIndex]);
-                    const uint32_t candidateId = allocateId();
-                    context.body.appendInstruction(spv::OpCompositeExtract, {
-                        elementTypeId,
-                        candidateId,
-                        arrayValue.id,
-                        arrayIndex,
-                    });
-                    phiOperands.push_back(candidateId);
-                    phiOperands.push_back(caseLabels[arrayIndex]);
-                    branchTo(context, mergeLabel);
-                }
-                beginBlock(context, mergeLabel);
-                context.body.appendInstruction(spv::OpPhi, phiOperands);
+                const SPIRVValue index = adaptValueToType(context, emitRValue(context, indexExpression), "u32", indexExpression.sourceLocation);
+                // Phi accepts aggregate values in SPIR-V 1.3; default arm preserves element zero for out-of-range dynamic index.
+                const uint32_t resultId = emitIndexedSwitchPhi(context, index.id, arrayType.arrayCount, elementTypeId, false, [&](uint32_t arrayIndex) {
+                    return emitResult(context, spv::OpCompositeExtract, elementTypeId, {arrayValue.id, arrayIndex});
+                });
                 return makeValue(resultId, elementValueType, location);
+            }
+
+            /** Returns the cached PhysicalStorageBuffer block type for uint64 bindless texture handle tables (uvec2 stride 8). */
+            uint32_t getBindlessHandleTableBlockTypeId(const UGLIR::SourceLocation &location)
+            {
+                if (mBindlessHandleTableBlockTypeId != 0u)
+                {
+                    return mBindlessHandleTableBlockTypeId;
+                }
+                const uint32_t runtimeArrayId = emitType(spv::OpTypeRuntimeArray, {getVectorTypeIdForShape("u32", 2u, location)});
+                emitDecorate(runtimeArrayId, spv::DecorationArrayStride, 8u);
+                const uint32_t blockTypeId = emitType(spv::OpTypeStruct, {runtimeArrayId});
+                emitMemberDecorate(blockTypeId, 0u, spv::DecorationOffset, 0u);
+                emitMemberDecorate(blockTypeId, 0u, spv::DecorationNonWritable);
+                decorateBlockTypeOnce(blockTypeId);
+                mBindlessHandleTableBlockTypeId = blockTypeId;
+                return blockTypeId;
+            }
+
+            /** Loads one 32-bit VKArgumentTable sampled-image slot from a 64-bit bindless handle buffer via BDA. */
+            SPIRVValue emitBindlessTextureHandleLoad(SPIRVFunctionContext &context,
+                                                     const UGLIR::ResourceBinding &binding,
+                                                     const UGLIR::Expression &indexExpression,
+                                                     const std::string &resultType,
+                                                     const UGLIR::SourceLocation &location)
+            {
+                const SPIRVValue index = adaptValueToType(context, emitRValue(context, indexExpression), uintTypeKey(), indexExpression.sourceLocation);
+                const SPIRVValue address = emitVectorValueFromComponents(context, spvVectorTypeKey(UGLIR::ScalarKind::UInt, 2u), {
+                    emitArgumentWord(context, binding.argumentAddressOffset / 4u),
+                    emitArgumentWord(context, binding.argumentAddressOffset / 4u + 1u),
+                }, location);
+                const uint32_t basePtrId = emitResult(context, spv::OpBitcast, getPointerTypeId(getBindlessHandleTableBlockTypeId(location), spv::StorageClassPhysicalStorageBuffer), {address.id});
+                const uint32_t uvec2TypeId = getVectorTypeIdForShape("u32", 2u, location);
+                const uint32_t elemPtrId = emitResult(context, spv::OpAccessChain, getPointerTypeId(uvec2TypeId, spv::StorageClassPhysicalStorageBuffer), {basePtrId, getUIntConstant(0u), index.id});
+                const uint32_t handlePairId = emitResult(context, spv::OpLoad, uvec2TypeId, {elemPtrId, static_cast<uint32_t>(spv::MemoryAccessAlignedMask), 8u});
+                return makeValue(emitResult(context, spv::OpCompositeExtract, getUIntTypeId(), {handlePairId, 0u}), resultType, location);
             }
 
             /** Emits a subscript expression by loading from the subscript lvalue pointer. */
@@ -5432,6 +4639,17 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                                               expression.sourceLocation);
                     }
 
+                    if (const SPIRVResourceInfo *baseResource = findResourceForExpression(context, expression.operands[0]);
+                        baseResource != nullptr && baseResource->binding != nullptr &&
+                        UGLIR::isBindlessTextureHandleBufferResource(*baseResource->binding))
+                    {
+                        return emitBindlessTextureHandleLoad(context,
+                                                             *baseResource->binding,
+                                                             expression.operands[1],
+                                                             expression.type,
+                                                             expression.sourceLocation);
+                    }
+
                     if ((mModule.reflection.arguments.enabled && isArgumentBufferExpression(context, expression.operands[0])) ||
                         findResourceForExpression(context, expression.operands[0]) != nullptr)
                     {
@@ -5446,17 +4664,15 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     if (baseExpressionType != nullptr && baseExpressionType->kind == UGLIR::TypeKind::Vector &&
                         (baseExpressionType->scalarKind == UGLIR::ScalarKind::Int || baseExpressionType->scalarKind == UGLIR::ScalarKind::UInt) &&
                         isStorageAccessExpression(context, expression.operands[0]))
+                    {
                         return loadIfPointer(context, emitSubscriptPointer(context, expression), expression.sourceLocation);
+                    }
                     if (baseExpressionType != nullptr && baseExpressionType->kind == UGLIR::TypeKind::Array)
                     {
                         SPIRVValue baseValue = emitExpression(context, expression.operands[0]);
                         if (!baseValue.isPointer)
                         {
-                            return emitFixedArrayValueElementRead(context,
-                                                                  baseValue,
-                                                                  *baseExpressionType,
-                                                                  expression.operands[1],
-                                                                  expression.sourceLocation);
+                            return emitFixedArrayValueElementRead(context, baseValue, *baseExpressionType, expression.operands[1], expression.sourceLocation);
                         }
                         return loadIfPointer(context, emitSubscriptPointer(context, expression), expression.sourceLocation);
                     }
@@ -5465,68 +4681,37 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     if (const std::optional<SPIRVMatrixShape> matrixShape = matrixShapeForRegisteredType(baseValue.typeName);
                         matrixShape.has_value())
                     {
-                        const std::optional<uint32_t> rowIndex = getSwitchCaseLiteral(expression.operands[1]);
-                        if (rowIndex.has_value())
+                        if (const std::optional<uint32_t> rowIndex = getSwitchCaseLiteral(expression.operands[1]))
                         {
                             return emitMatrixRowValue(context, baseValue, *rowIndex, expression.sourceLocation);
                         }
-
                         const SPIRVValue dynamicRowIndex = emitRValue(context, expression.operands[1]);
                         if (dynamicRowIndex.id == 0u)
                         {
                             return {};
                         }
+                        const uint32_t scalarTypeId = getTypeId(matrixShape->scalarTypeName, expression.sourceLocation);
                         std::vector<uint32_t> rowComponents;
                         rowComponents.reserve(matrixShape->columnCount);
                         for (uint32_t columnIndex = 0u; columnIndex < matrixShape->columnCount; ++columnIndex)
                         {
-                            const SPIRVValue columnValue = emitMatrixColumnValue(context,
-                                                                                    baseValue,
-                                                                                    columnIndex,
-                                                                                    expression.sourceLocation);
+                            const SPIRVValue columnValue = emitMatrixColumnValue(context, baseValue, columnIndex, expression.sourceLocation);
                             if (columnValue.id == 0u)
                             {
                                 return {};
                             }
-                            const uint32_t componentId = allocateId();
-                            context.body.appendInstruction(spv::OpVectorExtractDynamic, {
-                                getTypeId(matrixShape->scalarTypeName, expression.sourceLocation),
-                                componentId,
-                                columnValue.id,
-                                dynamicRowIndex.id,
-                            });
-                            rowComponents.push_back(componentId);
+                            rowComponents.push_back(emitResult(context, spv::OpVectorExtractDynamic, scalarTypeId, {columnValue.id, dynamicRowIndex.id}));
                         }
-                        return emitVectorValueFromComponents(context,
-                                                             matrixShape->rowVectorTypeName,
-                                                             rowComponents,
-                                                             expression.sourceLocation);
+                        return emitVectorValueFromComponents(context, matrixShape->rowVectorTypeName, rowComponents, expression.sourceLocation);
                     }
 
-                    const uint32_t vectorWidth = valueTypeVectorWidth(baseValue.typeName);
-                    if (vectorWidth > 1u)
+                    if (valueTypeVectorWidth(baseValue.typeName) > 1u)
                     {
                         const std::string resultType = valueTypeScalarKey(baseValue.typeName);
-                        const uint32_t resultId = allocateId();
-                        if (const std::optional<uint32_t> literalIndex = getSwitchCaseLiteral(expression.operands[1]))
-                        {
-                            context.body.appendInstruction(spv::OpCompositeExtract, {
-                                getTypeId(resultType, expression.sourceLocation),
-                                resultId,
-                                baseValue.id,
-                                *literalIndex,
-                            });
-                        }
-                        else
-                        {
-                            const SPIRVValue index = emitRValue(context, expression.operands[1]);
-                            context.body.appendInstruction(spv::OpVectorExtractDynamic, {
-                                getTypeId(resultType, expression.sourceLocation),
-                                resultId,
-                                baseValue.id,
-                                index.id,
-                            });
-                        }
+                        const uint32_t resultTypeId = getTypeId(resultType, expression.sourceLocation);
+                        const uint32_t resultId = getSwitchCaseLiteral(expression.operands[1]).has_value()
+                                                      ? emitResult(context, spv::OpCompositeExtract, resultTypeId, {baseValue.id, *getSwitchCaseLiteral(expression.operands[1])})
+                                                      : emitResult(context, spv::OpVectorExtractDynamic, resultTypeId, {baseValue.id, emitRValue(context, expression.operands[1]).id});
                         return makeValue(resultId, resultType, expression.sourceLocation);
                     }
                 }
@@ -5579,51 +4764,11 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     return emitStorageBufferElementLoad(context, *firstResource, index, location);
                 }
 
-                const uint32_t selectorId = allocateId();
-                context.body.appendInstruction(spv::OpLoad, {
-                    getUIntTypeId(),
-                    selectorId,
-                    state.selectorPointerId,
+                const uint32_t selectorId = emitResult(context, spv::OpLoad, getUIntTypeId(), {state.selectorPointerId});
+                const uint32_t resultTypeId = getTypeId(firstResource->binding->elementType, location);
+                const uint32_t resultId = emitIndexedSwitchPhi(context, selectorId, static_cast<uint32_t>(state.resources.size()), resultTypeId, true, [&](uint32_t indexValue) {
+                    return emitStorageBufferElementLoad(context, *state.resources[indexValue], index, location).id;
                 });
-
-                std::vector<uint32_t> caseLabels;
-                caseLabels.reserve(state.resources.size());
-                for (size_t indexValue = 0; indexValue < state.resources.size(); ++indexValue)
-                {
-                    caseLabels.push_back(allocateId());
-                }
-                const uint32_t mergeLabel = allocateId();
-                context.body.appendInstruction(spv::OpSelectionMerge, {mergeLabel, static_cast<uint32_t>(spv::SelectionControlMaskNone)});
-                std::vector<uint32_t> switchOperands{selectorId, caseLabels.front()};
-                for (uint32_t indexValue = 0; indexValue < caseLabels.size(); ++indexValue)
-                {
-                    switchOperands.push_back(indexValue);
-                    switchOperands.push_back(caseLabels[indexValue]);
-                }
-                context.body.appendInstruction(spv::OpSwitch, switchOperands);
-                context.blockTerminated = true;
-
-                std::vector<SPIRVValue> loadedValues;
-                loadedValues.reserve(state.resources.size());
-                for (size_t indexValue = 0; indexValue < state.resources.size(); ++indexValue)
-                {
-                    beginBlock(context, caseLabels[indexValue]);
-                    loadedValues.push_back(emitStorageBufferElementLoad(context, *state.resources[indexValue], index, location));
-                    branchTo(context, mergeLabel);
-                }
-
-                beginBlock(context, mergeLabel);
-                const uint32_t resultId = allocateId();
-                std::vector<uint32_t> phiOperands{
-                    getTypeId(firstResource->binding->elementType, location),
-                    resultId,
-                };
-                for (size_t indexValue = 0; indexValue < loadedValues.size(); ++indexValue)
-                {
-                    phiOperands.push_back(loadedValues[indexValue].id);
-                    phiOperands.push_back(caseLabels[indexValue]);
-                }
-                context.body.appendInstruction(spv::OpPhi, phiOperands);
                 return makeValue(resultId, firstResource->binding->elementType, location);
             }
 
@@ -5665,7 +4810,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                             (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::UniformBufferRead ||
                              expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::TextureRead))
                         {
-                            result = emitUniformBufferReadCall(context, expression, *resource);
+                            result = emitUniformBufferResourceLoad(context, expression.sourceLocation, *resource);
                             return true;
                         }
                         if (resource->binding != nullptr &&
@@ -5711,6 +4856,8 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     addDiagnostic(expression.sourceLocation, "resource intrinsic call could not resolve a reflected resource operand.");
                     result = {};
                     return true;
+                default:
+                    break;
                 }
                 return false;
             }
@@ -5718,6 +4865,11 @@ namespace UGLC::CodeGen::SPIRVEmitter
             /** Emits the non-resource non-math intrinsic calls (discard, clip, barriers, atomics, wave, bitcast, min/max). Returns true when the kind matched and result was stored. */
             bool emitNonMathIntrinsicCall(SPIRVFunctionContext &context, const UGLIR::Expression &expression, SPIRVValue &result)
             {
+                if (isWaveIntrinsicCallKind(expression.intrinsicCallKind))
+                {
+                    result = emitWaveIntrinsicCall(context, expression);
+                    return true;
+                }
                 switch (expression.intrinsicCallKind)
                 {
                 case UGLIR::IntrinsicCallKind::DiscardFragment:
@@ -5747,21 +4899,6 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 case UGLIR::IntrinsicCallKind::AtomicCompareExchange:
                     result = emitAtomicCall(context, expression);
                     return true;
-                case UGLIR::IntrinsicCallKind::WaveGetLaneIndex:
-                case UGLIR::IntrinsicCallKind::WaveGetLaneCount:
-                case UGLIR::IntrinsicCallKind::WaveActiveCountBits:
-                case UGLIR::IntrinsicCallKind::WavePrefixCountBits:
-                case UGLIR::IntrinsicCallKind::WavePrefixSum:
-                case UGLIR::IntrinsicCallKind::WaveReadLaneAt:
-                case UGLIR::IntrinsicCallKind::WaveReadLaneFirst:
-                case UGLIR::IntrinsicCallKind::WaveActiveBallot:
-                case UGLIR::IntrinsicCallKind::WaveMatch:
-                case UGLIR::IntrinsicCallKind::QuadReadLaneAt:
-                case UGLIR::IntrinsicCallKind::QuadReadAcrossX:
-                case UGLIR::IntrinsicCallKind::QuadReadAcrossY:
-                case UGLIR::IntrinsicCallKind::QuadReadAcrossDiagonal:
-                    result = emitWaveIntrinsicCall(context, expression);
-                    return true;
                 case UGLIR::IntrinsicCallKind::BitcastAsFloat:
                 case UGLIR::IntrinsicCallKind::BitcastAsUInt:
                 case UGLIR::IntrinsicCallKind::BitcastAsInt:
@@ -5771,73 +4908,14 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 case UGLIR::IntrinsicCallKind::MathMax:
                     result = emitMinMaxCall(context, expression);
                     return true;
+                default:
+                    return false;
                 }
-                return false;
-            }
-
-            /** Emits the math intrinsic calls delegated to emitMathIntrinsicCall. Returns true when the kind matched and result was stored. */
-            bool emitMathCall(SPIRVFunctionContext &context, const UGLIR::Expression &expression, SPIRVValue &result)
-            {
-                switch (expression.intrinsicCallKind)
-                {
-                case UGLIR::IntrinsicCallKind::MathAbs:
-                case UGLIR::IntrinsicCallKind::MathAcos:
-                case UGLIR::IntrinsicCallKind::MathAll:
-                case UGLIR::IntrinsicCallKind::MathAny:
-                case UGLIR::IntrinsicCallKind::MathAsin:
-                case UGLIR::IntrinsicCallKind::MathAtan:
-                case UGLIR::IntrinsicCallKind::MathAtan2:
-                case UGLIR::IntrinsicCallKind::MathCeil:
-                case UGLIR::IntrinsicCallKind::MathClamp:
-                case UGLIR::IntrinsicCallKind::MathCos:
-                case UGLIR::IntrinsicCallKind::MathCross:
-                case UGLIR::IntrinsicCallKind::MathDdx:
-                case UGLIR::IntrinsicCallKind::MathDdy:
-                case UGLIR::IntrinsicCallKind::MathDistance:
-                case UGLIR::IntrinsicCallKind::MathDot:
-                case UGLIR::IntrinsicCallKind::MathExp:
-                case UGLIR::IntrinsicCallKind::MathExp2:
-                case UGLIR::IntrinsicCallKind::MathFloor:
-                case UGLIR::IntrinsicCallKind::MathFrac:
-                case UGLIR::IntrinsicCallKind::MathFmod:
-                case UGLIR::IntrinsicCallKind::MathFirstBitHigh:
-                case UGLIR::IntrinsicCallKind::MathFirstBitLow:
-                case UGLIR::IntrinsicCallKind::MathLength:
-                case UGLIR::IntrinsicCallKind::MathLerp:
-                case UGLIR::IntrinsicCallKind::MathLog:
-                case UGLIR::IntrinsicCallKind::MathLog2:
-                case UGLIR::IntrinsicCallKind::MathModf:
-                case UGLIR::IntrinsicCallKind::MathMul:
-                case UGLIR::IntrinsicCallKind::MathNormalize:
-                case UGLIR::IntrinsicCallKind::MathPow:
-                case UGLIR::IntrinsicCallKind::MathReflect:
-                case UGLIR::IntrinsicCallKind::MathRound:
-                case UGLIR::IntrinsicCallKind::MathRsqrt:
-                case UGLIR::IntrinsicCallKind::MathSaturate:
-                case UGLIR::IntrinsicCallKind::MathSign:
-                case UGLIR::IntrinsicCallKind::MathSin:
-                case UGLIR::IntrinsicCallKind::MathSincos:
-                case UGLIR::IntrinsicCallKind::MathSqrt:
-                case UGLIR::IntrinsicCallKind::MathStep:
-                case UGLIR::IntrinsicCallKind::MathSmoothstep:
-                case UGLIR::IntrinsicCallKind::MathTan:
-                case UGLIR::IntrinsicCallKind::MathTranspose:
-                    result = emitMathIntrinsicCall(context, expression);
-                    return true;
-                }
-                return false;
             }
 
             /** Emits a user-function call after intrinsic dispatch; emits the function-call instruction and any pointer-argument copy-backs. Returns true when the value was stored in result. */
             bool emitFunctionCall(SPIRVFunctionContext &context, const UGLIR::Expression &expression, SPIRVValue &result)
             {
-                if (mFunctionsByName.find(expression.name) == mFunctionsByName.end() &&
-                    (isOperatorHelperCallName(expression.name) ||
-                     expression.name == "+" || expression.name == "-" || expression.name == "*" || expression.name == "/"))
-                {
-                    result = emitOperatorFunctionCall(context, expression);
-                    return true;
-                }
                 const auto iter = mFunctionsByName.find(expression.name);
                 if (iter == mFunctionsByName.end())
                 {
@@ -5998,7 +5076,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 {
                     return result;
                 }
-                if (emitMathCall(context, expression, result))
+                if (emitMathIntrinsicCall(context, expression, result))
                 {
                     return result;
                 }
@@ -6009,27 +5087,34 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 return {};
             }
 
-            /** Returns true when a lowered call name represents an overloaded operator helper. */
-            bool isOperatorHelperCallName(const std::string &name) const
-            {
-                return name.rfind("operator", 0) == 0 || name.find("operator") != std::string::npos;
-            }
-
             /** Emits a memory or control barrier for UGL barrier builtins. */
             void emitBarrierCall(SPIRVFunctionContext &context, const UGLIR::Expression &expression)
             {
                 const bool hasGroupSync = expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::GroupMemoryBarrierWithGroupSync ||
                                           expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::DeviceMemoryBarrierWithGroupSync ||
                                           expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::AllMemoryBarrierWithGroupSync;
+                const bool isAllMemory = expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::AllMemoryBarrier ||
+                                         expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::AllMemoryBarrierWithGroupSync;
                 const bool deviceScope = expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::DeviceMemoryBarrier ||
                                          expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::DeviceMemoryBarrierWithGroupSync ||
-                                         expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::AllMemoryBarrier ||
-                                         expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::AllMemoryBarrierWithGroupSync;
+                                         isAllMemory;
                 const uint32_t executionScope = getUIntConstant(static_cast<uint32_t>(spv::ScopeWorkgroup));
                 const uint32_t memoryScope = getUIntConstant(static_cast<uint32_t>(deviceScope ? spv::ScopeDevice : spv::ScopeWorkgroup));
-                const uint32_t semantics = getUIntConstant(static_cast<uint32_t>(spv::MemorySemanticsAcquireReleaseMask) |
-                                                           static_cast<uint32_t>(deviceScope ? spv::MemorySemanticsUniformMemoryMask
-                                                                                             : spv::MemorySemanticsWorkgroupMemoryMask));
+                uint32_t semanticsBits = static_cast<uint32_t>(spv::MemorySemanticsAcquireReleaseMask);
+                if (deviceScope)
+                {
+                    semanticsBits |= static_cast<uint32_t>(spv::MemorySemanticsUniformMemoryMask) |
+                                     static_cast<uint32_t>(spv::MemorySemanticsImageMemoryMask);
+                    if (isAllMemory)
+                    {
+                        semanticsBits |= static_cast<uint32_t>(spv::MemorySemanticsWorkgroupMemoryMask);
+                    }
+                }
+                else
+                {
+                    semanticsBits |= static_cast<uint32_t>(spv::MemorySemanticsWorkgroupMemoryMask);
+                }
+                const uint32_t semantics = getUIntConstant(semanticsBits);
                 if (hasGroupSync)
                 {
                     context.body.appendInstruction(spv::OpControlBarrier, {executionScope, memoryScope, semantics});
@@ -6056,83 +5141,174 @@ namespace UGLC::CodeGen::SPIRVEmitter
                        intrinsicCallKind == UGLIR::IntrinsicCallKind::QuadReadAcrossDiagonal;
             }
 
+            /** Emits the subgroup WaveMatch loop across active lanes and returns a uvec4 lane mask. */
+            SPIRVValue emitWaveMatchCall(SPIRVFunctionContext &context, const UGLIR::Expression &expression, uint32_t subgroupScope)
+            {
+                if (expression.operands.empty())
+                {
+                    addDiagnostic(expression.sourceLocation, "WaveMatch requires a value operand.");
+                    return {};
+                }
+                mCapabilityTracker.require(spv::CapabilityGroupNonUniformBallot);
+                mCapabilityTracker.require(spv::CapabilityGroupNonUniformShuffle);
+                const SPIRVValue value = emitRValue(context, expression.operands.front());
+                const uint32_t valueTypeId = getTypeId(value.typeName, expression.sourceLocation);
+                const std::string ballotType = spvVectorTypeKey(UGLIR::ScalarKind::UInt, 4u);
+                const uint32_t ballotTypeId = getTypeId(ballotType, expression.sourceLocation);
+                const uint32_t boolTypeId = getBoolTypeId();
+                const uint32_t bvec4TypeId = getTypeId(spvVectorTypeKey(UGLIR::ScalarKind::Bool, 4u), expression.sourceLocation);
+                const uint32_t uintTypeId = getUIntTypeId();
+
+                const uint32_t laneIndexId = emitResult(context, spv::OpLoad, uintTypeId, {getSubgroupBuiltinVariableId(false)});
+                const uint32_t laneCountId = emitResult(context, spv::OpLoad, uintTypeId, {getSubgroupBuiltinVariableId(true)});
+                const uint32_t zeroMaskId = getDefaultValueId(ballotType, expression.sourceLocation);
+                const uint32_t preHeaderLabel = context.currentBlockId;
+                const uint32_t headerLabel = allocateId();
+                const uint32_t bodyLabel = allocateId();
+                const uint32_t continueLabel = allocateId();
+                const uint32_t mergeLabel = allocateId();
+                const uint32_t lanePhiId = allocateId();
+                const uint32_t resultPhiId = allocateId();
+                const uint32_t nextLaneId = allocateId();
+                const uint32_t nextResultId = allocateId();
+
+                branchTo(context, headerLabel);
+                beginBlock(context, headerLabel);
+                context.body.appendInstruction(spv::OpPhi, {uintTypeId, lanePhiId, getUIntConstant(0u), preHeaderLabel, nextLaneId, continueLabel});
+                context.body.appendInstruction(spv::OpPhi, {ballotTypeId, resultPhiId, zeroMaskId, preHeaderLabel, nextResultId, continueLabel});
+                const uint32_t condId = emitResult(context, spv::OpULessThan, boolTypeId, {lanePhiId, laneCountId});
+                context.body.appendInstruction(spv::OpLoopMerge, {mergeLabel, continueLabel, static_cast<uint32_t>(spv::LoopControlMaskNone)});
+                context.body.appendInstruction(spv::OpBranchConditional, {condId, bodyLabel, mergeLabel});
+                context.blockTerminated = true;
+
+                beginBlock(context, bodyLabel);
+                const uint32_t sourceValId = emitResult(context, spv::OpGroupNonUniformShuffle, valueTypeId, {subgroupScope, value.id, lanePhiId});
+                const uint32_t eqComponentCount = valueTypeVectorWidth(value.typeName);
+                const spv::Op equalOp = isBooleanScalarOrVectorValue(value.typeName)
+                                            ? spv::OpLogicalEqual
+                                            : (isFloatLikeScalarOrVectorValue(value.typeName) ? spv::OpFOrdEqual : spv::OpIEqual);
+                uint32_t equalScalarId = 0u;
+                if (eqComponentCount > 1u)
+                {
+                    const uint32_t vecEqId = emitResult(context, equalOp, getTypeId(spvVectorTypeKey(UGLIR::ScalarKind::Bool, eqComponentCount), expression.sourceLocation), {value.id, sourceValId});
+                    equalScalarId = emitResult(context, spv::OpAll, boolTypeId, {vecEqId});
+                }
+                else
+                {
+                    equalScalarId = emitResult(context, equalOp, boolTypeId, {value.id, sourceValId});
+                }
+                const uint32_t candidateMaskId = emitResult(context, spv::OpGroupNonUniformBallot, ballotTypeId, {subgroupScope, equalScalarId});
+                const uint32_t isMyLaneId = emitResult(context, spv::OpIEqual, boolTypeId, {lanePhiId, laneIndexId});
+                const uint32_t isMyLaneVecId = emitResult(context, spv::OpCompositeConstruct, bvec4TypeId, {isMyLaneId, isMyLaneId, isMyLaneId, isMyLaneId});
+                context.body.appendInstruction(spv::OpSelect, {ballotTypeId, nextResultId, isMyLaneVecId, candidateMaskId, resultPhiId});
+                branchTo(context, continueLabel);
+
+                beginBlock(context, continueLabel);
+                context.body.appendInstruction(spv::OpIAdd, {uintTypeId, nextLaneId, lanePhiId, getUIntConstant(1u)});
+                branchTo(context, headerLabel);
+
+                beginBlock(context, mergeLabel);
+                return makeValue(resultPhiId, ballotType, expression.sourceLocation);
+            }
+
             /** Emits UGL wave/subgroup builtins using Vulkan subgroup SPIR-V instructions. */
             SPIRVValue emitWaveIntrinsicCall(SPIRVFunctionContext &context, const UGLIR::Expression &expression)
             {
                 const uint32_t subgroupScope = getUIntConstant(static_cast<uint32_t>(spv::ScopeSubgroup));
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::WaveGetLaneIndex)
+                const UGLIR::IntrinsicCallKind kind = expression.intrinsicCallKind;
+                if (kind == UGLIR::IntrinsicCallKind::WaveGetLaneIndex || kind == UGLIR::IntrinsicCallKind::WaveGetLaneCount)
                 {
-                    const uint32_t resultId = allocateId();
-                    context.body.appendInstruction(spv::OpLoad, {
-                        getUIntTypeId(),
-                        resultId,
-                        getSubgroupLocalInvocationIdVariableId(expression.sourceLocation),
-                    });
-                    return makeValue(resultId, "u32", expression.sourceLocation);
+                    const uint32_t builtinVarId = getSubgroupBuiltinVariableId(kind == UGLIR::IntrinsicCallKind::WaveGetLaneCount);
+                    return makeValue(emitResult(context, spv::OpLoad, getUIntTypeId(), {builtinVarId}), "u32", expression.sourceLocation);
                 }
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::WaveGetLaneCount)
+                if (kind == UGLIR::IntrinsicCallKind::WaveMatch)
                 {
-                    const uint32_t resultId = allocateId();
-                    context.body.appendInstruction(spv::OpLoad, {
-                        getUIntTypeId(),
-                        resultId,
-                        getSubgroupSizeVariableId(expression.sourceLocation),
-                    });
-                    return makeValue(resultId, "u32", expression.sourceLocation);
+                    return emitWaveMatchCall(context, expression, subgroupScope);
                 }
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::WaveActiveCountBits ||
-                    expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::WavePrefixCountBits)
+                if (kind == UGLIR::IntrinsicCallKind::WaveActiveCountBits || kind == UGLIR::IntrinsicCallKind::WavePrefixCountBits)
                 {
                     if (expression.operands.empty())
                     {
                         addDiagnostic(expression.sourceLocation, "wave count intrinsic requires a predicate operand.");
                         return {};
                     }
-                    mCapabilityTracker.ensureGroupNonUniformBallotCapability();
-                    const SPIRVValue predicate = emitRValue(context, expression.operands.front());
-                    const uint32_t ballotId = allocateId();
-                    context.body.appendInstruction(spv::OpGroupNonUniformBallot, {
-                        getTypeId(spvVectorTypeKey(UGLIR::ScalarKind::UInt, 4u), expression.sourceLocation),
-                        ballotId,
-                        subgroupScope,
-                        predicate.id,
-                    });
-                    const uint32_t resultId = allocateId();
-                    const spv::GroupOperation operation = expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::WavePrefixCountBits
-                                                              ? spv::GroupOperationExclusiveScan
-                                                              : spv::GroupOperationReduce;
-                    context.body.appendInstruction(spv::OpGroupNonUniformBallotBitCount, {
-                        getUIntTypeId(),
-                        resultId,
-                        subgroupScope,
-                        static_cast<uint32_t>(operation),
-                        ballotId,
-                    });
-                    return makeValue(resultId, "u32", expression.sourceLocation);
+                    mCapabilityTracker.require(spv::CapabilityGroupNonUniformBallot);
+                    const SPIRVValue predicate = adaptValueToType(context, emitRValue(context, expression.operands.front()), boolTypeKey(), expression.operands.front().sourceLocation);
+                    const uint32_t ballotId = emitResult(context, spv::OpGroupNonUniformBallot, getTypeId(spvVectorTypeKey(UGLIR::ScalarKind::UInt, 4u), expression.sourceLocation), {subgroupScope, predicate.id});
+                    const spv::GroupOperation operation = kind == UGLIR::IntrinsicCallKind::WavePrefixCountBits ? spv::GroupOperationExclusiveScan : spv::GroupOperationReduce;
+                    return makeValue(emitResult(context, spv::OpGroupNonUniformBallotBitCount, getUIntTypeId(), {subgroupScope, static_cast<uint32_t>(operation), ballotId}), "u32", expression.sourceLocation);
                 }
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::WaveReadLaneAt)
+                if (kind == UGLIR::IntrinsicCallKind::WaveActiveBallot)
                 {
-                    if (expression.operands.size() < 2u)
+                    if (expression.operands.empty())
                     {
-                        addDiagnostic(expression.sourceLocation, "WaveReadLaneAt requires value and lane operands.");
+                        addDiagnostic(expression.sourceLocation, "WaveActiveBallot requires a predicate operand.");
                         return {};
                     }
-                    mCapabilityTracker.ensureGroupNonUniformShuffleCapability();
-                    const SPIRVValue value = emitRValue(context, expression.operands[0]);
-                    const SPIRVValue lane = emitRValue(context, expression.operands[1]);
-                    const std::string resultType = valueTypeKeyForName(expression.type.empty() ? value.typeName : expression.type);
-                    const uint32_t resultId = allocateId();
-                    context.body.appendInstruction(spv::OpGroupNonUniformShuffle, {
-                        getTypeId(resultType, expression.sourceLocation),
-                        resultId,
-                        subgroupScope,
-                        value.id,
-                        lane.id,
-                    });
-                    return makeValue(resultId, resultType, expression.sourceLocation);
+                    mCapabilityTracker.require(spv::CapabilityGroupNonUniformBallot);
+                    const SPIRVValue predicate = adaptValueToType(context, emitRValue(context, expression.operands.front()), boolTypeKey(), expression.operands.front().sourceLocation);
+                    const std::string ballotType = spvVectorTypeKey(UGLIR::ScalarKind::UInt, 4u);
+                    return makeValue(emitResult(context, spv::OpGroupNonUniformBallot, getTypeId(ballotType, expression.sourceLocation), {subgroupScope, predicate.id}), ballotType, expression.sourceLocation);
                 }
-                addDiagnostic(expression.sourceLocation, "unsupported wave or quad intrinsic \"" + expression.name + "\" for direct SPIR-V emission.");
-                return {};
+                if (kind == UGLIR::IntrinsicCallKind::WaveReadLaneAt || kind == UGLIR::IntrinsicCallKind::QuadReadLaneAt)
+                {
+                    const bool isQuad = kind == UGLIR::IntrinsicCallKind::QuadReadLaneAt;
+                    if (expression.operands.size() < 2u)
+                    {
+                        addDiagnostic(expression.sourceLocation, std::string(isQuad ? "QuadReadLaneAt" : "WaveReadLaneAt") + " requires value and lane operands.");
+                        return {};
+                    }
+                    if (isQuad)
+                    {
+                        mCapabilityTracker.require(spv::CapabilityGroupNonUniformQuad);
+                    }
+                    else
+                    {
+                        mCapabilityTracker.require(spv::CapabilityGroupNonUniformShuffle);
+                    }
+                    const SPIRVValue value = emitRValue(context, expression.operands[0]);
+                    const SPIRVValue lane = adaptValueToType(context, emitRValue(context, expression.operands[1]), "u32", expression.operands[1].sourceLocation);
+                    const std::string resultType = valueTypeKeyForName(expression.type.empty() ? value.typeName : expression.type);
+                    const SPIRVValue adaptedValue = adaptValueToType(context, value, resultType, expression.operands[0].sourceLocation);
+                    const spv::Op opcode = isQuad ? spv::OpGroupNonUniformQuadBroadcast : spv::OpGroupNonUniformShuffle;
+                    return makeValue(emitResult(context, opcode, getTypeId(resultType, expression.sourceLocation), {subgroupScope, adaptedValue.id, lane.id}), resultType, expression.sourceLocation);
+                }
+                if (kind == UGLIR::IntrinsicCallKind::WaveReadLaneFirst || kind == UGLIR::IntrinsicCallKind::WavePrefixSum)
+                {
+                    if (expression.operands.empty())
+                    {
+                        addDiagnostic(expression.sourceLocation, std::string(kind == UGLIR::IntrinsicCallKind::WavePrefixSum ? "WavePrefixSum" : "WaveReadLaneFirst") + " requires a value operand.");
+                        return {};
+                    }
+                    const SPIRVValue value = emitRValue(context, expression.operands.front());
+                    const std::string resultType = valueTypeKeyForName(expression.type.empty() ? value.typeName : expression.type);
+                    const uint32_t resultTypeId = getTypeId(resultType, expression.sourceLocation);
+                    if (kind == UGLIR::IntrinsicCallKind::WaveReadLaneFirst)
+                    {
+                        mCapabilityTracker.require(spv::CapabilityGroupNonUniformBallot);
+                        return makeValue(emitResult(context, spv::OpGroupNonUniformBroadcastFirst, resultTypeId, {subgroupScope, value.id}), resultType, expression.sourceLocation);
+                    }
+                    mCapabilityTracker.require(spv::CapabilityGroupNonUniformArithmetic);
+                    const SPIRVValue adaptedValue = adaptValueToType(context, value, resultType, expression.operands.front().sourceLocation);
+                    const spv::Op opCode = isFloatLikeScalarOrVectorValue(resultType) ? spv::OpGroupNonUniformFAdd : spv::OpGroupNonUniformIAdd;
+                    return makeValue(emitResult(context, opCode, resultTypeId, {subgroupScope, static_cast<uint32_t>(spv::GroupOperationExclusiveScan), adaptedValue.id}), resultType, expression.sourceLocation);
+                }
+                if (kind == UGLIR::IntrinsicCallKind::QuadReadAcrossX ||
+                    kind == UGLIR::IntrinsicCallKind::QuadReadAcrossY ||
+                    kind == UGLIR::IntrinsicCallKind::QuadReadAcrossDiagonal)
+                {
+                    if (expression.operands.empty())
+                    {
+                        addDiagnostic(expression.sourceLocation, "QuadReadAcross intrinsic requires a value operand.");
+                        return {};
+                    }
+                    mCapabilityTracker.require(spv::CapabilityGroupNonUniformQuad);
+                    const SPIRVValue value = emitRValue(context, expression.operands.front());
+                    const std::string resultType = valueTypeKeyForName(expression.type.empty() ? value.typeName : expression.type);
+                    const uint32_t direction = kind == UGLIR::IntrinsicCallKind::QuadReadAcrossX ? 0u : (kind == UGLIR::IntrinsicCallKind::QuadReadAcrossY ? 1u : 2u);
+                    return makeValue(emitResult(context, spv::OpGroupNonUniformQuadSwap, getTypeId(resultType, expression.sourceLocation), {subgroupScope, value.id, getUIntConstant(direction)}), resultType, expression.sourceLocation);
+                }
+                return failValue(expression.sourceLocation, "unsupported wave or quad intrinsic \"" + expression.name + "\" for direct SPIR-V emission.");
             }
 
             /** Emits an integer atomic operation for storage-buffer or workgroup lvalues. */
@@ -6140,30 +5316,28 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (expression.operands.empty())
                 {
-                    addDiagnostic(expression.sourceLocation, "atomic builtin is missing its target operand.");
-                    return {};
+                    return failValue(expression.sourceLocation, "atomic builtin is missing its target operand.");
                 }
                 const SPIRVValue pointer = emitLValue(context, expression.operands.front());
                 if (pointer.id == 0u)
                 {
                     return {};
                 }
-                if (pointer.storageClass != spv::StorageClassStorageBuffer && pointer.storageClass != spv::StorageClassPhysicalStorageBuffer && pointer.storageClass != spv::StorageClassWorkgroup)
+                if (pointer.storageClass != spv::StorageClassStorageBuffer &&
+                    pointer.storageClass != spv::StorageClassPhysicalStorageBuffer &&
+                    pointer.storageClass != spv::StorageClassWorkgroup)
                 {
-                    addDiagnostic(expression.operands.front().sourceLocation, "atomic targets must refer to storage-buffer or GroupShared storage; local values are not atomic storage.");
-                    return {};
+                    return failValue(expression.operands.front().sourceLocation, "atomic targets must refer to storage-buffer or GroupShared storage; local values are not atomic storage.");
                 }
                 const std::string valueTypeName = storageValueTypeName(pointer.typeName);
-                const uint32_t scope = getUIntConstant(static_cast<uint32_t>(pointer.storageClass == spv::StorageClassWorkgroup ? spv::ScopeWorkgroup : spv::ScopeDevice));
-                const uint32_t memorySemanticMask = static_cast<uint32_t>(pointer.storageClass == spv::StorageClassWorkgroup
-                                                                              ? spv::MemorySemanticsWorkgroupMemoryMask
-                                                                              : spv::MemorySemanticsUniformMemoryMask);
+                const uint32_t valueTypeId = getTypeId(valueTypeName, expression.sourceLocation);
+                const bool isWorkgroup = pointer.storageClass == spv::StorageClassWorkgroup;
+                const uint32_t scope = getUIntConstant(static_cast<uint32_t>(isWorkgroup ? spv::ScopeWorkgroup : spv::ScopeDevice));
+                const uint32_t memorySemanticMask = static_cast<uint32_t>(isWorkgroup ? spv::MemorySemanticsWorkgroupMemoryMask : spv::MemorySemanticsUniformMemoryMask);
                 if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::AtomicLoad)
                 {
                     const uint32_t semantics = getUIntConstant(static_cast<uint32_t>(spv::MemorySemanticsAcquireMask) | memorySemanticMask);
-                    const uint32_t resultId = allocateId();
-                    context.body.appendInstruction(spv::OpAtomicLoad, {getTypeId(valueTypeName, expression.sourceLocation), resultId, pointer.id, scope, semantics});
-                    // Preserve acquire ordering when SPIR-V translators lower atomic instructions to relaxed Metal operations.
+                    const uint32_t resultId = emitResult(context, spv::OpAtomicLoad, valueTypeId, {pointer.id, scope, semantics});
                     context.body.appendInstruction(spv::OpMemoryBarrier, {scope, semantics});
                     return makeValue(resultId, valueTypeName, expression.sourceLocation);
                 }
@@ -6171,8 +5345,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 {
                     if (expression.operands.size() < 2u)
                     {
-                        addDiagnostic(expression.sourceLocation, "atomicStore is missing its value operand.");
-                        return {};
+                        return failValue(expression.sourceLocation, "atomicStore is missing its value operand.");
                     }
                     const SPIRVValue value = adaptValueToType(context, emitRValue(context, expression.operands[1]), valueTypeName, expression.operands[1].sourceLocation);
                     const uint32_t semantics = getUIntConstant(static_cast<uint32_t>(spv::MemorySemanticsReleaseMask) | memorySemanticMask);
@@ -6184,8 +5357,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 {
                     if (expression.operands.size() < 4u)
                     {
-                        addDiagnostic(expression.sourceLocation, "atomicCompareExchange requires target, compare, value, and original-value operands.");
-                        return {};
+                        return failValue(expression.sourceLocation, "atomicCompareExchange requires target, compare, value, and original-value operands.");
                     }
                     const SPIRVValue compareValue = adaptValueToType(context, emitRValue(context, expression.operands[1]), valueTypeName, expression.operands[1].sourceLocation);
                     const SPIRVValue desiredValue = adaptValueToType(context, emitRValue(context, expression.operands[2]), valueTypeName, expression.operands[2].sourceLocation);
@@ -6193,30 +5365,18 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     const uint32_t equalSemantics = getUIntConstant(static_cast<uint32_t>(spv::MemorySemanticsAcquireReleaseMask) | memorySemanticMask);
                     const uint32_t unequalSemantics = getUIntConstant(static_cast<uint32_t>(spv::MemorySemanticsAcquireMask) | memorySemanticMask);
                     const uint32_t releaseSemantics = getUIntConstant(static_cast<uint32_t>(spv::MemorySemanticsReleaseMask) | memorySemanticMask);
-                    const uint32_t resultId = allocateId();
                     context.body.appendInstruction(spv::OpMemoryBarrier, {scope, releaseSemantics});
-                    context.body.appendInstruction(spv::OpAtomicCompareExchange, {
-                        getTypeId(valueTypeName, expression.sourceLocation),
-                        resultId,
-                        pointer.id,
-                        scope,
-                        equalSemantics,
-                        unequalSemantics,
-                        desiredValue.id,
-                        compareValue.id,
-                    });
+                    const uint32_t resultId = emitResult(context, spv::OpAtomicCompareExchange, valueTypeId, {pointer.id, scope, equalSemantics, unequalSemantics, desiredValue.id, compareValue.id});
                     context.body.appendInstruction(spv::OpMemoryBarrier, {scope, unequalSemantics});
-                    emitTypedStore(context, originalPointer, makeValue(resultId, valueTypeName, expression.sourceLocation),
-                        expression.operands[3].sourceLocation);
+                    emitTypedStore(context, originalPointer, makeValue(resultId, valueTypeName, expression.sourceLocation), expression.operands[3].sourceLocation);
                     return makeVoidValue();
                 }
                 if (expression.operands.size() < 2u)
                 {
-                    addDiagnostic(expression.sourceLocation, "atomic read-modify-write builtin is missing its value operand.");
-                    return {};
+                    return failValue(expression.sourceLocation, "atomic read-modify-write builtin is missing its value operand.");
                 }
                 const SPIRVValue value = adaptValueToType(context, emitRValue(context, expression.operands[1]), valueTypeName, expression.operands[1].sourceLocation);
-                const uint32_t semantics = getUIntConstant(0u);
+                const bool isSigned = isSignedIntegerScalarValue(valueTypeKeyForName(valueTypeName));
                 spv::Op opcode = spv::OpAtomicIAdd;
                 if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::AtomicAnd)
                 {
@@ -6228,14 +5388,13 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 }
                 else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::AtomicMin)
                 {
-                    opcode = isSignedIntegerScalarValue(valueTypeKeyForName(valueTypeName)) ? spv::OpAtomicSMin : spv::OpAtomicUMin;
+                    opcode = isSigned ? spv::OpAtomicSMin : spv::OpAtomicUMin;
                 }
                 else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::AtomicMax)
                 {
-                    opcode = isSignedIntegerScalarValue(valueTypeKeyForName(valueTypeName)) ? spv::OpAtomicSMax : spv::OpAtomicUMax;
+                    opcode = isSigned ? spv::OpAtomicSMax : spv::OpAtomicUMax;
                 }
-                const uint32_t resultId = allocateId();
-                context.body.appendInstruction(opcode, {getTypeId(valueTypeName, expression.sourceLocation), resultId, pointer.id, scope, semantics, value.id});
+                const uint32_t resultId = emitResult(context, opcode, valueTypeId, {pointer.id, scope, getUIntConstant(0u), value.id});
                 return makeValue(resultId, valueTypeName, expression.sourceLocation);
             }
 
@@ -6244,18 +5403,11 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (expression.operands.empty())
                 {
-                    addDiagnostic(expression.sourceLocation, "bitcast intrinsic \"" + expression.name + "\" requires one operand.");
-                    return {};
+                    return failValue(expression.sourceLocation, "bitcast intrinsic \"" + expression.name + "\" requires one operand.");
                 }
                 const SPIRVValue value = emitRValue(context, expression.operands.front());
                 const std::string resultType = valueTypeKeyForName(expression.type);
-                const uint32_t resultId = allocateId();
-                context.body.appendInstruction(spv::OpBitcast, {
-                    getTypeId(resultType, expression.sourceLocation),
-                    resultId,
-                    value.id,
-                });
-                return makeValue(resultId, resultType, expression.sourceLocation);
+                return makeValue(emitResult(context, spv::OpBitcast, getTypeId(resultType, expression.sourceLocation), {value.id}), resultType, expression.sourceLocation);
             }
 
             /** Emits one GLSL.std.450 extended instruction with the requested result type and operands. */
@@ -6265,36 +5417,13 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                        const std::vector<SPIRVValue> &arguments,
                                        const UGLIR::SourceLocation &location)
             {
-                const uint32_t resultId = allocateId();
-                std::vector<uint32_t> operands{
-                    getTypeId(resultType, location),
-                    resultId,
-                    getGLSLStd450ImportId(),
-                    instruction,
-                };
+                std::vector<uint32_t> operands{getGLSLStd450ImportId(), instruction};
+                operands.reserve(2u + arguments.size());
                 for (const SPIRVValue &argument : arguments)
                 {
                     operands.push_back(argument.id);
                 }
-                context.body.appendInstruction(spv::OpExtInst, operands);
-                return makeValue(resultId, resultType, location);
-            }
-
-            /** Returns the matrix row-array type when a UGLIR struct is a lowered UGL matrix wrapper. */
-            const UGLIR::Type *findMatrixRowArrayType(const std::string &matrixTypeName, uint32_t &fieldIndex) const
-            {
-                const UGLIR::Type *matrixType = findType(matrixTypeName);
-                if (matrixType == nullptr || matrixType->kind != UGLIR::TypeKind::Struct)
-                {
-                    return nullptr;
-                }
-                const UGLIR::TypeField *field = findStructField(matrixTypeName, "m", fieldIndex);
-                if (field == nullptr)
-                {
-                    return nullptr;
-                }
-                const UGLIR::Type *arrayType = findType(field->type);
-                return arrayType != nullptr && arrayType->kind == UGLIR::TypeKind::Array ? arrayType : nullptr;
+                return makeValue(emitResultVec(context, spv::OpExtInst, getTypeId(resultType, location), operands), resultType, location);
             }
 
             /** Returns the native SPIR-V matrix shape for one structured matrix value type. */
@@ -6304,7 +5433,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 {
                     return std::nullopt;
                 }
-                const std::string scalarTypeName = valueTypeKey(makeScalarValueType(valueType.scalarKind));
+                const std::string scalarTypeName = spvScalarTypeKey(valueType.scalarKind);
                 return SPIRVMatrixShape{
                     .scalarTypeName = scalarTypeName,
                     .rowVectorTypeName = spvVectorTypeKey(valueType.scalarKind, valueType.matrixColumns),
@@ -6314,40 +5443,11 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 };
             }
 
-            /** Returns the native SPIR-V matrix shape for a legacy lowered matrix wrapper struct. */
-            std::optional<SPIRVMatrixShape> tryLegacyMatrixWrapperShape(const std::string &matrixTypeName) const
-            {
-                uint32_t rowArrayFieldIndex = 0;
-                const UGLIR::Type *rowArrayType = findMatrixRowArrayType(matrixTypeName, rowArrayFieldIndex);
-                if (rowArrayType == nullptr)
-                {
-                    return std::nullopt;
-                }
-                const std::string rowTypeName = valueTypeKeyForName(rowArrayType->elementType);
-                const uint32_t rowCount = std::max<uint32_t>(1u, rowArrayType->arrayCount);
-                const uint32_t columnCount = valueTypeVectorWidth(rowTypeName);
-                if (rowCount < 2u || columnCount < 2u)
-                {
-                    return std::nullopt;
-                }
-                return SPIRVMatrixShape{
-                    .scalarTypeName = valueTypeScalarKey(rowTypeName),
-                    .rowVectorTypeName = rowTypeName,
-                    .columnVectorTypeName = vectorKeyForScalar(valueTypeScalarKey(rowTypeName), rowCount),
-                    .rowCount = rowCount,
-                    .columnCount = columnCount,
-                };
-            }
-
             /** Returns the native SPIR-V matrix shape for a registered UGLIR type. */
             std::optional<SPIRVMatrixShape> matrixShapeForRegisteredType(const std::string &matrixTypeName) const
             {
                 const std::optional<UGLIR::ValueTypeDescription> valueType = describeTypeName(matrixTypeName);
-                if (valueType.has_value())
-                {
-                    return matrixShapeFromValueType(*valueType);
-                }
-                return tryLegacyMatrixWrapperShape(matrixTypeName);
+                return valueType.has_value() ? matrixShapeFromValueType(*valueType) : std::nullopt;
             }
 
             /** Extracts one row vector from a lowered matrix value. */
@@ -6363,59 +5463,24 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     const std::optional<SPIRVMatrixShape> matrixShape = matrixShapeForRegisteredType(loadedMatrix.typeName);
                     if (!matrixShape.has_value())
                     {
-                        addDiagnostic(location, "matrix row extraction requires matrix shape metadata.");
-                        return {};
+                        return failValue(location, "matrix row extraction requires matrix shape metadata.");
                     }
                     if (rowIndex >= matrixShape->rowCount)
                     {
-                        addDiagnostic(location, "matrix row extraction index is out of range.");
-                        return {};
+                        return failValue(location, "matrix row extraction index is out of range.");
                     }
                     std::vector<uint32_t> rowComponents;
                     rowComponents.reserve(matrixShape->columnCount);
+                    const uint32_t columnTypeId = getTypeId(matrixShape->columnVectorTypeName, location);
+                    const uint32_t scalarTypeId = getTypeId(matrixShape->scalarTypeName, location);
                     for (uint32_t columnIndex = 0; columnIndex < matrixShape->columnCount; ++columnIndex)
                     {
-                        const uint32_t columnId = allocateId();
-                        context.body.appendInstruction(spv::OpCompositeExtract, {
-                            getTypeId(matrixShape->columnVectorTypeName, location),
-                            columnId,
-                            loadedMatrix.id,
-                            columnIndex,
-                        });
-                        const uint32_t componentId = allocateId();
-                        context.body.appendInstruction(spv::OpCompositeExtract, {
-                            getTypeId(matrixShape->scalarTypeName, location),
-                            componentId,
-                            columnId,
-                            rowIndex,
-                        });
-                        rowComponents.push_back(componentId);
+                        const uint32_t columnId = emitResult(context, spv::OpCompositeExtract, columnTypeId, {loadedMatrix.id, columnIndex});
+                        rowComponents.push_back(emitResult(context, spv::OpCompositeExtract, scalarTypeId, {columnId, rowIndex}));
                     }
                     return emitVectorValueFromComponents(context, matrixShape->rowVectorTypeName, rowComponents, location);
                 }
-                uint32_t rowArrayFieldIndex = 0;
-                const UGLIR::Type *rowArrayType = findMatrixRowArrayType(loadedMatrix.typeName, rowArrayFieldIndex);
-                if (rowArrayType == nullptr)
-                {
-                    addDiagnostic(location, "matrix row extraction requires a lowered matrix struct with row storage.");
-                    return {};
-                }
-                const UGLIR::TypeField *rowArrayField = findStructField(loadedMatrix.typeName, "m", rowArrayFieldIndex);
-                const uint32_t rowArrayId = allocateId();
-                context.body.appendInstruction(spv::OpCompositeExtract, {
-                    getTypeId(rowArrayField->type, location),
-                    rowArrayId,
-                    loadedMatrix.id,
-                    rowArrayFieldIndex,
-                });
-                const uint32_t rowId = allocateId();
-                context.body.appendInstruction(spv::OpCompositeExtract, {
-                    getTypeId(rowArrayType->elementType, location),
-                    rowId,
-                    rowArrayId,
-                    rowIndex,
-                });
-                return makeValue(rowId, rowArrayType->elementType, location);
+                return failValue(location, "matrix row extraction requires a native UGLIR matrix type.");
             }
 
             /** Extracts one scalar component from a vector value. */
@@ -6426,14 +5491,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 const SPIRVValue loadedVector = loadIfPointer(context, vectorValue, location);
                 const std::string scalarTypeName = valueTypeScalarKey(loadedVector.typeName);
-                const uint32_t componentId = allocateId();
-                context.body.appendInstruction(spv::OpCompositeExtract, {
-                    getTypeId(scalarTypeName, location),
-                    componentId,
-                    loadedVector.id,
-                    componentIndex,
-                });
-                return makeValue(componentId, scalarTypeName, location);
+                return makeValue(emitResult(context, spv::OpCompositeExtract, getTypeId(scalarTypeName, location), {loadedVector.id, componentIndex}), scalarTypeName, location);
             }
 
             /** Builds a vector value from scalar component ids. */
@@ -6447,11 +5505,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 {
                     return makeValue(componentIds.front(), valueTypeScalarKey(resultTypeName), location);
                 }
-                const uint32_t resultId = allocateId();
-                std::vector<uint32_t> operands{getTypeId(resultTypeName, location), resultId};
-                operands.insert(operands.end(), componentIds.begin(), componentIds.end());
-                context.body.appendInstruction(spv::OpCompositeConstruct, operands);
-                return makeValue(resultId, resultTypeName, location);
+                return makeValue(emitResultVec(context, spv::OpCompositeConstruct, getTypeId(resultTypeName, location), componentIds), resultTypeName, location);
             }
 
             /** Extracts one column vector from a lowered matrix value. */
@@ -6467,41 +5521,16 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     const std::optional<SPIRVMatrixShape> matrixShape = matrixShapeForRegisteredType(loadedMatrix.typeName);
                     if (!matrixShape.has_value())
                     {
-                        addDiagnostic(location, "matrix column extraction requires matrix shape metadata.");
-                        return {};
+                        return failValue(location, "matrix column extraction requires matrix shape metadata.");
                     }
                     if (columnIndex >= matrixShape->columnCount)
                     {
-                        addDiagnostic(location, "matrix column extraction index is out of range.");
-                        return {};
+                        return failValue(location, "matrix column extraction index is out of range.");
                     }
-                    const uint32_t columnId = allocateId();
-                    context.body.appendInstruction(spv::OpCompositeExtract, {
-                        getTypeId(matrixShape->columnVectorTypeName, location),
-                        columnId,
-                        loadedMatrix.id,
-                        columnIndex,
-                    });
-                    return makeValue(columnId, matrixShape->columnVectorTypeName, location);
+                    return makeValue(emitResult(context, spv::OpCompositeExtract, getTypeId(matrixShape->columnVectorTypeName, location), {loadedMatrix.id, columnIndex}),
+                                     matrixShape->columnVectorTypeName, location);
                 }
-                uint32_t rowArrayFieldIndex = 0;
-                const UGLIR::Type *rowArrayType = findMatrixRowArrayType(loadedMatrix.typeName, rowArrayFieldIndex);
-                if (rowArrayType == nullptr)
-                {
-                    addDiagnostic(location, "matrix column extraction requires a lowered matrix struct with row storage.");
-                    return {};
-                }
-                const uint32_t rowCount = std::max<uint32_t>(1u, rowArrayType->arrayCount);
-                const std::string rowTypeName = valueTypeKeyForName(rowArrayType->elementType);
-                const std::string columnTypeName = vectorKeyForScalar(valueTypeScalarKey(rowTypeName), rowCount);
-                std::vector<uint32_t> components;
-                for (uint32_t rowIndex = 0; rowIndex < rowCount; ++rowIndex)
-                {
-                    const SPIRVValue rowValue = emitMatrixRowValue(context, loadedMatrix, rowIndex, location);
-                    const SPIRVValue componentValue = emitVectorComponentValue(context, rowValue, columnIndex, location);
-                    components.push_back(componentValue.id);
-                }
-                return emitVectorValueFromComponents(context, columnTypeName, components, location);
+                return failValue(location, "matrix column extraction requires a native UGLIR matrix type.");
             }
 
             /** Constructs a UGL row-array matrix value from row vectors while preserving the UGLIR matrix type name. */
@@ -6513,45 +5542,30 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 const std::optional<SPIRVMatrixShape> matrixShape = matrixShapeForRegisteredType(matrixTypeName);
                 if (!matrixShape.has_value())
                 {
-                    addDiagnostic(location, "native matrix construction requires a lowered UGL matrix wrapper type.");
-                    return {};
+                    return failValue(location, "native matrix construction requires a lowered UGL matrix wrapper type.");
                 }
                 if (rowValues.size() != matrixShape->rowCount)
                 {
-                    addDiagnostic(location, "native matrix construction received the wrong row count.");
-                    return {};
+                    return failValue(location, "native matrix construction received the wrong row count.");
                 }
-                const UGLIR::Type *directMatrixType = findType(matrixTypeName);
-                if (directMatrixType != nullptr && directMatrixType->kind == UGLIR::TypeKind::Matrix)
-                {
-                    std::vector<uint32_t> operands{getTypeId(matrixTypeName, location), allocateId()};
-                    std::vector<SPIRVValue> adaptedRows;
-                    adaptedRows.reserve(matrixShape->rowCount);
-                    for (uint32_t rowIndex = 0; rowIndex < matrixShape->rowCount; ++rowIndex)
-                    {
-                        adaptedRows.push_back(adaptValueToType(context, rowValues[rowIndex], matrixShape->rowVectorTypeName, location));
-                    }
-                    for (uint32_t columnIndex = 0; columnIndex < matrixShape->columnCount; ++columnIndex)
-                    {
-                        std::vector<uint32_t> columnComponents;
-                        columnComponents.reserve(matrixShape->rowCount);
-                        for (uint32_t rowIndex = 0; rowIndex < matrixShape->rowCount; ++rowIndex)
-                        {
-                            columnComponents.push_back(emitVectorComponentValue(context, adaptedRows[rowIndex], columnIndex, location).id);
-                        }
-                        operands.push_back(emitVectorValueFromComponents(context, matrixShape->columnVectorTypeName, columnComponents, location).id);
-                    }
-                    context.body.appendInstruction(spv::OpCompositeConstruct, operands);
-                    return makeValue(operands[1], matrixTypeName, location);
-                }
-                std::vector<uint32_t> operands{getTypeId(matrixTypeName, location), allocateId()};
+                std::vector<SPIRVValue> adaptedRows;
+                adaptedRows.reserve(matrixShape->rowCount);
                 for (uint32_t rowIndex = 0; rowIndex < matrixShape->rowCount; ++rowIndex)
                 {
-                    const SPIRVValue rowValue = adaptValueToType(context, rowValues[rowIndex], matrixShape->rowVectorTypeName, location);
-                    operands.push_back(rowValue.id);
+                    adaptedRows.push_back(adaptValueToType(context, rowValues[rowIndex], matrixShape->rowVectorTypeName, location));
                 }
-                context.body.appendInstruction(spv::OpCompositeConstruct, operands);
-                return makeValue(operands[1], matrixTypeName, location);
+                std::vector<uint32_t> elementIds;
+                for (uint32_t columnIndex = 0; columnIndex < matrixShape->columnCount; ++columnIndex)
+                {
+                    std::vector<uint32_t> columnComponents;
+                    columnComponents.reserve(matrixShape->rowCount);
+                    for (uint32_t rowIndex = 0; rowIndex < matrixShape->rowCount; ++rowIndex)
+                    {
+                        columnComponents.push_back(emitVectorComponentValue(context, adaptedRows[rowIndex], columnIndex, location).id);
+                    }
+                    elementIds.push_back(emitVectorValueFromComponents(context, matrixShape->columnVectorTypeName, columnComponents, location).id);
+                }
+                return makeValue(emitResultVec(context, spv::OpCompositeConstruct, getTypeId(matrixTypeName, location), elementIds), matrixTypeName, location);
             }
 
             /** Emits a SPIR-V dot product and returns its scalar value. */
@@ -6561,80 +5575,38 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                     const UGLIR::SourceLocation &location)
             {
                 const std::string scalarTypeName = valueTypeScalarKey(lhs.typeName);
-                const uint32_t dotId = allocateId();
-                context.body.appendInstruction(spv::OpDot, {
-                    getTypeId(scalarTypeName, location),
-                    dotId,
-                    lhs.id,
-                    rhs.id,
-                });
-                return makeValue(dotId, scalarTypeName, location);
+                return makeValue(emitResult(context, spv::OpDot, getTypeId(scalarTypeName, location), {lhs.id, rhs.id}), scalarTypeName, location);
             }
 
-            /** Emits a UGL matrix-vector multiply by dotting the input with each native matrix column. */
-            SPIRVValue emitMatrixVectorMulCall(SPIRVFunctionContext &context, const UGLIR::Expression &expression)
+            /** Emits matrix*vector or square vector*matrix multiplication using explicit column/row dot products. */
+            SPIRVValue emitMatrixVectorMul(SPIRVFunctionContext &context, const UGLIR::Expression &expression, bool vectorOnLeft)
             {
-                if (expression.operands.size() < 2u)
-                {
-                    addDiagnostic(expression.sourceLocation, "mul requires matrix and vector operands.");
-                    return {};
-                }
-                const SPIRVValue matrixValue = emitExpression(context, expression.operands[0]);
-                SPIRVValue vectorValue = emitRValue(context, expression.operands[1]);
+                const UGLIR::Expression &matrixExpr = expression.operands[vectorOnLeft ? 1u : 0u];
+                const UGLIR::Expression &vectorExpr = expression.operands[vectorOnLeft ? 0u : 1u];
+                SPIRVValue vectorValue = emitRValue(context, vectorExpr);
+                const SPIRVValue matrixValue = emitExpression(context, matrixExpr);
                 const std::optional<SPIRVMatrixShape> matrixShape = matrixShapeForRegisteredType(matrixValue.typeName);
                 if (!matrixShape.has_value())
                 {
                     return {};
                 }
-                const std::string resultType = hasScalarOrVectorValueType(expression.type)
-                                                   ? valueTypeKeyForName(expression.type)
-                                                   : vectorKeyForScalar(matrixShape->scalarTypeName, matrixShape->columnCount);
-                vectorValue = adaptValueToType(context,
-                                               vectorValue,
-                                               matrixShape->columnVectorTypeName,
-                                               expression.operands[1].sourceLocation);
-                std::vector<uint32_t> resultComponents;
-                for (uint32_t columnIndex = 0; columnIndex < matrixShape->columnCount; ++columnIndex)
+                if (vectorOnLeft && matrixShape->rowCount != matrixShape->columnCount)
                 {
-                    const SPIRVValue columnValue = emitMatrixColumnValue(context, matrixValue, columnIndex, expression.sourceLocation);
-                    resultComponents.push_back(emitDotValue(context, vectorValue, columnValue, expression.sourceLocation).id);
-                }
-                return emitVectorValueFromComponents(context, resultType, resultComponents, expression.sourceLocation);
-            }
-
-            /** Emits the square UGL vector-matrix overload with explicit row-dot semantics. */
-            SPIRVValue emitVectorMatrixMulCall(SPIRVFunctionContext &context, const UGLIR::Expression &expression)
-            {
-                if (expression.operands.size() < 2u)
-                {
-                    addDiagnostic(expression.sourceLocation, "mul requires vector and matrix operands.");
-                    return {};
-                }
-                SPIRVValue vectorValue = emitRValue(context, expression.operands[0]);
-                const SPIRVValue matrixValue = emitExpression(context, expression.operands[1]);
-                const std::optional<SPIRVMatrixShape> matrixShape = matrixShapeForRegisteredType(matrixValue.typeName);
-                if (!matrixShape.has_value())
-                {
-                    return {};
-                }
-                if (matrixShape->rowCount != matrixShape->columnCount)
-                {
-                    addDiagnostic(expression.sourceLocation,
-                                  "non-square vector-matrix multiplication is unsupported by the cross-backend shader ABI.");
-                    return {};
+                    return failValue(expression.sourceLocation, "non-square vector-matrix multiplication is unsupported by the cross-backend shader ABI.");
                 }
                 const std::string resultType = hasScalarOrVectorValueType(expression.type)
                                                    ? valueTypeKeyForName(expression.type)
                                                    : vectorKeyForScalar(matrixShape->scalarTypeName, matrixShape->columnCount);
-                vectorValue = adaptValueToType(context,
-                                               vectorValue,
-                                               matrixShape->columnVectorTypeName,
-                                               expression.operands[0].sourceLocation);
+                vectorValue = adaptValueToType(context, vectorValue, matrixShape->columnVectorTypeName, vectorExpr.sourceLocation);
+                const uint32_t laneCount = vectorOnLeft ? matrixShape->rowCount : matrixShape->columnCount;
                 std::vector<uint32_t> resultComponents;
-                for (uint32_t rowIndex = 0; rowIndex < matrixShape->rowCount; ++rowIndex)
+                resultComponents.reserve(laneCount);
+                for (uint32_t index = 0; index < laneCount; ++index)
                 {
-                    const SPIRVValue rowValue = emitMatrixRowValue(context, matrixValue, rowIndex, expression.sourceLocation);
-                    resultComponents.push_back(emitDotValue(context, vectorValue, rowValue, expression.sourceLocation).id);
+                    const SPIRVValue slice = vectorOnLeft
+                                                 ? emitMatrixRowValue(context, matrixValue, index, expression.sourceLocation)
+                                                 : emitMatrixColumnValue(context, matrixValue, index, expression.sourceLocation);
+                    resultComponents.push_back(emitDotValue(context, vectorValue, slice, expression.sourceLocation).id);
                 }
                 return emitVectorValueFromComponents(context, resultType, resultComponents, expression.sourceLocation);
             }
@@ -6642,11 +5614,6 @@ namespace UGLC::CodeGen::SPIRVEmitter
             /** Emits a square UGL matrix-matrix multiply as right-hand rows dotted with left-hand columns. */
             SPIRVValue emitMatrixMatrixMulCall(SPIRVFunctionContext &context, const UGLIR::Expression &expression)
             {
-                if (expression.operands.size() < 2u)
-                {
-                    addDiagnostic(expression.sourceLocation, "mul requires two matrix operands.");
-                    return {};
-                }
                 const SPIRVValue lhsMatrix = emitExpression(context, expression.operands[0]);
                 const SPIRVValue rhsMatrix = emitExpression(context, expression.operands[1]);
                 const std::optional<SPIRVMatrixShape> lhsMatrixShape = matrixShapeForRegisteredType(lhsMatrix.typeName);
@@ -6655,53 +5622,28 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 {
                     return {};
                 }
-                const std::string lhsRowTypeName = lhsMatrixShape->rowVectorTypeName;
                 const std::string resultRowTypeName = vectorKeyForScalar(lhsMatrixShape->scalarTypeName, rhsMatrixShape->columnCount);
-                const uint32_t lhsRowCount = lhsMatrixShape->rowCount;
-                const uint32_t rhsColumnCount = rhsMatrixShape->columnCount;
-
                 std::vector<uint32_t> resultRowIds;
                 std::vector<SPIRVValue> resultRows;
-                for (uint32_t rowIndex = 0; rowIndex < lhsRowCount; ++rowIndex)
+                for (uint32_t rowIndex = 0; rowIndex < lhsMatrixShape->rowCount; ++rowIndex)
                 {
                     const SPIRVValue rhsRow = emitMatrixRowValue(context, rhsMatrix, rowIndex, expression.sourceLocation);
                     std::vector<uint32_t> rowComponents;
-                    for (uint32_t columnIndex = 0; columnIndex < rhsColumnCount; ++columnIndex)
+                    for (uint32_t columnIndex = 0; columnIndex < rhsMatrixShape->columnCount; ++columnIndex)
                     {
-                        const SPIRVValue lhsColumn = emitMatrixColumnValue(context, lhsMatrix, columnIndex, expression.sourceLocation);
-                        const SPIRVValue adaptedLhsColumn = adaptValueToType(context, lhsColumn, lhsRowTypeName, expression.sourceLocation);
-                        rowComponents.push_back(emitDotValue(context, rhsRow, adaptedLhsColumn, expression.sourceLocation).id);
+                        const SPIRVValue lhsColumn = adaptValueToType(context, emitMatrixColumnValue(context, lhsMatrix, columnIndex, expression.sourceLocation),
+                                                                      lhsMatrixShape->rowVectorTypeName, expression.sourceLocation);
+                        rowComponents.push_back(emitDotValue(context, rhsRow, lhsColumn, expression.sourceLocation).id);
                     }
-                    SPIRVValue rowValue = emitVectorValueFromComponents(context, resultRowTypeName, rowComponents, expression.sourceLocation);
+                    const SPIRVValue rowValue = emitVectorValueFromComponents(context, resultRowTypeName, rowComponents, expression.sourceLocation);
                     resultRowIds.push_back(rowValue.id);
-                        resultRows.push_back(rowValue);
+                    resultRows.push_back(rowValue);
                 }
-
                 if (matrixShapeForRegisteredType(expression.type).has_value())
                 {
                     return emitMatrixValueFromRows(context, expression.type, resultRows, expression.sourceLocation);
                 }
-
-                uint32_t resultRowArrayFieldIndex = 0;
-                const UGLIR::Type *resultRowArrayType = findMatrixRowArrayType(expression.type, resultRowArrayFieldIndex);
-                if (resultRowArrayType == nullptr)
-                {
-                    addDiagnostic(expression.sourceLocation, "matrix-matrix mul requires a lowered matrix result type.");
-                    return {};
-                }
-
-                const uint32_t rowArrayId = allocateId();
-                std::vector<uint32_t> rowArrayOperands{getTypeId(resultRowArrayType->name, expression.sourceLocation), rowArrayId};
-                rowArrayOperands.insert(rowArrayOperands.end(), resultRowIds.begin(), resultRowIds.end());
-                context.body.appendInstruction(spv::OpCompositeConstruct, rowArrayOperands);
-
-                const uint32_t resultId = allocateId();
-                context.body.appendInstruction(spv::OpCompositeConstruct, {
-                    getTypeId(expression.type, expression.sourceLocation),
-                    resultId,
-                    rowArrayId,
-                });
-                return makeValue(resultId, expression.type, expression.sourceLocation);
+                return failValue(expression.sourceLocation, "matrix-matrix mul requires a native UGLIR matrix result type.");
             }
 
             /** Dispatches UGL matrix/vector `mul` overloads to explicit row-array SPIR-V code paths. */
@@ -6709,8 +5651,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (expression.operands.size() < 2u)
                 {
-                    addDiagnostic(expression.sourceLocation, "mul requires two operands.");
-                    return {};
+                    return failValue(expression.sourceLocation, "mul requires two operands.");
                 }
                 const bool lhsIsMatrix = matrixShapeForRegisteredType(expression.operands[0].type).has_value();
                 const bool rhsIsMatrix = matrixShapeForRegisteredType(expression.operands[1].type).has_value();
@@ -6718,16 +5659,11 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 {
                     return emitMatrixMatrixMulCall(context, expression);
                 }
-                if (lhsIsMatrix)
+                if (lhsIsMatrix || rhsIsMatrix)
                 {
-                    return emitMatrixVectorMulCall(context, expression);
+                    return emitMatrixVectorMul(context, expression, !lhsIsMatrix);
                 }
-                if (rhsIsMatrix)
-                {
-                    return emitVectorMatrixMulCall(context, expression);
-                }
-                addDiagnostic(expression.sourceLocation, "mul requires at least one matrix operand for direct SPIR-V matrix lowering.");
-                return {};
+                return failValue(expression.sourceLocation, "mul requires at least one matrix operand for direct SPIR-V matrix lowering.");
             }
 
             /** Emits a dot-product intrinsic for scalar/vector floating-point inputs. */
@@ -6735,45 +5671,29 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (expression.operands.size() < 2u)
                 {
-                    addDiagnostic(expression.sourceLocation, "dot requires two operands.");
-                    return {};
+                    return failValue(expression.sourceLocation, "dot requires two operands.");
                 }
-                const SPIRVValue lhs = emitRValue(context, expression.operands[0]);
-                const SPIRVValue rhs = adaptValueToType(context, emitRValue(context, expression.operands[1]), lhs.typeName, expression.operands[1].sourceLocation);
+                const SPIRVValue rawLhs = emitRValue(context, expression.operands[0]);
+                const SPIRVValue rawRhs = emitRValue(context, expression.operands[1]);
+                if (!isFloatLikeScalarOrVectorValue(rawLhs.typeName) && !isFloatLikeScalarOrVectorValue(rawRhs.typeName))
+                {
+                    return failValue(expression.sourceLocation, "dot requires floating-point vector operands in direct SPIR-V emission.");
+                }
+                const uint32_t width = valueTypeVectorWidth(rawLhs.typeName);
+                const std::string operandScalar = (isFloatLikeScalarOrVectorValue(rawLhs.typeName) && isHalfScalarValue(valueTypeScalarKey(rawLhs.typeName)) &&
+                                                   isFloatLikeScalarOrVectorValue(rawRhs.typeName) && isHalfScalarValue(valueTypeScalarKey(rawRhs.typeName)))
+                                                      ? "f16"
+                                                      : floatTypeKey();
+                const std::string operandType = width > 1u ? vectorKeyForScalar(operandScalar, width) : operandScalar;
+                const SPIRVValue lhs = adaptValueToType(context, rawLhs, operandType, expression.operands[0].sourceLocation);
+                const SPIRVValue rhs = adaptValueToType(context, rawRhs, operandType, expression.operands[1].sourceLocation);
                 const std::string resultType = hasScalarOrVectorValueType(expression.type) && valueTypeVectorWidth(expression.type) == 1u
                                                    ? valueTypeKeyForName(expression.type)
-                                                   : valueTypeScalarKey(lhs.typeName);
-                const uint32_t resultId = allocateId();
-                context.body.appendInstruction(spv::OpDot, {getTypeId(resultType, expression.sourceLocation), resultId, lhs.id, rhs.id});
-                return makeValue(resultId, resultType, expression.sourceLocation);
-            }
-
-            /** Emits a linear interpolation intrinsic as `a + (b - a) * t`. */
-            SPIRVValue emitLerpCall(SPIRVFunctionContext &context, const UGLIR::Expression &expression)
-            {
-                if (expression.operands.size() < 3u)
-                {
-                    addDiagnostic(expression.sourceLocation, "lerp requires three operands.");
-                    return {};
-                }
-                const SPIRVValue a = emitRValue(context, expression.operands[0]);
-                const SPIRVValue b = adaptValueToType(context, emitRValue(context, expression.operands[1]), a.typeName, expression.operands[1].sourceLocation);
-                const SPIRVValue t = adaptValueToType(context, emitRValue(context, expression.operands[2]), a.typeName, expression.operands[2].sourceLocation);
-                return emitGLSLExtInst(context, valueTypeKeyForName(a.typeName), GLSLstd450FMix, {a, b, t}, expression.sourceLocation);
-            }
-
-            /** Emits a saturate intrinsic by clamping to the closed zero-to-one floating-point interval. */
-            SPIRVValue emitSaturateCall(SPIRVFunctionContext &context, const UGLIR::Expression &expression)
-            {
-                if (expression.operands.empty())
-                {
-                    addDiagnostic(expression.sourceLocation, "saturate requires one operand.");
-                    return {};
-                }
-                const SPIRVValue value = emitRValue(context, expression.operands.front());
-                const SPIRVValue zero = broadcastScalarValueToVector(context, makeValue(getFloatConstant("0.0"), floatTypeKey(), expression.sourceLocation), value.typeName, expression.sourceLocation);
-                const SPIRVValue one = broadcastScalarValueToVector(context, makeValue(getFloatConstant("1.0"), floatTypeKey(), expression.sourceLocation), value.typeName, expression.sourceLocation);
-                return emitGLSLExtInst(context, valueTypeKeyForName(value.typeName), GLSLstd450FClamp, {value, zero, one}, expression.sourceLocation);
+                                                   : operandScalar;
+                const SPIRVValue dotVal = width > 1u
+                    ? makeValue(emitResult(context, spv::OpDot, getTypeId(operandScalar, expression.sourceLocation), {lhs.id, rhs.id}), operandScalar, expression.sourceLocation)
+                    : makeValue(emitResult(context, spv::OpFMul, getTypeId(operandScalar, expression.sourceLocation), {lhs.id, rhs.id}), operandScalar, expression.sourceLocation);
+                return adaptValueToType(context, dotVal, resultType, expression.sourceLocation);
             }
 
             /** Emits UGL clip(x) as a conditional fragment kill when any operand lane is negative. */
@@ -6784,7 +5704,6 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     addDiagnostic(expression.sourceLocation, "clip intrinsic requires one operand.");
                     return makeVoidValue();
                 }
-
                 SPIRVValue value = emitRValue(context, expression.operands.front());
                 const std::string valueType = valueTypeKeyForName(value.typeName);
                 if (!isFloatLikeScalarOrVectorValue(valueType))
@@ -6792,43 +5711,25 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     addDiagnostic(expression.sourceLocation, "clip intrinsic only supports half/float scalar or vector operands.");
                     return makeVoidValue();
                 }
-
                 value = makeValue(value.id, valueType, expression.operands.front().sourceLocation);
                 const uint32_t valueWidth = valueTypeVectorWidth(valueType);
                 const std::string scalarType = valueTypeScalarKey(valueType);
-                const SPIRVValue zeroScalar = makeValue(isHalfScalarValue(scalarType) ? getHalfConstant("0.0") : getFloatConstant("0.0"),
-                                                        scalarType,
-                                                        expression.sourceLocation);
-                const SPIRVValue zero = valueWidth > 1u
-                                            ? broadcastScalarValueToVector(context, zeroScalar, valueType, expression.sourceLocation)
-                                            : zeroScalar;
-
+                const SPIRVValue zeroScalar = makeValue(isHalfScalarValue(scalarType) ? getHalfConstant("0.0") : getFloatConstant("0.0"), scalarType, expression.sourceLocation);
+                const SPIRVValue zero = valueWidth > 1u ? broadcastScalarValueToVector(context, zeroScalar, valueType, expression.sourceLocation) : zeroScalar;
                 const std::string compareType = valueWidth > 1u ? vectorKeyForScalar(boolTypeKey(), valueWidth) : boolTypeKey();
-                const uint32_t compareId = allocateId();
-                context.body.appendInstruction(spv::OpFOrdLessThan, {
-                    getTypeId(compareType, expression.sourceLocation),
-                    compareId,
-                    value.id,
-                    zero.id,
-                });
-                SPIRVValue condition = makeValue(compareId, compareType, expression.sourceLocation);
+                uint32_t conditionId = emitResult(context, spv::OpFOrdLessThan, getTypeId(compareType, expression.sourceLocation), {value.id, zero.id});
                 if (valueWidth > 1u)
                 {
-                    const uint32_t anyId = allocateId();
-                    context.body.appendInstruction(spv::OpAny, {getBoolTypeId(), anyId, condition.id});
-                    condition = makeValue(anyId, boolTypeKey(), expression.sourceLocation);
+                    conditionId = emitResult(context, spv::OpAny, getBoolTypeId(), {conditionId});
                 }
-
                 const uint32_t killLabel = allocateId();
                 const uint32_t mergeLabel = allocateId();
                 context.body.appendInstruction(spv::OpSelectionMerge, {mergeLabel, static_cast<uint32_t>(spv::SelectionControlMaskNone)});
-                context.body.appendInstruction(spv::OpBranchConditional, {condition.id, killLabel, mergeLabel});
+                context.body.appendInstruction(spv::OpBranchConditional, {conditionId, killLabel, mergeLabel});
                 context.blockTerminated = true;
-
                 beginBlock(context, killLabel);
                 context.body.appendInstruction(spv::OpKill, {});
                 context.blockTerminated = true;
-
                 beginBlock(context, mergeLabel);
                 return makeVoidValue();
             }
@@ -6838,17 +5739,13 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (expression.operands.size() < 3u)
                 {
-                    addDiagnostic(expression.sourceLocation, "sincos requires angle, sine output, and cosine output operands.");
-                    return {};
+                    return failValue(expression.sourceLocation, "sincos requires angle, sine output, and cosine output operands.");
                 }
                 const SPIRVValue angle = emitRValue(context, expression.operands[0]);
-                std::string intrinsicType = valueTypeKeyForName(angle.typeName);
-                if (!isFloatLikeScalarOrVectorValue(intrinsicType))
-                {
-                    intrinsicType = valueTypeVectorWidth(intrinsicType) > 1u
-                                        ? vectorKeyForScalar(floatTypeKey(), valueTypeVectorWidth(intrinsicType))
-                                        : floatTypeKey();
-                }
+                const std::string angleType = valueTypeKeyForName(angle.typeName);
+                const std::string intrinsicType = isFloatLikeScalarOrVectorValue(angleType)
+                                                      ? angleType
+                                                      : spvVectorTypeKey(UGLIR::ScalarKind::Float, valueTypeVectorWidth(angleType));
                 const SPIRVValue intrinsicAngle = adaptValueToType(context, angle, intrinsicType, expression.operands[0].sourceLocation);
                 const SPIRVValue sine = emitGLSLExtInst(context, intrinsicType, GLSLstd450Sin, {intrinsicAngle}, expression.sourceLocation);
                 const SPIRVValue cosine = emitGLSLExtInst(context, intrinsicType, GLSLstd450Cos, {intrinsicAngle}, expression.sourceLocation);
@@ -6857,158 +5754,146 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 return makeVoidValue();
             }
 
-            /** Emits geometric and interpolation math intrinsics (sincos, dot, distance, cross, lerp, saturate, clamp, smoothstep, step, reflect, mul). Returns true when the intrinsic matched and the emitted value was stored in result. */
-            bool emitGeometricMathIntrinsic(SPIRVFunctionContext &context, const UGLIR::Expression &expression, SPIRVValue &result)
+            /** Emits table-driven unary/rounding/binary GLSL.std.450 math intrinsics when matched. */
+            bool emitTableDrivenMathIntrinsic(SPIRVFunctionContext &context,
+                                              const UGLIR::Expression &expression,
+                                              const SPIRVValue &first,
+                                              const std::string &resultType,
+                                              SPIRVValue &result)
             {
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathSincos)
+                static constexpr std::array<GLSLUnaryRule, 13> kFloatUnaryRules{{
+                    {UGLIR::IntrinsicCallKind::MathNormalize, GLSLstd450Normalize},
+                    {UGLIR::IntrinsicCallKind::MathRsqrt, GLSLstd450InverseSqrt},
+                    {UGLIR::IntrinsicCallKind::MathSqrt, GLSLstd450Sqrt},
+                    {UGLIR::IntrinsicCallKind::MathAsin, GLSLstd450Asin},
+                    {UGLIR::IntrinsicCallKind::MathAcos, GLSLstd450Acos},
+                    {UGLIR::IntrinsicCallKind::MathAtan, GLSLstd450Atan},
+                    {UGLIR::IntrinsicCallKind::MathSin, GLSLstd450Sin},
+                    {UGLIR::IntrinsicCallKind::MathCos, GLSLstd450Cos},
+                    {UGLIR::IntrinsicCallKind::MathTan, GLSLstd450Tan},
+                    {UGLIR::IntrinsicCallKind::MathExp2, GLSLstd450Exp2},
+                    {UGLIR::IntrinsicCallKind::MathExp, GLSLstd450Exp},
+                    {UGLIR::IntrinsicCallKind::MathLog2, GLSLstd450Log2},
+                    {UGLIR::IntrinsicCallKind::MathLog, GLSLstd450Log},
+                }};
+                for (const GLSLUnaryRule &rule : kFloatUnaryRules)
                 {
-                    result = emitSincosCall(context, expression);
-                    return true;
-                }
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathDot)
-                {
-                    result = emitDotCall(context, expression);
-                    return true;
-                }
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathDistance && expression.operands.size() >= 2u)
-                {
-                    const SPIRVValue first = emitRValue(context, expression.operands[0]);
-                    const SPIRVValue second = adaptValueToType(context, emitRValue(context, expression.operands[1]), first.typeName, expression.operands[1].sourceLocation);
-                    const std::string resultType = hasScalarOrVectorValueType(expression.type) && valueTypeVectorWidth(expression.type) == 1u
-                                                       ? valueTypeKeyForName(expression.type)
-                                                       : valueTypeScalarKey(first.typeName);
-                    result = emitGLSLExtInst(context, resultType, GLSLstd450Distance, {first, second}, expression.sourceLocation);
-                    return true;
-                }
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathCross && expression.operands.size() >= 2u)
-                {
-                    const SPIRVValue first = emitRValue(context, expression.operands[0]);
-                    const SPIRVValue second = adaptValueToType(context, emitRValue(context, expression.operands[1]), first.typeName, expression.operands[1].sourceLocation);
-                    const std::string resultType = hasScalarOrVectorValueType(expression.type) ? valueTypeKeyForName(expression.type) : valueTypeKeyForName(first.typeName);
-                    result = emitGLSLExtInst(context, resultType, GLSLstd450Cross, {first, second}, expression.sourceLocation);
-                    return true;
-                }
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathLerp)
-                {
-                    result = emitLerpCall(context, expression);
-                    return true;
-                }
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathSaturate)
-                {
-                    result = emitSaturateCall(context, expression);
-                    return true;
-                }
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathClamp && expression.operands.size() >= 3u)
-                {
-                    const SPIRVValue value = emitRValue(context, expression.operands[0]);
-                    const std::string resultType = hasScalarOrVectorValueType(expression.type) ? valueTypeKeyForName(expression.type) : valueTypeKeyForName(value.typeName);
-                    const SPIRVValue adaptedValue = adaptValueToType(context, value, resultType, expression.operands[0].sourceLocation);
-                    const SPIRVValue minimum = adaptValueToType(context, emitRValue(context, expression.operands[1]), resultType, expression.operands[1].sourceLocation);
-                    const SPIRVValue maximum = adaptValueToType(context, emitRValue(context, expression.operands[2]), resultType, expression.operands[2].sourceLocation);
-                    if (isFloatLikeScalarOrVectorValue(resultType))
+                    if (rule.kind != expression.intrinsicCallKind)
                     {
-                        result = emitGLSLExtInst(context, resultType, GLSLstd450FClamp, {adaptedValue, minimum, maximum}, expression.sourceLocation);
+                        continue;
+                    }
+                    const std::string operandType = valueTypeKeyForName(first.typeName);
+                    const std::string intrinsicType = isFloatLikeScalarOrVectorValue(operandType)
+                                                          ? operandType
+                                                          : spvVectorTypeKey(UGLIR::ScalarKind::Float, valueTypeVectorWidth(operandType));
+                    const SPIRVValue intrinsicOperand = adaptValueToType(context, first, intrinsicType, expression.operands.front().sourceLocation);
+                    const SPIRVValue intrinsicValue = emitGLSLExtInst(context, intrinsicType, rule.glslOp, {intrinsicOperand}, expression.sourceLocation);
+                    result = adaptValueToType(context, intrinsicValue, resultType, expression.sourceLocation);
+                    return true;
+                }
+                static constexpr std::array<GLSLUnaryRule, 4> kRoundingRules{{
+                    {UGLIR::IntrinsicCallKind::MathFrac, GLSLstd450Fract},
+                    {UGLIR::IntrinsicCallKind::MathFloor, GLSLstd450Floor},
+                    {UGLIR::IntrinsicCallKind::MathCeil, GLSLstd450Ceil},
+                    {UGLIR::IntrinsicCallKind::MathRound, GLSLstd450RoundEven},
+                }};
+                for (const GLSLUnaryRule &rule : kRoundingRules)
+                {
+                    if (rule.kind != expression.intrinsicCallKind)
+                    {
+                        continue;
+                    }
+                    const std::string operandType = valueTypeKeyForName(first.typeName);
+                    if (!isFloatLikeScalarOrVectorValue(operandType))
+                    {
+                        result = expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathFrac
+                                     ? makeValue(getDefaultValueId(resultType, expression.sourceLocation), resultType, expression.sourceLocation)
+                                     : adaptValueToType(context, first, resultType, expression.operands.front().sourceLocation);
                         return true;
                     }
-                    if (isSignedIntegerOrVectorTypeName(resultType))
+                    const SPIRVValue intrinsicValue = emitGLSLExtInst(context, operandType, rule.glslOp, {first}, expression.sourceLocation);
+                    result = adaptValueToType(context, intrinsicValue, resultType, expression.sourceLocation);
+                    return true;
+                }
+                static constexpr std::array<GLSLBinaryRule, 6> kBinaryRules{{
+                    {UGLIR::IntrinsicCallKind::MathDistance, GLSLstd450Distance, true},
+                    {UGLIR::IntrinsicCallKind::MathCross, GLSLstd450Cross, false},
+                    {UGLIR::IntrinsicCallKind::MathStep, GLSLstd450Step, false},
+                    {UGLIR::IntrinsicCallKind::MathReflect, GLSLstd450Reflect, false},
+                    {UGLIR::IntrinsicCallKind::MathPow, GLSLstd450Pow, false},
+                    {UGLIR::IntrinsicCallKind::MathAtan2, GLSLstd450Atan2, false},
+                }};
+                if (expression.operands.size() >= 2u)
+                {
+                    for (const GLSLBinaryRule &rule : kBinaryRules)
                     {
-                        result = emitGLSLExtInst(context, resultType, GLSLstd450SClamp, {adaptedValue, minimum, maximum}, expression.sourceLocation);
+                        if (rule.kind != expression.intrinsicCallKind)
+                        {
+                            continue;
+                        }
+                        const bool preserveFirstShape = rule.kind == UGLIR::IntrinsicCallKind::MathDistance || rule.kind == UGLIR::IntrinsicCallKind::MathCross;
+                        const std::string operandTargetType = preserveFirstShape ? first.typeName : resultType;
+                        const SPIRVValue lhs = preserveFirstShape ? first : adaptValueToType(context, first, operandTargetType, expression.operands[0].sourceLocation);
+                        const SPIRVValue rhs = adaptValueToType(context, emitRValue(context, expression.operands[1]), operandTargetType, expression.operands[1].sourceLocation);
+                        const std::string outType = rule.scalarResult
+                                                        ? (hasScalarOrVectorValueType(expression.type) && valueTypeVectorWidth(expression.type) == 1u
+                                                               ? valueTypeKeyForName(expression.type)
+                                                               : valueTypeScalarKey(lhs.typeName))
+                                                        : (preserveFirstShape
+                                                               ? (hasScalarOrVectorValueType(expression.type) ? valueTypeKeyForName(expression.type) : valueTypeKeyForName(lhs.typeName))
+                                                               : resultType);
+                        const std::string glslResultType = rule.scalarResult ? valueTypeScalarKey(lhs.typeName) : outType;
+                        const SPIRVValue rawOut = emitGLSLExtInst(context, glslResultType, rule.glslOp, {lhs, rhs}, expression.sourceLocation);
+                        result = adaptValueToType(context, rawOut, outType, expression.sourceLocation);
                         return true;
                     }
-                    if (isUnsignedIntegerOrVectorTypeName(resultType))
-                    {
-                        result = emitGLSLExtInst(context, resultType, GLSLstd450UClamp, {adaptedValue, minimum, maximum}, expression.sourceLocation);
-                        return true;
-                    }
-                    addDiagnostic(expression.sourceLocation, "clamp intrinsic result type \"" + resultType + "\" is not supported by the direct SPIR-V backend.");
-                    result = {};
-                    return true;
-                }
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathSmoothstep && expression.operands.size() >= 3u)
-                {
-                    const SPIRVValue edge0 = emitRValue(context, expression.operands[0]);
-                    const std::string resultType = hasScalarOrVectorValueType(expression.type) ? valueTypeKeyForName(expression.type) : valueTypeKeyForName(edge0.typeName);
-                    const SPIRVValue adaptedEdge0 = adaptValueToType(context, edge0, resultType, expression.operands[0].sourceLocation);
-                    const SPIRVValue edge1 = adaptValueToType(context, emitRValue(context, expression.operands[1]), resultType, expression.operands[1].sourceLocation);
-                    const SPIRVValue value = adaptValueToType(context, emitRValue(context, expression.operands[2]), resultType, expression.operands[2].sourceLocation);
-                    result = emitGLSLExtInst(context, resultType, GLSLstd450SmoothStep, {adaptedEdge0, edge1, value}, expression.sourceLocation);
-                    return true;
-                }
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathStep && expression.operands.size() >= 2u)
-                {
-                    const SPIRVValue edge = emitRValue(context, expression.operands[0]);
-                    const std::string resultType = hasScalarOrVectorValueType(expression.type) ? valueTypeKeyForName(expression.type) : valueTypeKeyForName(edge.typeName);
-                    const SPIRVValue adaptedEdge = adaptValueToType(context, edge, resultType, expression.operands[0].sourceLocation);
-                    const SPIRVValue value = adaptValueToType(context, emitRValue(context, expression.operands[1]), resultType, expression.operands[1].sourceLocation);
-                    result = emitGLSLExtInst(context, resultType, GLSLstd450Step, {adaptedEdge, value}, expression.sourceLocation);
-                    return true;
-                }
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathReflect && expression.operands.size() >= 2u)
-                {
-                    const SPIRVValue incident = emitRValue(context, expression.operands[0]);
-                    const std::string resultType = hasScalarOrVectorValueType(expression.type) ? valueTypeKeyForName(expression.type) : valueTypeKeyForName(incident.typeName);
-                    const SPIRVValue adaptedIncident = adaptValueToType(context, incident, resultType, expression.operands[0].sourceLocation);
-                    const SPIRVValue normal = adaptValueToType(context, emitRValue(context, expression.operands[1]), resultType, expression.operands[1].sourceLocation);
-                    result = emitGLSLExtInst(context, resultType, GLSLstd450Reflect, {adaptedIncident, normal}, expression.sourceLocation);
-                    return true;
-                }
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathMul)
-                {
-                    result = emitMatrixMulCall(context, expression);
-                    return true;
                 }
                 return false;
             }
 
-            /** Emits bit-field and vector-length math intrinsics (firstBitLow/High, length). Returns true when the intrinsic matched and the emitted value was stored in result. */
-            bool emitReductionMathIntrinsic(SPIRVFunctionContext &context, const UGLIR::Expression &expression, SPIRVValue &result, const SPIRVValue &first)
+            /** Emits special-case math intrinsics (derivatives, boolean reductions, abs/sign/clamp/smoothstep/lerp/modf/fmod/bitscan/length). */
+            bool emitSpecialMathIntrinsic(SPIRVFunctionContext &context,
+                                          const UGLIR::Expression &expression,
+                                          const SPIRVValue &first,
+                                          const std::string &resultType,
+                                          SPIRVValue &result)
             {
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathFirstBitLow ||
-                    expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathFirstBitHigh)
+                const UGLIR::IntrinsicCallKind kind = expression.intrinsicCallKind;
+                if (kind == UGLIR::IntrinsicCallKind::MathFirstBitLow || kind == UGLIR::IntrinsicCallKind::MathFirstBitHigh)
                 {
                     const std::string operandType = valueTypeKeyForName(first.typeName);
-                    const std::string resultType = hasScalarOrVectorValueType(expression.type) ? valueTypeKeyForName(expression.type) : "u32";
-                    const uint32_t instruction = expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathFirstBitLow
-                                                   ? GLSLstd450FindILsb
-                                                   : (isSignedIntegerScalarValue(operandType) ? GLSLstd450FindSMsb : GLSLstd450FindUMsb);
-                    result = emitGLSLExtInst(context, resultType, instruction, {first}, expression.sourceLocation);
+                    const std::string outType = hasScalarOrVectorValueType(expression.type) ? valueTypeKeyForName(expression.type) : "u32";
+                    const uint32_t glslOp = kind == UGLIR::IntrinsicCallKind::MathFirstBitLow
+                                                ? GLSLstd450FindILsb
+                                                : (isSignedIntegerOrVectorTypeName(operandType) ? GLSLstd450FindSMsb : GLSLstd450FindUMsb);
+                    result = emitGLSLExtInst(context, outType, glslOp, {first}, expression.sourceLocation);
                     return true;
                 }
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathLength)
+                if (kind == UGLIR::IntrinsicCallKind::MathLength)
                 {
                     const std::string operandType = valueTypeKeyForName(first.typeName);
+                    const std::string operandScalarType = valueTypeScalarKey(operandType);
                     const std::string scalarResultType = hasScalarOrVectorValueType(expression.type) && valueTypeVectorWidth(expression.type) == 1u
                                                              ? valueTypeKeyForName(expression.type)
-                                                             : valueTypeScalarKey(operandType);
+                                                             : operandScalarType;
                     if (valueTypeVectorWidth(operandType) <= 1u)
                     {
                         const SPIRVValue scalarValue = convertScalarValueToType(context, first, scalarResultType, expression.operands.front().sourceLocation);
                         result = emitGLSLExtInst(context, scalarResultType, GLSLstd450FAbs, {scalarValue}, expression.sourceLocation);
                         return true;
                     }
-                    result = emitGLSLExtInst(context, scalarResultType, GLSLstd450Length, {first}, expression.sourceLocation);
+                    const SPIRVValue rawLen = emitGLSLExtInst(context, operandScalarType, GLSLstd450Length, {first}, expression.sourceLocation);
+                    result = adaptValueToType(context, rawLen, scalarResultType, expression.sourceLocation);
                     return true;
                 }
-                return false;
-            }
-
-            /** Emits derivative and logical-reduction math intrinsics (ddx/ddy/fwidth, all, any, sign, frac). Returns true when the intrinsic matched and the emitted value was stored in result. */
-            bool emitDerivativeLogicalMathIntrinsic(SPIRVFunctionContext &context, const UGLIR::Expression &expression, SPIRVValue &result, const SPIRVValue &first, const std::string &resultType)
-            {
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathDdx ||
-                    expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathDdy)
+                if (kind == UGLIR::IntrinsicCallKind::MathDdx || kind == UGLIR::IntrinsicCallKind::MathDdy)
                 {
                     const SPIRVValue value = adaptValueToType(context, first, resultType, expression.operands.front().sourceLocation);
-                    const uint32_t resultId = allocateId();
-                    context.body.appendInstruction(expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathDdy ? spv::OpDPdy : spv::OpDPdx, {
-                        getTypeId(resultType, expression.sourceLocation),
-                        resultId,
-                        value.id,
-                    });
-                    result = makeValue(resultId, resultType, expression.sourceLocation);
+                    const spv::Op op = kind == UGLIR::IntrinsicCallKind::MathDdy ? spv::OpDPdy : spv::OpDPdx;
+                    result = makeValue(emitResult(context, op, getTypeId(resultType, expression.sourceLocation), {value.id}), resultType, expression.sourceLocation);
                     return true;
                 }
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathAll)
+                if (kind == UGLIR::IntrinsicCallKind::MathAll || kind == UGLIR::IntrinsicCallKind::MathAny)
                 {
                     const std::string operandType = valueTypeKeyForName(first.typeName);
                     if (valueTypeVectorWidth(operandType) <= 1u)
@@ -7016,262 +5901,147 @@ namespace UGLC::CodeGen::SPIRVEmitter
                         result = adaptValueToType(context, first, boolTypeKey(), expression.operands.front().sourceLocation);
                         return true;
                     }
-                    const SPIRVValue boolVector = adaptValueToType(context,
-                                                                    first,
-                                                                    vectorKeyForScalar(boolTypeKey(), valueTypeVectorWidth(operandType)),
-                                                                    expression.operands.front().sourceLocation);
-                    const uint32_t resultId = allocateId();
-                    context.body.appendInstruction(spv::OpAll, {getBoolTypeId(), resultId, boolVector.id});
-                    result = makeValue(resultId, boolTypeKey(), expression.sourceLocation);
+                    const SPIRVValue boolVector = adaptValueToType(context, first, vectorKeyForScalar(boolTypeKey(), valueTypeVectorWidth(operandType)), expression.operands.front().sourceLocation);
+                    const spv::Op op = kind == UGLIR::IntrinsicCallKind::MathAll ? spv::OpAll : spv::OpAny;
+                    result = makeValue(emitResult(context, op, getBoolTypeId(), {boolVector.id}), boolTypeKey(), expression.sourceLocation);
                     return true;
                 }
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathAny)
-                {
-                    const std::string operandType = valueTypeKeyForName(first.typeName);
-                    if (valueTypeVectorWidth(operandType) <= 1u)
-                    {
-                        result = adaptValueToType(context, first, boolTypeKey(), expression.operands.front().sourceLocation);
-                        return true;
-                    }
-                    const SPIRVValue boolVector = adaptValueToType(context,
-                                                                    first,
-                                                                    vectorKeyForScalar(boolTypeKey(), valueTypeVectorWidth(operandType)),
-                                                                    expression.operands.front().sourceLocation);
-                    const uint32_t resultId = allocateId();
-                    context.body.appendInstruction(spv::OpAny, {getBoolTypeId(), resultId, boolVector.id});
-                    result = makeValue(resultId, boolTypeKey(), expression.sourceLocation);
-                    return true;
-                }
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathSign)
+                if (kind == UGLIR::IntrinsicCallKind::MathSign || kind == UGLIR::IntrinsicCallKind::MathAbs)
                 {
                     const SPIRVValue value = adaptValueToType(context, first, resultType, expression.operands.front().sourceLocation);
-                    if (isFloatLikeScalarOrVectorValue(resultType))
-                    {
-                        result = emitGLSLExtInst(context, resultType, GLSLstd450FSign, {value}, expression.sourceLocation);
-                        return true;
-                    }
-                    if (isSignedIntegerOrVectorTypeName(resultType))
-                    {
-                        result = emitGLSLExtInst(context, resultType, GLSLstd450SSign, {value}, expression.sourceLocation);
-                        return true;
-                    }
-                    result = value;
-                    return true;
-                }
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathFrac ||
-                    expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathFloor ||
-                    expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathCeil ||
-                    expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathRound)
-                {
-                    const std::string operandType = valueTypeKeyForName(first.typeName);
-                    if (!isFloatLikeScalarOrVectorValue(operandType))
-                    {
-                        if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathFrac)
-                        {
-                            result = makeValue(getDefaultValueId(resultType, expression.sourceLocation), resultType, expression.sourceLocation);
-                            return true;
-                        }
-                        result = adaptValueToType(context, first, resultType, expression.operands.front().sourceLocation);
-                        return true;
-                    }
-
-                    uint32_t instruction = GLSLstd450Floor;
-                    if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathFrac)
-                    {
-                        instruction = GLSLstd450Fract;
-                    }
-                    else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathCeil)
-                    {
-                        instruction = GLSLstd450Ceil;
-                    }
-                    else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathRound)
-                    {
-                        instruction = GLSLstd450RoundEven;
-                    }
-                    const SPIRVValue intrinsicValue = emitGLSLExtInst(context, operandType, instruction, {first}, expression.sourceLocation);
-                    result = adaptValueToType(context, intrinsicValue, resultType, expression.sourceLocation);
-                    return true;
-                }
-                return false;
-            }
-
-            /** Emits float-unary math intrinsics via the GLSL.ext dispatch table (normalize, rsqrt, sqrt, trigonometry, exp, log). Returns true when the intrinsic matched and the emitted value was stored in result. */
-            bool emitFloatUnaryMathIntrinsic(SPIRVFunctionContext &context, const UGLIR::Expression &expression, SPIRVValue &result, const SPIRVValue &first, const std::string &resultType)
-            {
-                uint32_t floatUnaryInstruction = 0;
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathNormalize)
-                {
-                    floatUnaryInstruction = GLSLstd450Normalize;
-                }
-                else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathRsqrt)
-                {
-                    floatUnaryInstruction = GLSLstd450InverseSqrt;
-                }
-                else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathSqrt)
-                {
-                    floatUnaryInstruction = GLSLstd450Sqrt;
-                }
-                else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathAsin)
-                {
-                    floatUnaryInstruction = GLSLstd450Asin;
-                }
-                else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathAcos)
-                {
-                    floatUnaryInstruction = GLSLstd450Acos;
-                }
-                else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathAtan)
-                {
-                    floatUnaryInstruction = GLSLstd450Atan;
-                }
-                else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathSin)
-                {
-                    floatUnaryInstruction = GLSLstd450Sin;
-                }
-                else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathCos)
-                {
-                    floatUnaryInstruction = GLSLstd450Cos;
-                }
-                else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathTan)
-                {
-                    floatUnaryInstruction = GLSLstd450Tan;
-                }
-                else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathExp2)
-                {
-                    floatUnaryInstruction = GLSLstd450Exp2;
-                }
-                else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathExp)
-                {
-                    floatUnaryInstruction = GLSLstd450Exp;
-                }
-                else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathLog2)
-                {
-                    floatUnaryInstruction = GLSLstd450Log2;
-                }
-                else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathLog)
-                {
-                    floatUnaryInstruction = GLSLstd450Log;
-                }
-                if (floatUnaryInstruction != 0)
-                {
-                    const std::string operandType = valueTypeKeyForName(first.typeName);
-                    std::string intrinsicType = operandType;
-                    if (!isFloatLikeScalarOrVectorValue(intrinsicType))
-                    {
-                        switch (valueTypeVectorWidth(intrinsicType))
-                        {
-                        case 2:
-                            intrinsicType = "float2";
-                            break;
-                        case 3:
-                            intrinsicType = "float3";
-                            break;
-                        case 4:
-                            intrinsicType = "float4";
-                            break;
-                        default:
-                            intrinsicType = floatTypeKey();
-                            break;
-                        }
-                    }
-                    const SPIRVValue intrinsicOperand = adaptValueToType(context, first, intrinsicType, expression.operands.front().sourceLocation);
-                    const SPIRVValue intrinsicValue = emitGLSLExtInst(context, intrinsicType, floatUnaryInstruction, {intrinsicOperand}, expression.sourceLocation);
-                    result = adaptValueToType(context, intrinsicValue, resultType, expression.sourceLocation);
-                    return true;
-                }
-                return false;
-            }
-
-            /** Adapts the first operand and emits abs plus the two-operand math intrinsics (modf, pow, atan2, fmod). Returns true when the intrinsic matched and the emitted value was stored in result. */
-            bool emitAbsBinaryMathIntrinsic(SPIRVFunctionContext &context, const UGLIR::Expression &expression, SPIRVValue &result, SPIRVValue &first, const std::string &resultType)
-            {
-                first = adaptValueToType(context, first, resultType, expression.operands.front().sourceLocation);
-                if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathAbs)
-                {
                     if (isUnsignedIntegerOrVectorTypeName(resultType))
                     {
-                        result = first;
+                        if (kind == UGLIR::IntrinsicCallKind::MathSign)
+                        {
+                            const SPIRVValue one = broadcastScalarValueToVector(
+                                context,
+                                makeValue(getScalarZeroOrOneConstantId(UGLIR::ScalarKind::UInt, true), "u32", expression.sourceLocation),
+                                resultType,
+                                expression.sourceLocation);
+                            result = emitGLSLExtInst(context, resultType, GLSLstd450UMin, {value, one}, expression.sourceLocation);
+                            return true;
+                        }
+                        result = value;
                         return true;
                     }
-                    if (isSignedIntegerOrVectorTypeName(resultType))
-                    {
-                        result = emitGLSLExtInst(context, resultType, GLSLstd450SAbs, {first}, expression.sourceLocation);
-                        return true;
-                    }
-                    result = emitGLSLExtInst(context, resultType, GLSLstd450FAbs, {first}, expression.sourceLocation);
+                    const bool isFloat = isFloatLikeScalarOrVectorValue(resultType);
+                    const uint32_t glslOp = kind == UGLIR::IntrinsicCallKind::MathSign
+                                                ? (isFloat ? GLSLstd450FSign : GLSLstd450SSign)
+                                                : (isFloat ? GLSLstd450FAbs : GLSLstd450SAbs);
+                    result = emitGLSLExtInst(context, resultType, glslOp, {value}, expression.sourceLocation);
                     return true;
                 }
-                if (expression.operands.size() >= 2u)
+                if (kind == UGLIR::IntrinsicCallKind::MathSaturate)
                 {
-                    if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathModf)
+                    const SPIRVValue zero = broadcastScalarValueToVector(context, makeValue(getFloatConstant("0.0"), floatTypeKey(), expression.sourceLocation), first.typeName, expression.sourceLocation);
+                    const SPIRVValue one = broadcastScalarValueToVector(context, makeValue(getFloatConstant("1.0"), floatTypeKey(), expression.sourceLocation), first.typeName, expression.sourceLocation);
+                    result = emitGLSLExtInst(context, valueTypeKeyForName(first.typeName), GLSLstd450FClamp, {first, zero, one}, expression.sourceLocation);
+                    return true;
+                }
+                if (kind == UGLIR::IntrinsicCallKind::MathClamp && expression.operands.size() >= 3u)
+                {
+                    const SPIRVValue adaptedValue = adaptValueToType(context, first, resultType, expression.operands[0].sourceLocation);
+                    const SPIRVValue minimum = adaptValueToType(context, emitRValue(context, expression.operands[1]), resultType, expression.operands[1].sourceLocation);
+                    const SPIRVValue maximum = adaptValueToType(context, emitRValue(context, expression.operands[2]), resultType, expression.operands[2].sourceLocation);
+                    if (isFloatLikeScalarOrVectorValue(resultType))
                     {
-                        const SPIRVValue integerPart = emitLValue(context, expression.operands[1]);
-                        const uint32_t resultId = allocateId();
-                        context.body.appendInstruction(spv::OpExtInst, {
-                            getTypeId(resultType, expression.sourceLocation),
-                            resultId,
-                            getGLSLStd450ImportId(),
-                            GLSLstd450Modf,
-                            first.id,
-                            integerPart.id,
-                        });
-                        result = makeValue(resultId, resultType, expression.sourceLocation);
-                        return true;
+                        result = emitGLSLExtInst(context, resultType, GLSLstd450FClamp, {adaptedValue, minimum, maximum}, expression.sourceLocation);
                     }
-                    SPIRVValue second = adaptValueToType(context, emitRValue(context, expression.operands[1]), resultType, expression.operands[1].sourceLocation);
-                    if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathPow)
+                    else if (isSignedIntegerOrVectorTypeName(resultType))
                     {
-                        result = emitGLSLExtInst(context, resultType, GLSLstd450Pow, {first, second}, expression.sourceLocation);
-                        return true;
+                        result = emitGLSLExtInst(context, resultType, GLSLstd450SClamp, {adaptedValue, minimum, maximum}, expression.sourceLocation);
                     }
-                    if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathAtan2)
+                    else if (isUnsignedIntegerOrVectorTypeName(resultType))
                     {
-                        result = emitGLSLExtInst(context, resultType, GLSLstd450Atan2, {first, second}, expression.sourceLocation);
-                        return true;
+                        result = emitGLSLExtInst(context, resultType, GLSLstd450UClamp, {adaptedValue, minimum, maximum}, expression.sourceLocation);
                     }
-                    if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::MathFmod)
+                    else
                     {
-                        const uint32_t resultId = allocateId();
-                        context.body.appendInstruction(spv::OpFRem, {getTypeId(resultType, expression.sourceLocation), resultId, first.id, second.id});
-                        result = makeValue(resultId, resultType, expression.sourceLocation);
-                        return true;
+                        addDiagnostic(expression.sourceLocation, "clamp intrinsic result type \"" + resultType + "\" is not supported by the direct SPIR-V backend.");
+                        result = {};
                     }
+                    return true;
+                }
+                if ((kind == UGLIR::IntrinsicCallKind::MathSmoothstep || kind == UGLIR::IntrinsicCallKind::MathLerp) && expression.operands.size() >= 3u)
+                {
+                    const bool isLerp = kind == UGLIR::IntrinsicCallKind::MathLerp;
+                    const std::string opType = isLerp ? valueTypeKeyForName(first.typeName) : resultType;
+                    const SPIRVValue arg0 = isLerp ? first : adaptValueToType(context, first, opType, expression.operands[0].sourceLocation);
+                    const SPIRVValue arg1 = adaptValueToType(context, emitRValue(context, expression.operands[1]), opType, expression.operands[1].sourceLocation);
+                    const SPIRVValue arg2 = adaptValueToType(context, emitRValue(context, expression.operands[2]), opType, expression.operands[2].sourceLocation);
+                    result = emitGLSLExtInst(context, opType, isLerp ? GLSLstd450FMix : GLSLstd450SmoothStep, {arg0, arg1, arg2}, expression.sourceLocation);
+                    return true;
+                }
+                if (kind == UGLIR::IntrinsicCallKind::MathModf && expression.operands.size() >= 2u)
+                {
+                    const SPIRVValue adaptedFirst = adaptValueToType(context, first, resultType, expression.operands[0].sourceLocation);
+                    const SPIRVValue integerPart = emitLValue(context, expression.operands[1]);
+                    result = emitGLSLExtInst(context, resultType, GLSLstd450Modf, {adaptedFirst, integerPart}, expression.sourceLocation);
+                    return true;
+                }
+                if (kind == UGLIR::IntrinsicCallKind::MathFmod && expression.operands.size() >= 2u)
+                {
+                    const SPIRVValue adaptedFirst = adaptValueToType(context, first, resultType, expression.operands[0].sourceLocation);
+                    const SPIRVValue second = adaptValueToType(context, emitRValue(context, expression.operands[1]), resultType, expression.operands[1].sourceLocation);
+                    result = makeValue(emitResult(context, spv::OpFRem, getTypeId(resultType, expression.sourceLocation), {adaptedFirst.id, second.id}), resultType, expression.sourceLocation);
+                    return true;
                 }
                 return false;
             }
 
-            /** Emits UGL math intrinsics through the dedicated helper groups, or through GLSL.ext instructions when one applies. */
-            SPIRVValue emitMathIntrinsicCall(SPIRVFunctionContext &context, const UGLIR::Expression &expression)
+            /** Emits UGL math intrinsics and returns true when the intrinsic kind belongs to the math family. */
+            bool emitMathIntrinsicCall(SPIRVFunctionContext &context, const UGLIR::Expression &expression, SPIRVValue &result)
             {
-                SPIRVValue result;
-                if (emitGeometricMathIntrinsic(context, expression, result))
+                const UGLIR::IntrinsicCallKind kind = expression.intrinsicCallKind;
+                if (kind == UGLIR::IntrinsicCallKind::MathSincos)
                 {
-                    return result;
+                    result = emitSincosCall(context, expression);
+                    return true;
+                }
+                if (kind == UGLIR::IntrinsicCallKind::MathDot)
+                {
+                    result = emitDotCall(context, expression);
+                    return true;
+                }
+                if (kind == UGLIR::IntrinsicCallKind::MathMul)
+                {
+                    result = emitMatrixMulCall(context, expression);
+                    return true;
+                }
+                if (kind == UGLIR::IntrinsicCallKind::MathTranspose)
+                {
+                    if (expression.operands.size() != 1u || !matrixShapeForRegisteredType(expression.operands.front().type).has_value() ||
+                        !matrixShapeForRegisteredType(expression.type).has_value())
+                    {
+                        addDiagnostic(expression.sourceLocation, "transpose requires a matrix operand for direct SPIR-V emission.");
+                        result = {};
+                        return true;
+                    }
+                    const SPIRVValue matrixValue = emitRValue(context, expression.operands.front());
+                    const uint32_t transposedId = emitResult(context, spv::OpTranspose, getTypeId(expression.type, expression.sourceLocation), {matrixValue.id});
+                    result = makeValue(transposedId, expression.type, expression.sourceLocation);
+                    return true;
+                }
+                if (kind < UGLIR::IntrinsicCallKind::MathAbs || kind > UGLIR::IntrinsicCallKind::MathTranspose)
+                {
+                    return false;
                 }
                 if (expression.operands.empty())
                 {
                     addDiagnostic(expression.sourceLocation, "math intrinsic \"" + expression.name + "\" requires at least one operand.");
-                    return {};
+                    result = {};
+                    return true;
                 }
-                SPIRVValue first = emitRValue(context, expression.operands.front());
-                if (emitReductionMathIntrinsic(context, expression, result, first))
+                const SPIRVValue first = emitRValue(context, expression.operands.front());
+                const std::string resultType = hasScalarOrVectorValueType(expression.type) ? valueTypeKeyForName(expression.type) : valueTypeKeyForName(first.typeName);
+                if (emitTableDrivenMathIntrinsic(context, expression, first, resultType, result) ||
+                    emitSpecialMathIntrinsic(context, expression, first, resultType, result))
                 {
-                    return result;
-                }
-                std::string resultType = hasScalarOrVectorValueType(expression.type) ? valueTypeKeyForName(expression.type) : valueTypeKeyForName(first.typeName);
-                if (emitDerivativeLogicalMathIntrinsic(context, expression, result, first, resultType))
-                {
-                    return result;
-                }
-                if (emitFloatUnaryMathIntrinsic(context, expression, result, first, resultType))
-                {
-                    return result;
-                }
-                if (emitAbsBinaryMathIntrinsic(context, expression, result, first, resultType))
-                {
-                    return result;
+                    return true;
                 }
                 addDiagnostic(expression.sourceLocation, "unsupported math intrinsic \"" + expression.name + "\" for direct SPIR-V emission.");
-                return {};
+                result = {};
+                return true;
             }
 
             /** Emits UGL min/max with GLSL numeric semantics for floats and explicit comparison semantics for integers. */
@@ -7286,25 +6056,14 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 const SPIRVValue lhs = emitRValue(context, expression.operands[0]);
                 const SPIRVValue rhs = adaptValueToType(context, emitRValue(context, expression.operands[1]), lhs.typeName, expression.operands[1].sourceLocation);
                 const std::string valueTypeName = valueTypeKeyForName(lhs.typeName);
-                const std::string valueScalarTypeName = valueTypeScalarKey(valueTypeName);
                 if (isFloatLikeScalarOrVectorValue(valueTypeName))
                 {
                     return emitGLSLExtInst(context, valueTypeName, isMax ? GLSLstd450NMax : GLSLstd450NMin, {lhs, rhs}, expression.sourceLocation);
                 }
-                const std::string compareTypeName = boolTypeKeyForValueType(valueTypeName);
-                const uint32_t compareId = allocateId();
-                spv::Op compareOp = spv::OpULessThan;
-                if (isSignedIntegerScalarValue(valueScalarTypeName))
-                {
-                    compareOp = isMax ? spv::OpSGreaterThan : spv::OpSLessThan;
-                }
-                else
-                {
-                    compareOp = isMax ? spv::OpUGreaterThan : spv::OpULessThan;
-                }
-                context.body.appendInstruction(compareOp, {getTypeId(compareTypeName, expression.sourceLocation), compareId, lhs.id, rhs.id});
-                const uint32_t resultId = allocateId();
-                context.body.appendInstruction(spv::OpSelect, {getTypeId(valueTypeName, expression.sourceLocation), resultId, compareId, lhs.id, rhs.id});
+                const bool isSigned = isSignedIntegerScalarValue(valueTypeScalarKey(valueTypeName));
+                const spv::Op compareOp = isSigned ? (isMax ? spv::OpSGreaterThan : spv::OpSLessThan) : (isMax ? spv::OpUGreaterThan : spv::OpULessThan);
+                const uint32_t compareId = emitResult(context, compareOp, getTypeId(boolTypeKeyForValueType(valueTypeName), expression.sourceLocation), {lhs.id, rhs.id});
+                const uint32_t resultId = emitResult(context, spv::OpSelect, getTypeId(valueTypeName, expression.sourceLocation), {compareId, lhs.id, rhs.id});
                 return makeValue(resultId, valueTypeName, expression.sourceLocation);
             }
 
@@ -7318,17 +6077,11 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     addDiagnostic(location, "UniformBuffer read requires a uniform-buffer resource.");
                     return {};
                 }
-                const uint32_t pointerId = allocateId();
-                // All Uniform resources use the sole member of their explicit block wrapper.
-                context.body.appendInstruction(spv::OpAccessChain, {
-                    resource.elementPointerTypeId, pointerId, resource.variableId, getUIntConstant(0),
-                });
-                return loadIfPointer(context,
-                    makePointerValue(pointerId, resource.binding->elementType,
-                        spv::StorageClassUniform, location, false), location);
+                const uint32_t pointerId = emitResult(context, spv::OpAccessChain, resource.elementPointerTypeId, {resource.variableId, getUIntConstant(0u)});
+                return loadIfPointer(context, makePointerValue(pointerId, resource.binding->elementType, spv::StorageClassUniform, location, false), location);
             }
 
-	            /** Loads one field from a reflected uniform-buffer resource through a Uniform access chain. */
+            /** Loads one field from a reflected uniform-buffer resource through a Uniform access chain. */
             SPIRVValue emitUniformBufferFieldLoad(SPIRVFunctionContext &context,
                                                   const UGLIR::SourceLocation &location,
                                                   const SPIRVResourceInfo &resource,
@@ -7343,28 +6096,48 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 const UGLIR::TypeField *field = findStructField(resource.binding->elementType, fieldName, fieldIndex);
                 if (field == nullptr)
                 {
-                    addDiagnostic(location, "UniformBuffer element type \"" + resource.binding->elementType +
-                        "\" does not contain field \"" + fieldName + "\".");
+                    addDiagnostic(location, "UniformBuffer element type \"" + resource.binding->elementType + "\" does not contain field \"" + fieldName + "\".");
                     return {};
                 }
-                const uint32_t fieldPointerTypeId = getPointerTypeId(
-                    getStorageTypeId(field->type, field->sourceLocation), spv::StorageClassUniform);
-                const uint32_t pointerId = allocateId();
-                context.body.appendInstruction(spv::OpAccessChain, {
-                    fieldPointerTypeId, pointerId, resource.variableId,
-                    getUIntConstant(0), getUIntConstant(fieldIndex),
-                });
-                return loadIfPointer(context,
-                    makePointerValue(pointerId, field->type, spv::StorageClassUniform,
-                        field->sourceLocation, false), field->sourceLocation);
+                const uint32_t fieldPointerTypeId = getPointerTypeId(getStorageTypeId(field->type, field->sourceLocation), spv::StorageClassUniform);
+                const uint32_t pointerId = emitResult(context, spv::OpAccessChain, fieldPointerTypeId, {resource.variableId, getUIntConstant(0u), getUIntConstant(fieldIndex)});
+                return loadIfPointer(context, makePointerValue(pointerId, field->type, spv::StorageClassUniform, field->sourceLocation, false), field->sourceLocation);
             }
 
-	            /** Emits a UniformBuffer read call by loading the reflected uniform block value. */
-	            SPIRVValue emitUniformBufferReadCall(SPIRVFunctionContext &context,
-	                                                 const UGLIR::Expression &expression,
-	                                                 const SPIRVResourceInfo &resource)
+            /** Validates texture/sampler operands and constructs an OpSampledImage with non-uniform decoration when required. */
+            uint32_t emitSampledImageForCall(SPIRVFunctionContext &context,
+                                             const UGLIR::Expression &expression,
+                                             const SPIRVResourceInfo &textureResource,
+                                             const char *operationName)
             {
-                return emitUniformBufferResourceLoad(context, expression.sourceLocation, resource);
+                if (textureResource.binding == nullptr || textureResource.binding->kind != UGLIR::ResourceKind::Texture)
+                {
+                    addDiagnostic(expression.sourceLocation, std::string("texture ") + operationName + " requires a sampled texture resource.");
+                    return 0u;
+                }
+                if (expression.operands.size() < 3u)
+                {
+                    addDiagnostic(expression.sourceLocation, std::string("texture ") + operationName + " call is missing texture, sampler, or coordinate operands.");
+                    return 0u;
+                }
+                const SPIRVResourceInfo *samplerResource = mModule.reflection.arguments.enabled
+                                                               ? findOpaqueArgumentResource(expression.operands[1].type)
+                                                               : findResourceForExpression(context, expression.operands[1]);
+                if (samplerResource == nullptr || samplerResource->binding == nullptr || samplerResource->binding->kind != UGLIR::ResourceKind::Sampler)
+                {
+                    addDiagnostic(expression.sourceLocation, std::string("texture ") + operationName + " call requires a reflected sampler resource.");
+                    return 0u;
+                }
+                const uint32_t imageId = loadResourceObjectForExpression(context, expression.operands.front(), textureResource);
+                const uint32_t samplerId = loadResourceObjectForExpression(context, expression.operands[1], *samplerResource);
+                const uint32_t sampledImageId = emitResult(context, spv::OpSampledImage, getSampledImageTypeId(textureResource.objectTypeId), {imageId, samplerId});
+                if ((!mModule.reflection.arguments.enabled && textureResource.isObjectArray) ||
+                    mNonUniformDecoratedIds.count(imageId) != 0 || mNonUniformDecoratedIds.count(samplerId) != 0)
+                {
+                    mCapabilityTracker.require(spv::CapabilitySampledImageArrayNonUniformIndexing);
+                    decorateNonUniformId(sampledImageId);
+                }
+                return sampledImageId;
             }
 
             /** Emits a sampled texture call using `OpSampledImage` and an image sampling instruction. */
@@ -7372,42 +6145,16 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                              const UGLIR::Expression &expression,
                                              const SPIRVResourceInfo &textureResource)
             {
-                if (textureResource.binding == nullptr || textureResource.binding->kind != UGLIR::ResourceKind::Texture)
+                const uint32_t sampledImageId = emitSampledImageForCall(context, expression, textureResource, "sample");
+                if (sampledImageId == 0u)
                 {
-                    addDiagnostic(expression.sourceLocation, "texture sampling requires a sampled texture resource.");
                     return {};
-                }
-                if (expression.operands.size() < 3u)
-                {
-                    addDiagnostic(expression.sourceLocation, "texture sample call is missing texture, sampler, or coordinate operands.");
-                    return {};
-                }
-                const SPIRVResourceInfo *samplerResource = mModule.reflection.arguments.enabled ?
-                    findOpaqueArgumentResource(expression.operands[1].type) : findResourceForExpression(context, expression.operands[1]);
-                if (samplerResource == nullptr || samplerResource->binding == nullptr || samplerResource->binding->kind != UGLIR::ResourceKind::Sampler)
-                {
-                    addDiagnostic(expression.sourceLocation, "texture sample call requires a reflected sampler resource.");
-                    return {};
-                }
-
-                const uint32_t imageId = loadResourceObjectForExpression(context, expression.operands.front(), textureResource);
-                const uint32_t samplerId = loadResourceObjectForExpression(context, expression.operands[1], *samplerResource);
-                const uint32_t sampledImageTypeId = getSampledImageTypeId(textureResource.objectTypeId);
-                const uint32_t sampledImageId = allocateId();
-                context.body.appendInstruction(spv::OpSampledImage, {sampledImageTypeId, sampledImageId, imageId, samplerId});
-                if ((!mModule.reflection.arguments.enabled && textureResource.isObjectArray) ||
-                    mNonUniformDecoratedIds.count(imageId) != 0 || mNonUniformDecoratedIds.count(samplerId) != 0)
-                {
-                    mCapabilityTracker.ensureSampledImageArrayNonUniformIndexingCapability();
-                    decorateNonUniformId(sampledImageId);
                 }
                 const bool isArrayTexture = textureResource.binding->textureDimension == UGLIR::TextureDimension::Texture2DArray;
                 const size_t layerOperandIndex = isArrayTexture ? 3u : expression.operands.size();
                 const size_t lodOperandIndex = isArrayTexture ? 4u : 3u;
                 const SPIRVValue coordinate = emitImageCoordinate(context, expression, textureResource, 2u, layerOperandIndex, UGLIR::ScalarKind::Float);
-                const std::optional<SPIRVImagePayloadType> payloadType = imagePayloadType(*textureResource.binding,
-                                                                                          describeTypeName(textureResource.binding->elementType),
-                                                                                          describeTypeName(expression.type));
+                const std::optional<SPIRVImagePayloadType> payloadType = imagePayloadType(*textureResource.binding, describeTypeName(textureResource.binding->elementType), describeTypeName(expression.type));
                 if (!payloadType.has_value())
                 {
                     addDiagnostic(expression.sourceLocation, "texture sample call requires structured image payload metadata.");
@@ -7415,53 +6162,32 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 }
                 const std::string resultTypeName = valueTypeKey(payloadType->visibleValueType);
                 const std::string imageResultTypeName = valueTypeKey(payloadType->instructionTexelType);
-                const uint32_t imageResultId = allocateId();
                 const uint32_t imageResultTypeId = getTypeId(imageResultTypeName, expression.sourceLocation);
+                uint32_t imageResultId = 0u;
                 if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::TextureSampleGrad)
                 {
                     const size_t gradientXOperandIndex = isArrayTexture ? 4u : 3u;
                     const size_t gradientYOperandIndex = gradientXOperandIndex + 1u;
                     if (expression.operands.size() <= gradientYOperandIndex)
                     {
-                        addDiagnostic(expression.sourceLocation, "texture sampleGrad call is missing gradient operands.");
-                        return {};
+                        return failValue(expression.sourceLocation, "texture sampleGrad call is missing gradient operands.");
                     }
                     const SPIRVValue gradientX = emitRValue(context, expression.operands[gradientXOperandIndex]);
-                    const SPIRVValue gradientY = adaptValueToType(context,
-                                                                  emitRValue(context, expression.operands[gradientYOperandIndex]),
-                                                                  gradientX.typeName,
-                                                                  expression.operands[gradientYOperandIndex].sourceLocation);
-                    context.body.appendInstruction(spv::OpImageSampleExplicitLod, {
-                        imageResultTypeId,
-                        imageResultId,
-                        sampledImageId,
-                        coordinate.id,
-                        static_cast<uint32_t>(spv::ImageOperandsGradMask),
-                        gradientX.id,
-                        gradientY.id,
-                    });
+                    const SPIRVValue gradientY = adaptValueToType(context, emitRValue(context, expression.operands[gradientYOperandIndex]), gradientX.typeName, expression.operands[gradientYOperandIndex].sourceLocation);
+                    imageResultId = emitResult(context, spv::OpImageSampleExplicitLod, imageResultTypeId, {sampledImageId, coordinate.id, static_cast<uint32_t>(spv::ImageOperandsGradMask), gradientX.id, gradientY.id});
                 }
-                else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::TextureSampleLevel &&
-                         expression.operands.size() > lodOperandIndex)
+                else if (expression.intrinsicCallKind == UGLIR::IntrinsicCallKind::TextureSampleLevel && expression.operands.size() > lodOperandIndex)
                 {
                     const SPIRVValue lod = adaptValueToType(context, emitRValue(context, expression.operands[lodOperandIndex]), floatTypeKey(), expression.operands[lodOperandIndex].sourceLocation);
-                    context.body.appendInstruction(spv::OpImageSampleExplicitLod, {
-                        imageResultTypeId,
-                        imageResultId,
-                        sampledImageId,
-                        coordinate.id,
-                        static_cast<uint32_t>(spv::ImageOperandsLodMask),
-                        lod.id,
-                    });
+                    imageResultId = emitResult(context, spv::OpImageSampleExplicitLod, imageResultTypeId, {sampledImageId, coordinate.id, static_cast<uint32_t>(spv::ImageOperandsLodMask), lod.id});
+                }
+                else if (mModule.reflection.entryKind != UGLIR::ShaderEntryKind::Fragment && mModule.reflection.entryKind != UGLIR::ShaderEntryKind::PixelLocal)
+                {
+                    imageResultId = emitResult(context, spv::OpImageSampleExplicitLod, imageResultTypeId, {sampledImageId, coordinate.id, static_cast<uint32_t>(spv::ImageOperandsLodMask), getFloatConstant("0.0")});
                 }
                 else
                 {
-                    context.body.appendInstruction(spv::OpImageSampleImplicitLod, {
-                        imageResultTypeId,
-                        imageResultId,
-                        sampledImageId,
-                        coordinate.id,
-                    });
+                    imageResultId = emitResult(context, spv::OpImageSampleImplicitLod, imageResultTypeId, {sampledImageId, coordinate.id});
                 }
                 return adaptValueToType(context, makeValue(imageResultId, imageResultTypeName, expression.sourceLocation), resultTypeName, expression.sourceLocation);
             }
@@ -7471,67 +6197,33 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                              const UGLIR::Expression &expression,
                                              const SPIRVResourceInfo &textureResource)
             {
-                if (textureResource.binding == nullptr || textureResource.binding->kind != UGLIR::ResourceKind::Texture)
+                const uint32_t sampledImageId = emitSampledImageForCall(context, expression, textureResource, "gather");
+                if (sampledImageId == 0u)
                 {
-                    addDiagnostic(expression.sourceLocation, "texture gather requires a sampled texture resource.");
                     return {};
-                }
-                if (expression.operands.size() < 3u)
-                {
-                    addDiagnostic(expression.sourceLocation, "texture gather call is missing texture, sampler, or coordinate operands.");
-                    return {};
-                }
-                const SPIRVResourceInfo *samplerResource = mModule.reflection.arguments.enabled ?
-                    findOpaqueArgumentResource(expression.operands[1].type) : findResourceForExpression(context, expression.operands[1]);
-                if (samplerResource == nullptr || samplerResource->binding == nullptr || samplerResource->binding->kind != UGLIR::ResourceKind::Sampler)
-                {
-                    addDiagnostic(expression.sourceLocation, "texture gather call requires a reflected sampler resource.");
-                    return {};
-                }
-                const uint32_t imageId = loadResourceObjectForExpression(context, expression.operands.front(), textureResource);
-                const uint32_t samplerId = loadResourceObjectForExpression(context, expression.operands[1], *samplerResource);
-                const uint32_t sampledImageTypeId = getSampledImageTypeId(textureResource.objectTypeId);
-                const uint32_t sampledImageId = allocateId();
-                context.body.appendInstruction(spv::OpSampledImage, {sampledImageTypeId, sampledImageId, imageId, samplerId});
-                if ((!mModule.reflection.arguments.enabled && textureResource.isObjectArray) ||
-                    mNonUniformDecoratedIds.count(imageId) != 0 || mNonUniformDecoratedIds.count(samplerId) != 0)
-                {
-                    mCapabilityTracker.ensureSampledImageArrayNonUniformIndexingCapability();
-                    decorateNonUniformId(sampledImageId);
                 }
                 const bool isArrayTexture = textureResource.binding->textureDimension == UGLIR::TextureDimension::Texture2DArray;
                 const SPIRVValue coordinate = emitImageCoordinate(context, expression, textureResource, 2u, isArrayTexture ? 3u : expression.operands.size(), UGLIR::ScalarKind::Float);
-                const uint32_t resultId = allocateId();
-                const std::optional<SPIRVImagePayloadType> payloadType = imagePayloadType(*textureResource.binding,
-                                                                                          describeTypeName(textureResource.binding->elementType),
-                                                                                          describeTypeName(expression.type));
+                const std::optional<SPIRVImagePayloadType> payloadType = imagePayloadType(*textureResource.binding, describeTypeName(textureResource.binding->elementType), describeTypeName(expression.type));
                 if (!payloadType.has_value())
                 {
-                    addDiagnostic(expression.sourceLocation, "texture gather call requires structured image payload metadata.");
-                    return {};
+                    return failValue(expression.sourceLocation, "texture gather call requires structured image payload metadata.");
                 }
                 const std::string resultTypeName = valueTypeKey(payloadType->visibleValueType);
                 const std::string imageResultTypeName = valueTypeKey(payloadType->instructionTexelType);
                 std::vector<uint32_t> operands{
-                    getTypeId(imageResultTypeName, expression.sourceLocation),
-                    resultId,
                     sampledImageId,
                     coordinate.id,
                     getIntConstant(static_cast<int32_t>(getGatherComponentIndex(expression.intrinsicCallKind))),
                 };
                 const size_t offsetOperandIndex = isArrayTexture ? 4u : 3u;
-                if (expression.operands.size() > offsetOperandIndex)
+                if (expression.operands.size() > offsetOperandIndex && !isZeroGatherOffsetExpression(expression.operands[offsetOperandIndex]))
                 {
-                    const UGLIR::Expression &offsetExpression = expression.operands[offsetOperandIndex];
-                    if (!isZeroGatherOffsetExpression(offsetExpression))
-                    {
-                        mCapabilityTracker.ensureImageGatherExtendedCapability();
-                        const SPIRVValue offset = emitRValue(context, offsetExpression);
-                        operands.push_back(static_cast<uint32_t>(spv::ImageOperandsOffsetMask));
-                        operands.push_back(offset.id);
-                    }
+                    mCapabilityTracker.require(spv::CapabilityImageGatherExtended);
+                    operands.push_back(static_cast<uint32_t>(spv::ImageOperandsOffsetMask));
+                    operands.push_back(emitRValue(context, expression.operands[offsetOperandIndex]).id);
                 }
-                context.body.appendInstruction(spv::OpImageGather, operands);
+                const uint32_t resultId = emitResultVec(context, spv::OpImageGather, getTypeId(imageResultTypeName, expression.sourceLocation), operands);
                 return adaptValueToType(context, makeValue(resultId, imageResultTypeName, expression.sourceLocation), resultTypeName, expression.sourceLocation);
             }
 
@@ -7544,47 +6236,33 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     (textureResource.binding->kind != UGLIR::ResourceKind::Texture &&
                      textureResource.binding->kind != UGLIR::ResourceKind::StorageTexture))
                 {
-                    addDiagnostic(expression.sourceLocation, "texture read requires a texture or storage texture resource.");
-                    return {};
+                    return failValue(expression.sourceLocation, "texture read requires a texture or storage texture resource.");
                 }
                 if (expression.operands.size() < 2u)
                 {
-                    addDiagnostic(expression.sourceLocation, "texture read call is missing a coordinate operand.");
-                    return {};
+                    return failValue(expression.sourceLocation, "texture read call is missing a coordinate operand.");
                 }
                 const uint32_t imageId = loadResourceObjectForExpression(context, expression.operands.front(), textureResource);
                 const bool isArrayTexture = textureResource.binding->textureDimension == UGLIR::TextureDimension::Texture2DArray;
                 const size_t layerOperandIndex = isArrayTexture && expression.operands.size() >= 3u ? 2u : expression.operands.size();
                 const size_t lodOperandIndex = isArrayTexture ? 3u : 2u;
                 const SPIRVValue coordinate = emitImageCoordinate(context, expression, textureResource, 1u, layerOperandIndex, UGLIR::ScalarKind::Int);
-                const uint32_t resultId = allocateId();
-                const std::optional<SPIRVImagePayloadType> payloadType = imagePayloadType(*textureResource.binding,
-                                                                                          describeTypeName(textureResource.binding->elementType),
-                                                                                          describeTypeName(expression.type));
+                const std::optional<SPIRVImagePayloadType> payloadType = imagePayloadType(*textureResource.binding, describeTypeName(textureResource.binding->elementType), describeTypeName(expression.type));
                 if (!payloadType.has_value())
                 {
-                    addDiagnostic(expression.sourceLocation, "texture read call requires structured image payload metadata.");
-                    return {};
+                    return failValue(expression.sourceLocation, "texture read call requires structured image payload metadata.");
                 }
                 const std::string imageResultTypeName = valueTypeKey(payloadType->instructionTexelType);
                 const uint32_t resultTypeId = getTypeId(imageResultTypeName, expression.sourceLocation);
-                if (textureResource.binding->kind == UGLIR::ResourceKind::StorageTexture)
-                {
-                    context.body.appendInstruction(spv::OpImageRead, {resultTypeId, resultId, imageId, coordinate.id});
-                }
-                else
-                {
-                    context.body.appendInstruction(spv::OpImageFetch, {
-                        resultTypeId,
-                        resultId,
-                        imageId,
-                        coordinate.id,
-                        static_cast<uint32_t>(spv::ImageOperandsLodMask),
-                        expression.operands.size() > lodOperandIndex ? emitRValue(context, expression.operands[lodOperandIndex]).id : getUIntConstant(0),
-                    });
-                }
-                const std::string resultTypeName = valueTypeKey(payloadType->visibleValueType);
-                return adaptValueToType(context, makeValue(resultId, imageResultTypeName, expression.sourceLocation), resultTypeName, expression.sourceLocation);
+                const uint32_t resultId = textureResource.binding->kind == UGLIR::ResourceKind::StorageTexture
+                                              ? emitResult(context, spv::OpImageRead, resultTypeId, {imageId, coordinate.id})
+                                              : emitResult(context, spv::OpImageFetch, resultTypeId, {
+                                                    imageId,
+                                                    coordinate.id,
+                                                    static_cast<uint32_t>(spv::ImageOperandsLodMask),
+                                                    expression.operands.size() > lodOperandIndex ? emitRValue(context, expression.operands[lodOperandIndex]).id : getUIntConstant(0u),
+                                                });
+                return adaptValueToType(context, makeValue(resultId, imageResultTypeName, expression.sourceLocation), valueTypeKey(payloadType->visibleValueType), expression.sourceLocation);
             }
 
             /** Emits an image query-size call and returns the base-level extent as a uint vector. */
@@ -7592,15 +6270,9 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                                  const UGLIR::Expression &expression,
                                                  const SPIRVResourceInfo &textureResource)
             {
-                if (textureResource.binding == nullptr)
+                if (textureResource.binding == nullptr || expression.operands.empty())
                 {
-                    addDiagnostic(expression.sourceLocation, "getDimensions requires a reflected texture resource.");
-                    return {};
-                }
-                if (expression.operands.empty())
-                {
-                    addDiagnostic(expression.sourceLocation, "getDimensions is missing its texture operand.");
-                    return {};
+                    return failValue(expression.sourceLocation, "getDimensions requires a reflected texture operand.");
                 }
                 const uint32_t imageId = loadResourceObjectForExpression(context, expression.operands.front(), textureResource);
                 const uint32_t sizeVectorWidth = textureResource.binding->textureDimension == UGLIR::TextureDimension::Texture3D ||
@@ -7608,29 +6280,12 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                                      ? 3u
                                                      : 2u;
                 const std::string sizeType = spvVectorTypeKey(UGLIR::ScalarKind::UInt, sizeVectorWidth);
-                const uint32_t resultId = allocateId();
-                mCapabilityTracker.ensureImageQueryCapability();
-                if (textureResource.binding->kind == UGLIR::ResourceKind::Texture)
-                {
-                    context.body.appendInstruction(spv::OpImageQuerySizeLod, {
-                        getTypeId(sizeType, expression.sourceLocation),
-                        resultId,
-                        imageId,
-                        getUIntConstant(0),
-                    });
-                }
-                else
-                {
-                    context.body.appendInstruction(spv::OpImageQuerySize, {
-                        getTypeId(sizeType, expression.sourceLocation),
-                        resultId,
-                        imageId,
-                    });
-                }
-                return adaptValueToType(context,
-                                        makeValue(resultId, sizeType, expression.sourceLocation),
-                                        valueTypeKeyForName(expression.type),
-                                        expression.sourceLocation);
+                const uint32_t sizeTypeId = getTypeId(sizeType, expression.sourceLocation);
+                mCapabilityTracker.require(spv::CapabilityImageQuery);
+                const uint32_t resultId = textureResource.binding->kind == UGLIR::ResourceKind::Texture
+                                              ? emitResult(context, spv::OpImageQuerySizeLod, sizeTypeId, {imageId, getUIntConstant(0u)})
+                                              : emitResult(context, spv::OpImageQuerySize, sizeTypeId, {imageId});
+                return adaptValueToType(context, makeValue(resultId, sizeType, expression.sourceLocation), valueTypeKeyForName(expression.type), expression.sourceLocation);
             }
 
             /** Emits a pixel-local read through the Phase-10 Vulkan input-attachment ABI. */
@@ -7640,193 +6295,52 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (resource.binding == nullptr || resource.binding->kind != UGLIR::ResourceKind::InputAttachment)
                 {
-                    addDiagnostic(expression.sourceLocation, "pixel-local input read requires a reflected input-attachment resource.");
-                    return {};
+                    return failValue(expression.sourceLocation, "pixel-local input read requires a reflected input-attachment resource.");
                 }
                 const std::string resultType = valueTypeKeyForName(expression.type);
-                const std::optional<SPIRVImagePayloadType> payloadType = imagePayloadType(*resource.binding,
-                                                                                          describeTypeName(resource.binding->elementType),
-                                                                                          describeTypeName(expression.type));
+                const std::optional<SPIRVImagePayloadType> payloadType = imagePayloadType(*resource.binding, describeTypeName(resource.binding->elementType), describeTypeName(expression.type));
                 if (!payloadType.has_value())
                 {
-                    addDiagnostic(expression.sourceLocation, "pixel-local input read requires structured image payload metadata.");
-                    return {};
+                    return failValue(expression.sourceLocation, "pixel-local input read requires structured image payload metadata.");
                 }
                 const std::string imageResultTypeName = valueTypeKey(payloadType->instructionTexelType);
-                const uint32_t resultId = allocateId();
-                context.body.appendInstruction(spv::OpImageRead, {
-                    getTypeId(imageResultTypeName, expression.sourceLocation),
-                    resultId,
+                const uint32_t resultId = emitResult(context, spv::OpImageRead, getTypeId(imageResultTypeName, expression.sourceLocation), {
                     loadResourceObject(context, resource),
                     getSubpassCoordinateZeroId(expression.sourceLocation),
                 });
                 if (valueTypeVectorWidth(resultType) <= 1u)
                 {
                     const std::string scalarTypeName = valueTypeScalarKey(imageResultTypeName);
-                    const uint32_t componentId = allocateId();
-                    context.body.appendInstruction(spv::OpCompositeExtract, {
-                        getTypeId(scalarTypeName, expression.sourceLocation),
-                        componentId,
-                        resultId,
-                        0u,
-                    });
-                    return adaptValueToType(context,
-                                            makeValue(componentId, scalarTypeName, expression.sourceLocation),
-                                            resultType,
-                                            expression.sourceLocation);
+                    const uint32_t componentId = emitResult(context, spv::OpCompositeExtract, getTypeId(scalarTypeName, expression.sourceLocation), {resultId, 0u});
+                    return adaptValueToType(context, makeValue(componentId, scalarTypeName, expression.sourceLocation), resultType, expression.sourceLocation);
                 }
-                return adaptValueToType(context,
-                                        makeValue(resultId, imageResultTypeName, expression.sourceLocation),
-                                        resultType,
-                                                      expression.sourceLocation);
+                return adaptValueToType(context, makeValue(resultId, imageResultTypeName, expression.sourceLocation), resultType, expression.sourceLocation);
             }
 
-            /** Emits a logical AND of two boolean SSA values. */
-            uint32_t emitBoolAnd(SPIRVFunctionContext &context, uint32_t lhsId, uint32_t rhsId)
+            /** Evaluates one compound assignment binary operation on current and incoming values. */
+            SPIRVValue emitCompoundBinaryValue(SPIRVFunctionContext &context,
+                                               const SPIRVValue &currentValue,
+                                               const SPIRVValue &incomingValue,
+                                               const std::string &operatorName,
+                                               const std::string &computationType,
+                                               const std::string &targetType,
+                                               const UGLIR::SourceLocation &location)
             {
-                const uint32_t resultId = allocateId();
-                context.body.appendInstruction(spv::OpLogicalAnd, {getBoolTypeId(), resultId, lhsId, rhsId});
-                return resultId;
-            }
-
-            /** Returns a zero-safe `max(value, 1u)` value. */
-            uint32_t emitUIntMaxOne(SPIRVFunctionContext &context, uint32_t valueId)
-            {
-                const uint32_t hasValueId = allocateId();
-                context.body.appendInstruction(spv::OpUGreaterThan, {getBoolTypeId(), hasValueId, valueId, getUIntConstant(0)});
-                const uint32_t resultId = allocateId();
-                context.body.appendInstruction(spv::OpSelect, {getUIntTypeId(), resultId, hasValueId, valueId, getUIntConstant(1)});
-                return resultId;
-            }
-
-            /** Extracts one typed field from a draw-info record value. */
-            SPIRVValue emitDrawInfoFieldExtract(SPIRVFunctionContext &context,
-                                                const SPIRVValue &drawInfo,
-                                                const SPIRVDrawInfoField &field,
-                                                const UGLIR::SourceLocation &location)
-            {
-                const uint32_t fieldValueId = allocateId();
-                context.body.appendInstruction(spv::OpCompositeExtract, {
-                    getTypeId(field.typeName, location),
-                    fieldValueId,
-                    drawInfo.id,
-                    field.fieldIndex,
-                });
-                return makeValue(fieldValueId, field.typeName, location);
-            }
-
-            /** Emits a representative component-table storage-buffer load for entity metadata intrinsics. */
-            uint32_t emitComponentTableIndexLoad(SPIRVFunctionContext &context, const UGLIR::SourceLocation &location)
-            {
-                const SPIRVResourceInfo *resource = findComponentScalarUIntBufferResource();
-                if (resource == nullptr || resource->binding == nullptr)
+                std::string binaryOperator = operatorName;
+                if (!binaryOperator.empty() && binaryOperator.back() == '=')
                 {
-                    return getUIntConstant(0);
+                    binaryOperator.pop_back();
                 }
-                const uint32_t resultId = allocateId();
-                context.body.appendInstruction(spv::OpAccessChain, {
-                    resource->elementPointerTypeId,
-                    resultId,
-                    resource->variableId,
-                    getUIntConstant(0),
-                    getUIntConstant(0),
-                });
-                const uint32_t valueId = allocateId();
-                context.body.appendInstruction(spv::OpLoad, {
-                    getTypeId(resource->binding->elementType, location),
-                    valueId,
-                    resultId,
-                });
-                if (UGLIR::scalarKind(mModule, resource->binding->elementType) == UGLIR::ScalarKind::UInt)
+                if (binaryOperator.empty())
                 {
-                    return valueId;
+                    return failValue(location, "compound store operator \"" + operatorName + "\" is not supported by direct SPIR-V emission.");
                 }
-                return getUIntConstant(0);
-            }
-
-            /** Emits an overloaded UGL operator helper as the equivalent SPIR-V arithmetic operation. */
-            SPIRVValue emitOperatorFunctionCall(SPIRVFunctionContext &context, const UGLIR::Expression &expression)
-            {
-                if (expression.operands.empty())
-                {
-                    addDiagnostic(expression.sourceLocation, "operator helper call \"" + expression.name + "\" of type \"" + expression.type + "\" is missing operands.");
-                    return {};
-                }
-                std::string compoundOperatorName;
-                const std::string &callName = expression.name;
-                if (callName.find("operator+=") != std::string::npos)
-                {
-                    compoundOperatorName = "+";
-                }
-                else if (callName.find("operator-=") != std::string::npos)
-                {
-                    compoundOperatorName = "-";
-                }
-                else if (callName.find("operator*=") != std::string::npos)
-                {
-                    compoundOperatorName = "*";
-                }
-                else if (callName.find("operator/=") != std::string::npos)
-                {
-                    compoundOperatorName = "/";
-                }
-                if (!compoundOperatorName.empty())
-                {
-                    if (expression.operands.size() < 2u)
-                    {
-                        addDiagnostic(expression.sourceLocation, "compound operator helper call \"" + expression.name + "\" is missing its right-hand operand.");
-                        return {};
-                    }
-                    const SPIRVValue pointer = emitLValue(context, expression.operands[0]);
-                    const std::string valueTypeName = storageValueTypeName(pointer.typeName);
-                    const SPIRVValue current = loadIfPointer(context, pointer, expression.operands[0].sourceLocation);
-                    const SPIRVValue rhs = adaptValueToType(context, emitRValue(context, expression.operands[1]), valueTypeName, expression.operands[1].sourceLocation);
-                    UGLIR::Expression binaryExpression;
-                    binaryExpression.kind = UGLIR::ExpressionKind::Binary;
-                    binaryExpression.type = valueTypeName;
-                    binaryExpression.operatorName = compoundOperatorName;
-                    binaryExpression.sourceLocation = expression.sourceLocation;
-                    const uint32_t resultId = allocateId();
-                    context.body.appendInstruction(getBinaryOpcode(binaryExpression, valueTypeName), {
-                        getTypeId(valueTypeName, expression.sourceLocation),
-                        resultId,
-                        current.id,
-                        rhs.id,
-                    });
-                    const SPIRVValue result = makeValue(resultId, valueTypeName, expression.sourceLocation);
-                    emitTypedStore(context, pointer, result, expression.sourceLocation);
-                    return result;
-                }
-                std::string operatorName;
-                if (callName.find("operator+") != std::string::npos)
-                {
-                    operatorName = "+";
-                }
-                else if (callName.find("operator-") != std::string::npos)
-                {
-                    operatorName = "-";
-                }
-                else if (callName.find("operator*") != std::string::npos)
-                {
-                    operatorName = "*";
-                }
-                else if (callName.find("operator/") != std::string::npos)
-                {
-                    operatorName = "/";
-                }
-                else if (expression.name == "+" || expression.name == "-" || expression.name == "*" || expression.name == "/")
-                {
-                    operatorName = expression.name;
-                }
-                if (operatorName.empty() || expression.operands.size() < 2u)
-                {
-                    return emitRValue(context, expression.operands.front());
-                }
-                UGLIR::Expression binaryExpression = expression;
-                binaryExpression.kind = UGLIR::ExpressionKind::Binary;
-                binaryExpression.operatorName = operatorName;
-                binaryExpression.type = valueTypeKeyForName(expression.type);
-                return emitBinaryExpression(context, binaryExpression);
+                const std::string valueTypeName = computationType.empty() ? targetType : valueTypeKeyForName(computationType);
+                const SPIRVValue lhs = adaptValueToType(context, currentValue, valueTypeName, location);
+                const SPIRVValue rhs = adaptValueToType(context, incomingValue, valueTypeName, location);
+                const spv::Op opcode = getBinaryOpcode(binaryOperator, valueTypeName, location);
+                const uint32_t resultId = emitResult(context, opcode, getTypeId(valueTypeName, location), {lhs.id, rhs.id});
+                return adaptValueToType(context, makeValue(resultId, valueTypeName, location), targetType, location);
             }
 
             /** Emits a native floating-point vector-times-scalar multiply while preserving the shader-visible vector result type. */
@@ -7840,17 +6354,10 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                                        const UGLIR::SourceLocation &expressionLocation)
             {
                 const std::string canonicalVectorTypeName = valueTypeKeyForName(vectorTypeName);
-                const std::string scalarTypeName = valueTypeScalarKey(canonicalVectorTypeName);
                 const SPIRVValue vectorValue = adaptValueToType(context, rawVector, canonicalVectorTypeName, vectorLocation);
-                const SPIRVValue scalarValue = adaptValueToType(context, rawScalar, scalarTypeName, scalarLocation);
-                const uint32_t resultId = allocateId();
-                context.body.appendInstruction(spv::OpVectorTimesScalar, {
-                    getTypeId(resultTypeName, expressionLocation),
-                    resultId,
-                    vectorValue.id,
-                    scalarValue.id,
-                });
-                return makeValue(resultId, resultTypeName, expressionLocation);
+                const SPIRVValue scalarValue = adaptValueToType(context, rawScalar, valueTypeScalarKey(canonicalVectorTypeName), scalarLocation);
+                const uint32_t resultId = emitResult(context, spv::OpVectorTimesScalar, getTypeId(canonicalVectorTypeName, expressionLocation), {vectorValue.id, scalarValue.id});
+                return adaptValueToType(context, makeValue(resultId, canonicalVectorTypeName, expressionLocation), resultTypeName, expressionLocation);
             }
 
             /** Loads the object held by a UniformConstant resource variable. */
@@ -7860,9 +6367,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 {
                     return loadResourceObjectAtIndex(context, resource, getUIntConstant(0));
                 }
-                const uint32_t objectId = allocateId();
-                context.body.appendInstruction(spv::OpLoad, {resource.objectTypeId, objectId, resource.variableId});
-                return objectId;
+                return emitResult(context, spv::OpLoad, resource.objectTypeId, {resource.variableId});
             }
 
             /** Loads one object from a UniformConstant descriptor array resource. */
@@ -7877,33 +6382,23 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 {
                     if (storage)
                     {
-                        mCapabilityTracker.ensureStorageImageArrayNonUniformIndexingCapability();
+                        mCapabilityTracker.require(spv::CapabilityStorageImageArrayNonUniformIndexing);
                     }
                     else
                     {
-                        mCapabilityTracker.ensureSampledImageArrayNonUniformIndexingCapability();
+                        mCapabilityTracker.require(spv::CapabilitySampledImageArrayNonUniformIndexing);
                     }
                     decorateNonUniformId(indexId);
                 }
                 else
                 {
-                    mCapabilityTracker.ensureImageArrayDynamicIndexingCapability(storage);
+                    mCapabilityTracker.require(storage ? spv::CapabilityStorageImageArrayDynamicIndexing : spv::CapabilitySampledImageArrayDynamicIndexing);
                 }
-                const uint32_t pointerId = allocateId();
-                context.body.appendInstruction(spv::OpAccessChain, {
-                    resource.elementPointerTypeId,
-                    pointerId,
-                    resource.variableId,
-                    indexId,
-                });
+                const uint32_t pointerId = emitResult(context, spv::OpAccessChain, resource.elementPointerTypeId, {resource.variableId, indexId});
+                const uint32_t objectId = emitResult(context, spv::OpLoad, resource.objectTypeId, {pointerId});
                 if (nonUniform)
                 {
                     decorateNonUniformId(pointerId);
-                }
-                const uint32_t objectId = allocateId();
-                context.body.appendInstruction(spv::OpLoad, {resource.objectTypeId, objectId, pointerId});
-                if (nonUniform)
-                {
                     decorateNonUniformId(objectId);
                 }
                 return objectId;
@@ -7925,7 +6420,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
             /** Recognizes expressions derived solely from uniform root Args and constants; unknown locals remain conservative. */
             bool isUniformArgumentExpression(const SPIRVFunctionContext &context, const UGLIR::Expression &expression) const
             {
-                if (expression.kind == UGLIR::ExpressionKind::Literal || expression.kind == UGLIR::ExpressionKind::ThisRef)
+                if (expression.kind == UGLIR::ExpressionKind::Literal)
                 {
                     return true;
                 }
@@ -7949,7 +6444,6 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 case UGLIR::ExpressionKind::MemberRef:
                 case UGLIR::ExpressionKind::Subscript:
                 case UGLIR::ExpressionKind::Cast:
-                case UGLIR::ExpressionKind::Load:
                 case UGLIR::ExpressionKind::Construct:
                 case UGLIR::ExpressionKind::Binary:
                 case UGLIR::ExpressionKind::Unary:
@@ -7972,13 +6466,20 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                                      const UGLIR::Expression &resourceExpression,
                                                      const SPIRVResourceInfo &resource)
             {
+                if (resourceExpression.kind == UGLIR::ExpressionKind::DeclRef)
+                {
+                    const auto aliasIter = context.resourceObjectAliases.find(resourceExpression.name);
+                    if (aliasIter != context.resourceObjectAliases.end())
+                    {
+                        return aliasIter->second.id;
+                    }
+                }
                 if (mModule.reflection.arguments.enabled)
                 {
                     const auto index = emitRValue(context, resourceExpression);
                     return loadResourceObjectAtIndex(context, resource, index.id, !isUniformArgumentExpression(context, resourceExpression));
                 }
                 if ((resourceExpression.kind == UGLIR::ExpressionKind::Cast ||
-                     resourceExpression.kind == UGLIR::ExpressionKind::Load ||
                      resourceExpression.kind == UGLIR::ExpressionKind::Construct) &&
                     !resourceExpression.operands.empty())
                 {
@@ -7995,14 +6496,6 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                                                   uintTypeKey(),
                                                                   resourceExpression.operands[1].sourceLocation);
                         return loadResourceObjectAtIndex(context, resource, index.id);
-                    }
-                }
-                if (resourceExpression.kind == UGLIR::ExpressionKind::DeclRef)
-                {
-                    const auto aliasIter = context.resourceObjectAliases.find(resourceExpression.name);
-                    if (aliasIter != context.resourceObjectAliases.end())
-                    {
-                        return aliasIter->second.id;
                     }
                 }
                 return loadResourceObject(context, resource);
@@ -8033,13 +6526,11 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (resource.binding == nullptr || resource.binding->kind != UGLIR::ResourceKind::StorageTexture)
                 {
-                    addDiagnostic(expression.sourceLocation, "texture write is only supported on storage texture resources in direct SPIR-V emission.");
-                    return {};
+                    return failValue(expression.sourceLocation, "texture write is only supported on storage texture resources in direct SPIR-V emission.");
                 }
                 if (expression.operands.size() < 3u)
                 {
-                    addDiagnostic(expression.sourceLocation, "storage texture write is missing coordinate or value operands.");
-                    return {};
+                    return failValue(expression.sourceLocation, "storage texture write is missing coordinate or value operands.");
                 }
                 const uint32_t imageId = loadResourceObjectForExpression(context, expression.operands.front(), resource);
                 const bool isArrayTexture = resource.binding->textureDimension == UGLIR::TextureDimension::Texture2DArray;
@@ -8050,93 +6541,111 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                                                                           describeTypeName(expression.operands[valueOperandIndex].type));
                 if (!payloadType.has_value())
                 {
-                    addDiagnostic(expression.sourceLocation, "storage texture write requires structured image payload metadata.");
-                    return {};
+                    return failValue(expression.sourceLocation, "storage texture write requires structured image payload metadata.");
                 }
-                const SPIRVValue value = adaptValueToType(context,
-                                                          emitRValue(context, expression.operands[valueOperandIndex]),
-                                                          valueTypeKey(payloadType->visibleValueType),
-                                                          expression.operands[valueOperandIndex].sourceLocation);
+                const SPIRVValue rawTexel = emitRValue(context, expression.operands[valueOperandIndex]);
+                const std::string instructionTexelType = valueTypeKey(payloadType->instructionTexelType);
+                const std::string rawTexelType = valueTypeKeyForName(rawTexel.typeName);
+                const uint32_t rawWidth = valueTypeVectorWidth(rawTexelType);
+                SPIRVValue value;
+                if (rawWidth == 1u || rawWidth >= 4u)
+                {
+                    value = adaptValueToType(context, rawTexel, instructionTexelType, expression.operands[valueOperandIndex].sourceLocation);
+                }
+                else
+                {
+                    const std::string targetScalar = valueTypeScalarKey(instructionTexelType);
+                    const std::string rawScalar = valueTypeScalarKey(rawTexelType);
+                    const uint32_t rawScalarTypeId = getTypeId(rawScalar, expression.operands[valueOperandIndex].sourceLocation);
+                    const uint32_t zeroScalarId = getScalarZeroOrOneConstantId(payloadType->sampledScalarKind, false);
+                    std::vector<uint32_t> components;
+                    components.reserve(4u);
+                    for (uint32_t c = 0u; c < rawWidth; ++c)
+                    {
+                        const uint32_t extracted = emitResult(context, spv::OpCompositeExtract, rawScalarTypeId, {rawTexel.id, c});
+                        components.push_back(convertScalarValueToType(context, makeValue(extracted, rawScalar, expression.operands[valueOperandIndex].sourceLocation), targetScalar, expression.operands[valueOperandIndex].sourceLocation).id);
+                    }
+                    while (components.size() < 4u)
+                    {
+                        components.push_back(zeroScalarId);
+                    }
+                    value = emitVectorValueFromComponents(context, instructionTexelType, components, expression.operands[valueOperandIndex].sourceLocation);
+                }
                 context.body.appendInstruction(spv::OpImageWrite, {imageId, coordinate.id, value.id});
                 return makeVoidValue();
             }
 
             /** Emits a vector or scalar construction expression. */
             /** Emits matrix construction operands into rows and assembles the matrix value. Returns true when the expression is a matrix construct and result was stored. */
-            bool emitMatrixConstruct(SPIRVFunctionContext &context, const UGLIR::Expression &expression, SPIRVValue &result, const std::optional<SPIRVMatrixShape> &matrixShape, const std::string &resultType, uint32_t resultId)
+            bool emitMatrixConstruct(SPIRVFunctionContext &context, const UGLIR::Expression &expression, SPIRVValue &result, const SPIRVMatrixShape &matrixShape)
             {
-                if (const std::optional<SPIRVMatrixShape> matrixShape = matrixShapeForRegisteredType(resultType))
+                std::vector<SPIRVValue> rowValues;
+                if (expression.operands.size() == matrixShape.rowCount)
                 {
-                    std::vector<SPIRVValue> rowValues;
-                    if (expression.operands.size() == matrixShape->rowCount)
+                    for (const UGLIR::Expression &operand : expression.operands)
                     {
-                        for (const UGLIR::Expression &operand : expression.operands)
+                        rowValues.push_back(adaptValueToType(context,
+                                                             emitRValue(context, operand),
+                                                             matrixShape.rowVectorTypeName,
+                                                             operand.sourceLocation));
+                    }
+                }
+                else if (expression.operands.size() == 1u)
+                {
+                    const SPIRVValue scalarValue = adaptValueToType(context,
+                                                                    emitRValue(context, expression.operands.front()),
+                                                                    matrixShape.scalarTypeName,
+                                                                    expression.operands.front().sourceLocation);
+                    const SPIRVValue zeroValue = makeValue(getDefaultValueId(matrixShape.scalarTypeName, expression.sourceLocation),
+                                                           matrixShape.scalarTypeName,
+                                                           expression.sourceLocation);
+                    for (uint32_t rowIndex = 0; rowIndex < matrixShape.rowCount; ++rowIndex)
+                    {
+                        std::vector<uint32_t> rowComponents;
+                        rowComponents.reserve(matrixShape.columnCount);
+                        for (uint32_t columnIndex = 0; columnIndex < matrixShape.columnCount; ++columnIndex)
                         {
-                            rowValues.push_back(adaptValueToType(context,
-                                                                 emitRValue(context, operand),
-                                                                 matrixShape->rowVectorTypeName,
-                                                                 operand.sourceLocation));
+                            rowComponents.push_back((rowIndex == columnIndex ? scalarValue : zeroValue).id);
                         }
+                        rowValues.push_back(emitVectorValueFromComponents(context,
+                                                                          matrixShape.rowVectorTypeName,
+                                                                          rowComponents,
+                                                                          expression.operands.front().sourceLocation));
                     }
-                    else if (expression.operands.size() == 1u)
+                }
+                else if (expression.operands.size() == matrixShape.rowCount * matrixShape.columnCount)
+                {
+                    size_t operandIndex = 0;
+                    for (uint32_t rowIndex = 0; rowIndex < matrixShape.rowCount; ++rowIndex)
                     {
-                        const SPIRVValue scalarValue = adaptValueToType(context,
-                                                                        emitRValue(context, expression.operands.front()),
-                                                                        matrixShape->scalarTypeName,
-                                                                        expression.operands.front().sourceLocation);
-                        const SPIRVValue zeroValue = makeValue(getDefaultValueId(matrixShape->scalarTypeName, expression.sourceLocation),
-                                                               matrixShape->scalarTypeName,
-                                                               expression.sourceLocation);
-                        for (uint32_t rowIndex = 0; rowIndex < matrixShape->rowCount; ++rowIndex)
+                        std::vector<uint32_t> rowComponents;
+                        for (uint32_t columnIndex = 0; columnIndex < matrixShape.columnCount; ++columnIndex)
                         {
-                            std::vector<uint32_t> rowComponents;
-                            rowComponents.reserve(matrixShape->columnCount);
-                            for (uint32_t columnIndex = 0; columnIndex < matrixShape->columnCount; ++columnIndex)
-                            {
-                                rowComponents.push_back((rowIndex == columnIndex ? scalarValue : zeroValue).id);
-                            }
-                            rowValues.push_back(emitVectorValueFromComponents(context,
-                                                                              matrixShape->rowVectorTypeName,
-                                                                              rowComponents,
-                                                                              expression.operands.front().sourceLocation));
+                            const UGLIR::Expression &operand = expression.operands[operandIndex++];
+                            rowComponents.push_back(adaptValueToType(context,
+                                                                     emitRValue(context, operand),
+                                                                     matrixShape.scalarTypeName,
+                                                                     operand.sourceLocation)
+                                                        .id);
                         }
+                        rowValues.push_back(emitVectorValueFromComponents(context,
+                                                                          matrixShape.rowVectorTypeName,
+                                                                          rowComponents,
+                                                                          expression.sourceLocation));
                     }
-                    else if (expression.operands.size() == matrixShape->rowCount * matrixShape->columnCount)
-                    {
-                        size_t operandIndex = 0;
-                        for (uint32_t rowIndex = 0; rowIndex < matrixShape->rowCount; ++rowIndex)
-                        {
-                            std::vector<uint32_t> rowComponents;
-                            for (uint32_t columnIndex = 0; columnIndex < matrixShape->columnCount; ++columnIndex)
-                            {
-                                const UGLIR::Expression &operand = expression.operands[operandIndex++];
-                                rowComponents.push_back(adaptValueToType(context,
-                                                                         emitRValue(context, operand),
-                                                                         matrixShape->scalarTypeName,
-                                                                         operand.sourceLocation)
-                                                            .id);
-                            }
-                            rowValues.push_back(emitVectorValueFromComponents(context,
-                                                                              matrixShape->rowVectorTypeName,
-                                                                              rowComponents,
-                                                                              expression.sourceLocation));
-                        }
-                    }
-                    else
-                    {
-                        addDiagnostic(expression.sourceLocation, "matrix construction received an unsupported operand shape.");
-                        result = {};
-                        return true;
-                    }
-                    result = emitMatrixValueFromRows(context, expression.type, rowValues, expression.sourceLocation);
+                }
+                else
+                {
+                    addDiagnostic(expression.sourceLocation, "matrix construction received an unsupported operand shape.");
+                    result = {};
                     return true;
                 }
-
-                return false;
+                result = emitMatrixValueFromRows(context, expression.type, rowValues, expression.sourceLocation);
+                return true;
             }
 
             /** Emits vector-from-components construction through the emitted operand table. Returns true when the kind matched and result was stored. */
-            bool emitVectorComponentsConstruct(SPIRVFunctionContext &context, const UGLIR::Expression &expression, SPIRVValue &result, const std::string &resultType, uint32_t resultId)
+            bool emitVectorComponentsConstruct(SPIRVFunctionContext &context, const UGLIR::Expression &expression, SPIRVValue &result, const std::string &resultType)
             {
                 {
                     std::vector<uint32_t> componentIds;
@@ -8202,13 +6711,11 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 {
                     return emitRValue(context, expression.operands.front());
                 }
-                std::vector<uint32_t> operands;
-                const uint32_t resultId = allocateId();
                 std::string resultType = valueTypeKeyForName(expression.type);
                 SPIRVValue result;
                 if (const std::optional<SPIRVMatrixShape> matrixShape = matrixShapeForRegisteredType(resultType))
                 {
-                    if (emitMatrixConstruct(context, expression, result, matrixShape, resultType, resultId))
+                    if (emitMatrixConstruct(context, expression, result, *matrixShape))
                     {
                         return result;
                     }
@@ -8229,21 +6736,18 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     return broadcastScalarValueToVector(context, value, resultType, expression.operands.front().sourceLocation);
                 }
                 if (expression.constructInfo.kind == UGLIR::ConstructKind::VectorFromComponents &&
-                    emitVectorComponentsConstruct(context, expression, result, resultType, resultId))
+                    emitVectorComponentsConstruct(context, expression, result, resultType))
                 {
                     return result;
                 }
 
-                const uint32_t constructTypeId = getTypeId(resultType, expression.sourceLocation);
-                operands.push_back(constructTypeId);
-                operands.push_back(resultId);
+                std::vector<uint32_t> elementIds;
+                elementIds.reserve(expression.operands.size());
                 for (const UGLIR::Expression &operand : expression.operands)
                 {
-                    SPIRVValue value = emitRValue(context, operand);
-                    operands.push_back(value.id);
+                    elementIds.push_back(emitRValue(context, operand).id);
                 }
-                context.body.appendInstruction(spv::OpCompositeConstruct, operands);
-                return makeValue(resultId, resultType, expression.sourceLocation);
+                return makeValue(emitResultVec(context, spv::OpCompositeConstruct, getTypeId(resultType, expression.sourceLocation), elementIds), resultType, expression.sourceLocation);
             }
 
             /** Emits an arithmetic or comparison binary expression. */
@@ -8251,8 +6755,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (expression.operands.size() < 2u)
                 {
-                    addDiagnostic(expression.sourceLocation, "binary expression is missing one or both operands.");
-                    return {};
+                    return failValue(expression.sourceLocation, "binary expression is missing one or both operands.");
                 }
                 std::string resultType = valueTypeKeyForName(expression.type);
                 if (!expression.isEagerLogical && (expression.operatorName == "||" || expression.operatorName == "&&"))
@@ -8274,11 +6777,14 @@ namespace UGLC::CodeGen::SPIRVEmitter
                                                             emitRValue(context, expression.operands[1]),
                                                             boolTypeKey(), expression.operands[1].sourceLocation);
                     const uint32_t rhsBlock = context.currentBlockId;
+                    const bool rhsReachesMerge = !context.blockTerminated;
                     branchTo(context, mergeLabel);
                     beginBlock(context, mergeLabel);
-                    const uint32_t resultId = allocateId();
-                    context.body.appendInstruction(spv::OpPhi,
-                                                   {getBoolTypeId(), resultId, lhs.id, lhsBlock, rhs.id, rhsBlock});
+                    if (!rhsReachesMerge)
+                    {
+                        return makeValue(lhs.id, boolTypeKey(), expression.sourceLocation);
+                    }
+                    const uint32_t resultId = emitResult(context, spv::OpPhi, getBoolTypeId(), {lhs.id, lhsBlock, rhs.id, rhsBlock});
                     return makeValue(resultId, boolTypeKey(), expression.sourceLocation);
                 }
                 const SPIRVValue rawLhs = emitRValue(context, expression.operands[0]);
@@ -8351,49 +6857,10 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 const SPIRVValue rhs = operationUsesVector && expression.operands[1].kind == UGLIR::ExpressionKind::Literal
                                            ? broadcastScalarValueToVector(context, rawRhs, operandTypeName, expression.operands[1].sourceLocation)
                                            : adaptValueToType(context, rawRhs, operandTypeName, expression.operands[1].sourceLocation);
-                const uint32_t resultId = allocateId();
                 const std::string operationResultType = comparisonOperation ? resultType : operandTypeName;
                 const uint32_t resultTypeId = getTypeId(operationResultType, expression.sourceLocation);
-                if (expression.operatorName == "/" &&
-                    expression.operands[1].kind == UGLIR::ExpressionKind::Literal &&
-                    isFloatLikeScalarOrVectorValue(operandTypeName))
-                {
-                    const float divisor = std::strtof(expression.operands[1].value.c_str(), nullptr);
-                    if (divisor != 0.0f)
-                    {
-                        char reciprocalLiteral[64] = {};
-                        std::snprintf(reciprocalLiteral, sizeof(reciprocalLiteral), "%.9g", 1.0f / divisor);
-                        const std::string operandScalarType = valueTypeScalarKey(operandTypeName);
-                        const SPIRVValue reciprocal{
-                            .id = isHalfScalarValue(operandScalarType) ? getHalfConstant(reciprocalLiteral) : getFloatConstant(reciprocalLiteral),
-                            .typeName = operandScalarType,
-                        };
-                        if (operationUsesVector)
-                        {
-                            return emitVectorTimesScalarExpression(context,
-                                                                   rawLhs,
-                                                                   reciprocal,
-                                                                   operandTypeName,
-                                                                   resultType,
-                                                                   expression.operands[0].sourceLocation,
-                                                                   expression.operands[1].sourceLocation,
-                                                                   expression.sourceLocation);
-                        }
-                        const SPIRVValue reciprocalOperand = operationUsesVector
-                                                                 ? broadcastScalarValueToVector(context,
-                                                                                                reciprocal,
-                                                                                                operandTypeName,
-                                                                                                expression.operands[1].sourceLocation)
-                                                                 : adaptValueToType(context,
-                                                                                    reciprocal,
-                                                                                    operandTypeName,
-                                                                                    expression.operands[1].sourceLocation);
-                        context.body.appendInstruction(spv::OpFMul, {resultTypeId, resultId, lhs.id, reciprocalOperand.id});
-                        return adaptValueToType(context, makeValue(resultId, operationResultType, expression.sourceLocation), resultType, expression.sourceLocation);
-                    }
-                }
-                const spv::Op opcode = getBinaryOpcode(expression, operandTypeName);
-                context.body.appendInstruction(opcode, {resultTypeId, resultId, lhs.id, rhs.id});
+                const spv::Op opcode = getBinaryOpcode(expression.operatorName, operandTypeName, expression.sourceLocation);
+                const uint32_t resultId = emitResult(context, opcode, resultTypeId, {lhs.id, rhs.id});
                 if (comparisonOperation)
                 {
                     return makeValue(resultId, resultType, expression.sourceLocation);
@@ -8401,111 +6868,46 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 return adaptValueToType(context, makeValue(resultId, operationResultType, expression.sourceLocation), resultType, expression.sourceLocation);
             }
 
-            /** Returns the SPIR-V opcode for one supported UGLIR binary expression. */
-            spv::Op getBinaryOpcode(const UGLIR::Expression &expression, const std::string &operandTypeName)
+            /** Returns the SPIR-V opcode for one supported UGLIR binary operator and operand type. */
+            spv::Op getBinaryOpcode(const std::string &operatorName, const std::string &operandTypeName, const UGLIR::SourceLocation &location)
             {
-                if (expression.operatorName == "+")
+                static constexpr std::array<BinaryOpcodeRule, 18> kBinaryOpcodeRules{{
+                    {"+", spv::OpFAdd, spv::OpIAdd, spv::OpIAdd, spv::OpIAdd},
+                    {"-", spv::OpFSub, spv::OpISub, spv::OpISub, spv::OpISub},
+                    {"*", spv::OpFMul, spv::OpIMul, spv::OpIMul, spv::OpIMul},
+                    {"/", spv::OpFDiv, spv::OpUDiv, spv::OpSDiv, spv::OpSDiv},
+                    {"%", spv::OpSRem, spv::OpUMod, spv::OpSRem, spv::OpSRem},
+                    {"<", spv::OpFOrdLessThan, spv::OpULessThan, spv::OpSLessThan, spv::OpSLessThan},
+                    {">", spv::OpFOrdGreaterThan, spv::OpUGreaterThan, spv::OpSGreaterThan, spv::OpSGreaterThan},
+                    {"<=", spv::OpFOrdLessThanEqual, spv::OpULessThanEqual, spv::OpSLessThanEqual, spv::OpSLessThanEqual},
+                    {">=", spv::OpFOrdGreaterThanEqual, spv::OpUGreaterThanEqual, spv::OpSGreaterThanEqual, spv::OpSGreaterThanEqual},
+                    {"==", spv::OpFOrdEqual, spv::OpIEqual, spv::OpIEqual, spv::OpLogicalEqual},
+                    {"!=", spv::OpFUnordNotEqual, spv::OpINotEqual, spv::OpINotEqual, spv::OpLogicalNotEqual},
+                    {"&", spv::OpBitwiseAnd, spv::OpBitwiseAnd, spv::OpBitwiseAnd, spv::OpBitwiseAnd},
+                    {"|", spv::OpBitwiseOr, spv::OpBitwiseOr, spv::OpBitwiseOr, spv::OpBitwiseOr},
+                    {"^", spv::OpBitwiseXor, spv::OpBitwiseXor, spv::OpBitwiseXor, spv::OpBitwiseXor},
+                    {"<<", spv::OpShiftLeftLogical, spv::OpShiftLeftLogical, spv::OpShiftLeftLogical, spv::OpShiftLeftLogical},
+                    {">>", spv::OpShiftRightArithmetic, spv::OpShiftRightLogical, spv::OpShiftRightArithmetic, spv::OpShiftRightArithmetic},
+                    {"||", spv::OpLogicalOr, spv::OpLogicalOr, spv::OpLogicalOr, spv::OpLogicalOr},
+                    {"&&", spv::OpLogicalAnd, spv::OpLogicalAnd, spv::OpLogicalAnd, spv::OpLogicalAnd},
+                }};
+                for (const BinaryOpcodeRule &rule : kBinaryOpcodeRules)
                 {
-                    return isFloatLikeScalarOrVectorValue(operandTypeName) ? spv::OpFAdd : spv::OpIAdd;
-                }
-                if (expression.operatorName == "-")
-                {
-                    return isFloatLikeScalarOrVectorValue(operandTypeName) ? spv::OpFSub : spv::OpISub;
-                }
-                if (expression.operatorName == "*")
-                {
-                    return isFloatLikeScalarOrVectorValue(operandTypeName) ? spv::OpFMul : spv::OpIMul;
-                }
-                if (expression.operatorName == "/")
-                {
-                    if (isFloatLikeScalarOrVectorValue(operandTypeName))
+                    if (operatorName != rule.operatorName)
                     {
-                        return spv::OpFDiv;
+                        continue;
                     }
-                    return isUnsignedIntegerOrVectorTypeName(operandTypeName) ? spv::OpUDiv : spv::OpSDiv;
-                }
-                if (expression.operatorName == "%")
-                {
-                    return isUnsignedIntegerOrVectorTypeName(operandTypeName) ? spv::OpUMod : spv::OpSRem;
-                }
-                if (expression.operatorName == "<")
-                {
-                    if (isFloatLikeScalarOrVectorValue(operandTypeName))
-                    {
-                        return spv::OpFOrdLessThan;
-                    }
-                    return isUnsignedIntegerOrVectorTypeName(operandTypeName) ? spv::OpULessThan : spv::OpSLessThan;
-                }
-                if (expression.operatorName == ">")
-                {
-                    if (isFloatLikeScalarOrVectorValue(operandTypeName))
-                    {
-                        return spv::OpFOrdGreaterThan;
-                    }
-                    return isUnsignedIntegerOrVectorTypeName(operandTypeName) ? spv::OpUGreaterThan : spv::OpSGreaterThan;
-                }
-                if (expression.operatorName == "<=")
-                {
-                    if (isFloatLikeScalarOrVectorValue(operandTypeName))
-                    {
-                        return spv::OpFOrdLessThanEqual;
-                    }
-                    return isUnsignedIntegerOrVectorTypeName(operandTypeName) ? spv::OpULessThanEqual : spv::OpSLessThanEqual;
-                }
-                if (expression.operatorName == ">=")
-                {
-                    if (isFloatLikeScalarOrVectorValue(operandTypeName))
-                    {
-                        return spv::OpFOrdGreaterThanEqual;
-                    }
-                    return isUnsignedIntegerOrVectorTypeName(operandTypeName) ? spv::OpUGreaterThanEqual : spv::OpSGreaterThanEqual;
-                }
-                if (expression.operatorName == "==")
-                {
                     if (isBooleanScalarOrVectorValue(operandTypeName))
                     {
-                        return spv::OpLogicalEqual;
+                        return rule.boolOp;
                     }
-                    return isFloatLikeScalarOrVectorValue(operandTypeName) ? spv::OpFOrdEqual : spv::OpIEqual;
-                }
-                if (expression.operatorName == "!=")
-                {
-                    if (isBooleanScalarOrVectorValue(operandTypeName))
+                    if (isFloatLikeScalarOrVectorValue(operandTypeName))
                     {
-                        return spv::OpLogicalNotEqual;
+                        return rule.floatOp;
                     }
-                    return isFloatLikeScalarOrVectorValue(operandTypeName) ? spv::OpFOrdNotEqual : spv::OpINotEqual;
+                    return isUnsignedIntegerOrVectorTypeName(operandTypeName) ? rule.uintOp : rule.sintOp;
                 }
-                if (expression.operatorName == "&")
-                {
-                    return spv::OpBitwiseAnd;
-                }
-                if (expression.operatorName == "|")
-                {
-                    return spv::OpBitwiseOr;
-                }
-                if (expression.operatorName == "^")
-                {
-                    return spv::OpBitwiseXor;
-                }
-                if (expression.operatorName == "<<")
-                {
-                    return spv::OpShiftLeftLogical;
-                }
-                if (expression.operatorName == ">>")
-                {
-                    return isUnsignedIntegerOrVectorTypeName(operandTypeName) ? spv::OpShiftRightLogical : spv::OpShiftRightArithmetic;
-                }
-                if (expression.operatorName == "||")
-                {
-                    return spv::OpLogicalOr;
-                }
-                if (expression.operatorName == "&&")
-                {
-                    return spv::OpLogicalAnd;
-                }
-
-                addDiagnostic(expression.sourceLocation, "unsupported binary operator \"" + expression.operatorName + "\" for direct SPIR-V emission.");
+                addDiagnostic(location, "unsupported binary operator \"" + operatorName + "\" for direct SPIR-V emission.");
                 return spv::OpIAdd;
             }
 
@@ -8514,8 +6916,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (expression.operands.empty())
                 {
-                    addDiagnostic(expression.sourceLocation, "unary expression is missing its operand.");
-                    return {};
+                    return failValue(expression.sourceLocation, "unary expression is missing its operand.");
                 }
                 if (expression.operatorName == "++" || expression.operatorName == "--")
                 {
@@ -8523,51 +6924,44 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     const std::string valueTypeName = storageValueTypeName(pointer.typeName);
                     const SPIRVValue current = loadIfPointer(context, pointer, expression.sourceLocation);
                     const std::string canonicalValueType = valueTypeKeyForName(valueTypeName);
-                    const uint32_t oneId = isFloatScalarValue(canonicalValueType)
-                                               ? getFloatConstant("1.0")
-                                               : (isHalfScalarValue(canonicalValueType)
-                                                      ? getHalfConstant("1.0")
-                                                      : (isSignedIntegerScalarValue(canonicalValueType) ? getIntConstant(1) : getUIntConstant(1)));
+                    const uint32_t oneId = getScalarZeroOrOneConstantId(valueTypeScalarKind(canonicalValueType), true);
                     const spv::Op arithmeticOp = isFloatLikeScalarValue(canonicalValueType)
                                                      ? (expression.operatorName == "++" ? spv::OpFAdd : spv::OpFSub)
                                                      : (expression.operatorName == "++" ? spv::OpIAdd : spv::OpISub);
-                    const uint32_t resultId = allocateId();
-                    context.body.appendInstruction(arithmeticOp, {
-                        getTypeId(valueTypeName, expression.sourceLocation),
-                        resultId,
-                        current.id,
-                        oneId,
-                    });
+                    const uint32_t resultId = emitResult(context, arithmeticOp, getTypeId(valueTypeName, expression.sourceLocation), {current.id, oneId});
                     const SPIRVValue incremented{.id = resultId, .typeName = valueTypeName};
                     emitTypedStore(context, pointer, incremented, expression.sourceLocation);
                     return expression.isPostfix ? current : incremented;
                 }
 
                 const SPIRVValue operand = emitRValue(context, expression.operands.front());
-                const uint32_t resultId = allocateId();
+                if (expression.operatorName == "+")
+                {
+                    const std::string targetType = hasScalarOrVectorValueType(expression.type)
+                                                       ? valueTypeKeyForName(expression.type)
+                                                       : valueTypeKeyForName(operand.typeName);
+                    return adaptValueToType(context, operand, targetType, expression.sourceLocation);
+                }
                 if (expression.operatorName == "!")
                 {
-                    context.body.appendInstruction(spv::OpLogicalNot, {getBoolTypeId(), resultId, operand.id});
-                    return makeValue(resultId, boolTypeKey(), expression.sourceLocation);
+                    const uint32_t width = valueTypeVectorWidth(operand.typeName);
+                    const std::string boolTargetType = width > 1u ? vectorKeyForScalar(boolTypeKey(), width) : boolTypeKey();
+                    const SPIRVValue boolOperand = adaptValueToType(context, operand, boolTargetType, expression.operands.front().sourceLocation);
+                    return makeValue(emitResult(context, spv::OpLogicalNot, getTypeId(boolTargetType, expression.sourceLocation), {boolOperand.id}), boolTargetType, expression.sourceLocation);
                 }
                 if (expression.operatorName == "-")
                 {
-                    context.body.appendInstruction(isFloatLikeScalarOrVectorValue(operand.typeName) ? spv::OpFNegate : spv::OpSNegate, {
-                        getTypeId(valueTypeKeyForName(expression.type), expression.sourceLocation),
-                        resultId,
-                        operand.id,
-                    });
-                    return makeValue(resultId, valueTypeKeyForName(expression.type), expression.sourceLocation);
+                    const std::string targetType = hasScalarOrVectorValueType(expression.type)
+                                                       ? valueTypeKeyForName(expression.type)
+                                                       : valueTypeKeyForName(operand.typeName);
+                    const SPIRVValue adaptedOperand = adaptValueToType(context, operand, targetType, expression.operands.front().sourceLocation);
+                    const spv::Op op = isFloatLikeScalarOrVectorValue(targetType) ? spv::OpFNegate : spv::OpSNegate;
+                    return makeValue(emitResult(context, op, getTypeId(targetType, expression.sourceLocation), {adaptedOperand.id}), targetType, expression.sourceLocation);
                 }
                 if (expression.operatorName == "~")
                 {
                     const std::string resultType = hasScalarOrVectorValueType(expression.type) ? valueTypeKeyForName(expression.type) : valueTypeKeyForName(operand.typeName);
-                    context.body.appendInstruction(spv::OpNot, {
-                        getTypeId(resultType, expression.sourceLocation),
-                        resultId,
-                        operand.id,
-                    });
-                    return makeValue(resultId, resultType, expression.sourceLocation);
+                    return makeValue(emitResult(context, spv::OpNot, getTypeId(resultType, expression.sourceLocation), {operand.id}), resultType, expression.sourceLocation);
                 }
                 addDiagnostic(expression.sourceLocation, "unsupported unary operator \"" + expression.operatorName + "\" for direct SPIR-V emission.");
                 return operand;
@@ -8578,14 +6972,11 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (expression.operands.size() < 3u)
                 {
-                    addDiagnostic(expression.sourceLocation, "conditional expression is missing one or more operands.");
-                    return {};
+                    return failValue(expression.sourceLocation, "conditional expression is missing one or more operands.");
                 }
-                const SPIRVValue condition = adaptValueToType(context,
-                                                              emitRValue(context, expression.operands[0]),
-                                                              boolTypeKey(),
-                                                              expression.operands[0].sourceLocation);
+                const SPIRVValue condition = adaptValueToType(context, emitRValue(context, expression.operands[0]), boolTypeKey(), expression.operands[0].sourceLocation);
                 const std::string resultType = valueTypeKeyForName(expression.type);
+                const bool isVoidResult = resultType.empty() || resultType == "void";
                 const uint32_t thenLabel = allocateId();
                 const uint32_t elseLabel = allocateId();
                 const uint32_t mergeLabel = allocateId();
@@ -8594,22 +6985,43 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 context.blockTerminated = true;
 
                 beginBlock(context, thenLabel);
-                const SPIRVValue trueValue = emitRValue(context, expression.operands[1]);
-                const SPIRVValue selectedTrueValue = adaptValueToType(context, trueValue, resultType, expression.operands[1].sourceLocation);
+                const SPIRVValue rawTrueValue = emitRValue(context, expression.operands[1]);
+                const bool thenReachesMerge = !context.blockTerminated;
+                const SPIRVValue selectedTrueValue = (!isVoidResult && thenReachesMerge)
+                    ? adaptValueToType(context, rawTrueValue, resultType, expression.operands[1].sourceLocation)
+                    : rawTrueValue;
                 const uint32_t thenValueBlock = context.currentBlockId;
                 branchTo(context, mergeLabel);
 
                 beginBlock(context, elseLabel);
-                const SPIRVValue falseValue = emitRValue(context, expression.operands[2]);
-                const SPIRVValue selectedFalseValue = adaptValueToType(context, falseValue, resultType, expression.operands[2].sourceLocation);
+                const SPIRVValue rawFalseValue = emitRValue(context, expression.operands[2]);
+                const bool elseReachesMerge = !context.blockTerminated;
+                const SPIRVValue selectedFalseValue = (!isVoidResult && elseReachesMerge)
+                    ? adaptValueToType(context, rawFalseValue, resultType, expression.operands[2].sourceLocation)
+                    : rawFalseValue;
                 const uint32_t elseValueBlock = context.currentBlockId;
                 branchTo(context, mergeLabel);
 
                 beginBlock(context, mergeLabel);
-                const uint32_t resultId = allocateId();
-                context.body.appendInstruction(spv::OpPhi, {
-                    getTypeId(resultType, expression.sourceLocation),
-                    resultId,
+                if (!thenReachesMerge && !elseReachesMerge)
+                {
+                    context.body.appendInstruction(spv::OpUnreachable, {});
+                    context.blockTerminated = true;
+                    return makeValue(0, resultType, expression.sourceLocation);
+                }
+                if (isVoidResult)
+                {
+                    return makeValue(0, resultType, expression.sourceLocation);
+                }
+                if (thenReachesMerge && !elseReachesMerge)
+                {
+                    return selectedTrueValue;
+                }
+                if (!thenReachesMerge && elseReachesMerge)
+                {
+                    return selectedFalseValue;
+                }
+                const uint32_t resultId = emitResult(context, spv::OpPhi, getTypeId(resultType, expression.sourceLocation), {
                     selectedTrueValue.id,
                     thenValueBlock,
                     selectedFalseValue.id,
@@ -8644,16 +7056,14 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 const SPIRVValue basePointer = emitLValue(context, destination.operands.front());
                 if (!basePointer.isPointer)
                 {
-                    addDiagnostic(location, "multi-component swizzle assignment requires an assignable vector base.");
-                    return SPIRVValue{};
+                    return failValue(location, "multi-component swizzle assignment requires an assignable vector base.");
                 }
 
                 const std::string baseTypeName = storageValueTypeName(basePointer.typeName);
                 const uint32_t baseWidth = valueTypeVectorWidth(baseTypeName);
                 if (baseWidth <= 1u)
                 {
-                    addDiagnostic(location, "multi-component swizzle assignment requires a vector base.");
-                    return SPIRVValue{};
+                    return failValue(location, "multi-component swizzle assignment requires a vector base.");
                 }
 
                 const std::string componentTypeName = valueTypeScalarKey(baseTypeName);
@@ -8665,26 +7075,15 @@ namespace UGLC::CodeGen::SPIRVEmitter
 
                 if (!operatorName.empty() && operatorName != "=")
                 {
-                    const uint32_t swizzleTypeId = getTypeId(incomingTypeName, location);
-                    const uint32_t currentSwizzleId = allocateId();
-                    std::vector<uint32_t> shuffleOperands{swizzleTypeId, currentSwizzleId, currentValue.id, currentValue.id};
-                    shuffleOperands.insert(shuffleOperands.end(), componentIndices.begin(), componentIndices.end());
-                    context.body.appendInstruction(spv::OpVectorShuffle, shuffleOperands);
-
-                    UGLIR::Expression operation;
-                    operation.kind = UGLIR::ExpressionKind::Binary;
-                    operation.type = computationType.empty() ? incomingTypeName : valueTypeKeyForName(computationType);
-                    operation.operatorName = operatorName.substr(0, operatorName.size() - 1u);
-                    operation.sourceLocation = location;
-                    const SPIRVValue lhs = adaptValueToType(context, makeValue(currentSwizzleId, incomingTypeName, location), operation.type, location);
-                    const SPIRVValue rhs = adaptValueToType(context, incomingValue, operation.type, location);
-                    const uint32_t resultId = allocateId();
-                    context.body.appendInstruction(getBinaryOpcode(operation, operation.type),
-                                                   {getTypeId(operation.type, location), resultId, lhs.id, rhs.id});
-                    replacementValue = adaptValueToType(context, makeValue(resultId, operation.type, location), incomingTypeName, location);
+                    std::vector<uint32_t> shuffleOps{currentValue.id, currentValue.id};
+                    shuffleOps.insert(shuffleOps.end(), componentIndices.begin(), componentIndices.end());
+                    const uint32_t currentSwizzleId = emitResultVec(context, spv::OpVectorShuffle, getTypeId(incomingTypeName, location), shuffleOps);
+                    replacementValue = emitCompoundBinaryValue(context, makeValue(currentSwizzleId, incomingTypeName, location), incomingValue, operatorName, computationType, incomingTypeName, location);
                 }
 
-                std::vector<uint32_t> constructOperands{getTypeId(baseTypeName, location), allocateId()};
+                std::vector<uint32_t> componentIds;
+                componentIds.reserve(baseWidth);
+                const uint32_t componentTypeId = getTypeId(componentTypeName, location);
                 for (uint32_t componentIndex = 0; componentIndex < baseWidth; ++componentIndex)
                 {
                     uint32_t selectedValueId = 0;
@@ -8694,40 +7093,20 @@ namespace UGLC::CodeGen::SPIRVEmitter
                         {
                             continue;
                         }
-
-                        selectedValueId = allocateId();
-                        if (componentIndices.size() == 1u)
-                        {
-                            selectedValueId = replacementValue.id;
-                        }
-                        else
-                        {
-                            context.body.appendInstruction(spv::OpCompositeExtract, {
-                                getTypeId(componentTypeName, location),
-                                selectedValueId,
-                                replacementValue.id,
-                                swizzleIndex,
-                            });
-                        }
+                        selectedValueId = componentIndices.size() == 1u
+                                              ? replacementValue.id
+                                              : emitResult(context, spv::OpCompositeExtract, componentTypeId, {replacementValue.id, swizzleIndex});
                         break;
                     }
-
                     if (selectedValueId == 0)
                     {
-                        selectedValueId = allocateId();
-                        context.body.appendInstruction(spv::OpCompositeExtract, {
-                            getTypeId(componentTypeName, location),
-                            selectedValueId,
-                            currentValue.id,
-                            componentIndex,
-                        });
+                        selectedValueId = emitResult(context, spv::OpCompositeExtract, componentTypeId, {currentValue.id, componentIndex});
                     }
-
-                    constructOperands.push_back(selectedValueId);
+                    componentIds.push_back(selectedValueId);
                 }
 
-                context.body.appendInstruction(spv::OpCompositeConstruct, constructOperands);
-                emitTypedStore(context, basePointer, makeValue(constructOperands[1], baseTypeName, location), location);
+                const uint32_t rebuiltId = emitResultVec(context, spv::OpCompositeConstruct, getTypeId(baseTypeName, location), componentIds);
+                emitTypedStore(context, basePointer, makeValue(rebuiltId, baseTypeName, location), location);
                 return replacementValue;
             }
 
@@ -8768,8 +7147,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 }
                 if (*rowIndex >= matrixShape->rowCount || *columnIndex >= matrixShape->columnCount)
                 {
-                    addDiagnostic(location, "matrix element store index is out of range.");
-                    return SPIRVValue{};
+                    return failValue(location, "matrix element store index is out of range.");
                 }
 
                 const SPIRVValue matrixValue = loadIfPointer(context, matrixPointer, location);
@@ -8780,39 +7158,13 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 }
                 else
                 {
-                    std::string binaryOperator = operatorName;
-                    if (!binaryOperator.empty() && binaryOperator.back() == '=')
-                    {
-                        binaryOperator.pop_back();
-                    }
-                    if (binaryOperator.empty())
-                    {
-                        addDiagnostic(location, "compound store operator \"" + operatorName + "\" is not supported by direct SPIR-V emission.");
-                        return SPIRVValue{};
-                    }
                     const SPIRVValue rowValue = emitMatrixRowValue(context, matrixValue, *rowIndex, location);
                     const SPIRVValue currentScalar = emitVectorComponentValue(context, rowValue, *columnIndex, location);
-                    const std::string computationValueType = computationType.empty()
-                                                                  ? matrixShape->scalarTypeName
-                                                                  : valueTypeKeyForName(computationType);
-                    const SPIRVValue adaptedCurrent = adaptValueToType(context, currentScalar, computationValueType, location);
-                    const SPIRVValue adaptedIncoming = adaptValueToType(context, incomingValue, computationValueType, location);
-                    UGLIR::Expression binaryExpression;
-                    binaryExpression.kind = UGLIR::ExpressionKind::Binary;
-                    binaryExpression.type = computationValueType;
-                    binaryExpression.operatorName = binaryOperator;
-                    binaryExpression.sourceLocation = location;
-                    const uint32_t resultId = allocateId();
-                    context.body.appendInstruction(getBinaryOpcode(binaryExpression, computationValueType), {
-                        getTypeId(computationValueType, location),
-                        resultId,
-                        adaptedCurrent.id,
-                        adaptedIncoming.id,
-                    });
-                    replacementScalar = adaptValueToType(context,
-                                                          makeValue(resultId, computationValueType, location),
-                                                          matrixShape->scalarTypeName,
-                                                          location);
+                    replacementScalar = emitCompoundBinaryValue(context, currentScalar, incomingValue, operatorName, computationType, matrixShape->scalarTypeName, location);
+                    if (replacementScalar.id == 0u)
+                    {
+                        return SPIRVValue{};
+                    }
                 }
                 std::vector<SPIRVValue> rowValues;
                 rowValues.reserve(matrixShape->rowCount);
@@ -8847,8 +7199,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (expression.operands.size() < 2u)
                 {
-                    addDiagnostic(expression.sourceLocation, "store expression is missing its destination or value operand.");
-                    return {};
+                    return failValue(expression.sourceLocation, "store expression is missing its destination or value operand.");
                 }
                 if (expression.operands[0].kind == UGLIR::ExpressionKind::DeclRef &&
                     isResourceAliasType(expression.operands[0].type))
@@ -8857,8 +7208,22 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     const SPIRVResourceInfo *resource = findResourceAliasInitializer(context, expression.operands[1]);
                     if (resource == nullptr)
                     {
-                        addDiagnostic(expression.sourceLocation, "resource alias assignment cannot resolve a reflected resource.");
-                        return {};
+                        return failValue(expression.sourceLocation, "resource alias assignment cannot resolve a reflected resource.");
+                    }
+                    const bool isOpaqueTextureOrSampler = resource->binding != nullptr &&
+                        (resource->binding->kind == UGLIR::ResourceKind::Texture ||
+                         resource->binding->kind == UGLIR::ResourceKind::StorageTexture ||
+                         resource->binding->kind == UGLIR::ResourceKind::Sampler);
+                    if (!mModule.reflection.arguments.enabled && isOpaqueTextureOrSampler && context.controlFlowDepth > 0u)
+                    {
+                        const auto depthIter = context.resourceObjectAliasScopeDepths.find(aliasName);
+                        if (depthIter == context.resourceObjectAliasScopeDepths.end() || depthIter->second < context.controlFlowDepth)
+                        {
+                            addDiagnostic(expression.sourceLocation,
+                                          "rebinding opaque texture or sampler alias \"" + aliasName +
+                                              "\" inside a branch or loop is not supported in BindGroup mode.");
+                            return makeVoidValue();
+                        }
                     }
                     assignResourceAlias(context, aliasName, *resource, expression.sourceLocation);
                     if (resource->binding != nullptr && resource->binding->kind == UGLIR::ResourceKind::Texture)
@@ -8887,36 +7252,20 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 }
 
                 const SPIRVValue pointer = emitLValue(context, expression.operands[0]);
+                const std::string pointerValueType = storageValueTypeName(pointer.typeName);
                 if (!expression.operatorName.empty() && expression.operatorName != "=")
                 {
-                    std::string binaryOperator = expression.operatorName;
-                    if (!binaryOperator.empty() && binaryOperator.back() == '=')
+                    const SPIRVValue current = loadIfPointer(context, pointer, expression.operands[0].sourceLocation);
+                    value = emitCompoundBinaryValue(context, current, value, expression.operatorName, expression.computationType, pointerValueType, expression.sourceLocation);
+                    if (value.id == 0u)
                     {
-                        binaryOperator.pop_back();
-                    }
-                    if (binaryOperator.empty())
-                    {
-                        addDiagnostic(expression.sourceLocation, "compound store operator \"" + expression.operatorName + "\" is not supported by direct SPIR-V emission.");
                         return {};
                     }
-                    const std::string valueTypeName = expression.computationType.empty()
-                                                          ? storageValueTypeName(pointer.typeName)
-                                                          : valueTypeKeyForName(expression.computationType);
-                    const SPIRVValue current = adaptValueToType(context,
-                        loadIfPointer(context, pointer, expression.operands[0].sourceLocation),
-                        valueTypeName, expression.operands[0].sourceLocation);
-                    value = adaptValueToType(context, value, valueTypeName, expression.operands[1].sourceLocation);
-                    UGLIR::Expression binaryExpression;
-                    binaryExpression.kind = UGLIR::ExpressionKind::Binary;
-                    binaryExpression.type = valueTypeName;
-                    binaryExpression.operatorName = binaryOperator;
-                    binaryExpression.sourceLocation = expression.sourceLocation;
-                    const uint32_t resultId = allocateId();
-                    const spv::Op opcode = getBinaryOpcode(binaryExpression, valueTypeName);
-                    context.body.appendInstruction(opcode, {getTypeId(valueTypeName, expression.sourceLocation), resultId, current.id, value.id});
-                    value = makeValue(resultId, valueTypeName, expression.sourceLocation);
                 }
-                value = adaptValueToType(context, value, storageValueTypeName(pointer.typeName), expression.sourceLocation);
+                else
+                {
+                    value = adaptValueToType(context, value, pointerValueType, expression.sourceLocation);
+                }
                 emitTypedStore(context, pointer, value, expression.sourceLocation);
                 return value;
             }
@@ -8933,8 +7282,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     {
                         return iter->second;
                     }
-                    addDiagnostic(expression.sourceLocation, "declaration reference \"" + expression.name + "\" is not assignable in direct SPIR-V emission.");
-                    return {};
+                    return failValue(expression.sourceLocation, "declaration reference \"" + expression.name + "\" is not assignable in direct SPIR-V emission.");
                 }
                 case UGLIR::ExpressionKind::ThisRef:
                 {
@@ -8943,8 +7291,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     {
                         return iter->second;
                     }
-                    addDiagnostic(expression.sourceLocation, "this reference is not assignable in direct SPIR-V emission.");
-                    return {};
+                    return failValue(expression.sourceLocation, "this reference is not assignable in direct SPIR-V emission.");
                 }
                 case UGLIR::ExpressionKind::Subscript:
                     return emitSubscriptPointer(context, expression);
@@ -8964,25 +7311,21 @@ namespace UGLC::CodeGen::SPIRVEmitter
                     {
                         return memberPointer;
                     }
-                    addDiagnostic(expression.sourceLocation, "member reference \"" + expression.name + "\" is not assignable in direct SPIR-V emission.");
-                    return {};
+                    return failValue(expression.sourceLocation, "member reference \"" + expression.name + "\" is not assignable in direct SPIR-V emission.");
                 }
                 case UGLIR::ExpressionKind::Cast:
-                case UGLIR::ExpressionKind::Load:
                 case UGLIR::ExpressionKind::Construct:
                     if (!expression.operands.empty())
                     {
                         return emitLValue(context, expression.operands.front());
                     }
-                    addDiagnostic(expression.sourceLocation, "wrapped lvalue expression is missing its operand.");
-                    return {};
+                    return failValue(expression.sourceLocation, "wrapped lvalue expression is missing its operand.");
                 default:
                     if (!expression.operands.empty())
                     {
                         return emitLValue(context, expression.operands.front());
                     }
-                    addDiagnostic(expression.sourceLocation, "unsupported lvalue expression in direct SPIR-V emission.");
-                    return {};
+                    return failValue(expression.sourceLocation, "unsupported lvalue expression in direct SPIR-V emission.");
                 }
             }
 
@@ -8992,8 +7335,7 @@ namespace UGLC::CodeGen::SPIRVEmitter
             {
                 if (expression.operands.size() < 2u)
                 {
-                    addDiagnostic(expression.sourceLocation, "subscript expression is missing its base or index operand.");
-                    return {};
+                    return failValue(expression.sourceLocation, "subscript expression is missing its base or index operand.");
                 }
                 if (mModule.reflection.arguments.enabled && isArgumentBufferExpression(context, expression.operands[0]))
                 {
@@ -9007,9 +7349,8 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 }
                 if (resource->binding == nullptr || resource->binding->kind != UGLIR::ResourceKind::StorageBuffer)
                 {
-                    addDiagnostic(expression.sourceLocation,
+                    return failValue(expression.sourceLocation,
                         "direct SPIR-V subscript expressions require a StructuredBuffer or RWStructuredBuffer resource.");
-                    return {};
                 }
                 const SPIRVValue index = emitRValue(context, expression.operands[1]);
                 return emitStorageBufferElementPointer(context, *resource, index.id, expression.sourceLocation);
@@ -9033,9 +7374,8 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 const auto arrayPointer = context.constantArrayPointers.find(arrayKey);
                 if (arrayPointer == context.constantArrayPointers.end())
                 {
-                    addDiagnostic(expression.sourceLocation,
+                    return failValue(expression.sourceLocation,
                         "constructed array subscript is missing its predeclared SPIR-V temporary.");
-                    return {};
                 }
                 const SPIRVValue arrayValue = emitConstructExpression(context, expression);
                 emitTypedStore(context, arrayPointer->second, arrayValue, expression.sourceLocation);
@@ -9050,40 +7390,40 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 const UGLIR::Type *baseType = findType(basePointer.typeName);
                 if (!basePointer.isPointer || baseType == nullptr)
                 {
-                    addDiagnostic(expression.sourceLocation,
+                    return failValue(expression.sourceLocation,
                         "direct SPIR-V subscript expressions require a storage buffer, array, or vector memory object.");
-                    return {};
                 }
                 const bool isArray = baseType->kind == UGLIR::TypeKind::Array;
                 const bool isVector = baseType->kind == UGLIR::TypeKind::Vector;
                 if (!isArray && !isVector)
                 {
-                    addDiagnostic(expression.sourceLocation,
+                    return failValue(expression.sourceLocation,
                         "direct SPIR-V subscript expressions require a storage buffer, array, or vector memory object.");
-                    return {};
                 }
                 const SPIRVValue index = emitRValue(context, expression.operands[1]);
                 const std::string elementValueType = storageValueTypeName(baseType->elementType);
                 const uint32_t elementPointerTypeId = getPointerTypeId(
                     getMemoryValueTypeId(elementValueType, basePointer.storageClass, expression.sourceLocation),
                     basePointer.storageClass);
-                const uint32_t resultId = allocateId();
-                context.body.appendInstruction(spv::OpAccessChain, {
-                    elementPointerTypeId, resultId, basePointer.id, index.id,
-                });
-                return makePointerValue(resultId, baseType->elementType, basePointer.storageClass,
-                    expression.sourceLocation, false);
+                const uint32_t resultId = emitResult(context, spv::OpAccessChain, elementPointerTypeId, {basePointer.id, index.id});
+                return makePointerValue(resultId, baseType->elementType, basePointer.storageClass, expression.sourceLocation, false);
             }
 
             /** Returns the reflected resource reached by a member-reference expression or local alias. */
             const SPIRVResourceInfo *findResourceForExpression(const SPIRVFunctionContext &context, const UGLIR::Expression &expression) const
             {
-                if ((expression.kind == UGLIR::ExpressionKind::Cast ||
-                     expression.kind == UGLIR::ExpressionKind::Load ||
-                     expression.kind == UGLIR::ExpressionKind::Construct) &&
+                if (expression.kind == UGLIR::ExpressionKind::Cast &&
                     !expression.operands.empty())
                 {
                     return findResourceForExpression(context, expression.operands.front());
+                }
+                if (expression.kind == UGLIR::ExpressionKind::Construct && expression.operands.size() == 1u)
+                {
+                    const UGLIR::Type *constructedType = findType(expression.type);
+                    if (constructedType == nullptr || constructedType->kind != UGLIR::TypeKind::Array)
+                    {
+                        return findResourceForExpression(context, expression.operands.front());
+                    }
                 }
                 if (expression.kind == UGLIR::ExpressionKind::Subscript &&
                     !expression.operands.empty())
@@ -9098,16 +7438,44 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 }
                 if (expression.kind == UGLIR::ExpressionKind::DeclRef)
                 {
-                    const auto resourceIter = mResourcesByUGLIRName.find(expression.name);
-                    if (resourceIter != mResourcesByUGLIRName.end())
-                    {
-                        return &resourceIter->second;
-                    }
                     const auto aliasIter = context.resourceAliases.find(expression.name);
                     if (aliasIter != context.resourceAliases.end())
                     {
                         return aliasIter->second;
                     }
+                    if (context.localPointers.contains(expression.name) || context.parameterValues.contains(expression.name))
+                    {
+                        return nullptr;
+                    }
+                    const auto resourceIter = mResourcesByUGLIRName.find(expression.name);
+                    if (resourceIter != mResourcesByUGLIRName.end())
+                    {
+                        return &resourceIter->second;
+                    }
+                }
+                if (expression.kind == UGLIR::ExpressionKind::MemberRef)
+                {
+                    const SPIRVResourceInfo *reflected = findReflectedResourceForExpression(expression);
+                    if (reflected != nullptr && reflected->binding != nullptr &&
+                        reflected->binding->kind == UGLIR::ResourceKind::InputAttachment)
+                    {
+                        return reflected;
+                    }
+                    const UGLIR::Expression *root = &expression;
+                    while ((root->kind == UGLIR::ExpressionKind::MemberRef ||
+                            root->kind == UGLIR::ExpressionKind::Cast ||
+                            root->kind == UGLIR::ExpressionKind::Construct) &&
+                           !root->operands.empty())
+                    {
+                        root = &root->operands.front();
+                    }
+                    if (root->kind == UGLIR::ExpressionKind::DeclRef &&
+                        !context.resourceAliases.contains(root->name) &&
+                        (context.localPointers.contains(root->name) || context.parameterValues.contains(root->name)))
+                    {
+                        return nullptr;
+                    }
+                    return reflected;
                 }
                 return findReflectedResourceForExpression(expression);
             }
@@ -9116,7 +7484,10 @@ namespace UGLC::CodeGen::SPIRVEmitter
             const SPIRVResourceInfo *findReflectedResourceForExpression(const UGLIR::Expression &expression) const
             {
                 const UGLIR::ResourceBinding *resource = UGLIR::findReflectedResource(mModule, expression);
-                if (resource == nullptr) return nullptr;
+                if (resource == nullptr)
+                {
+                    return nullptr;
+                }
                 const auto iter = mResourcesByUGLIRName.find(resource->name);
                 return iter == mResourcesByUGLIRName.end() ? nullptr : &iter->second;
             }
@@ -9139,63 +7510,19 @@ namespace UGLC::CodeGen::SPIRVEmitter
                 return nullptr;
             }
 
-            /** Returns the reflected auxiliary resource with the requested component ABI role. */
-            const SPIRVResourceInfo *findComponentABIAuxiliaryResource(UGLIR::ResourceRole componentKind) const
-            {
-                return findFirstComponentABIResource(componentKind);
-            }
-
-            /** Returns a component-table index resource for one concrete component index. */
-            const SPIRVResourceInfo *findComponentIndexTableResource(UGLIR::ResourceRole componentKind, uint32_t componentIndex) const
-            {
-                for (const UGLIR::ResourceBinding &binding : mModule.reflection.resources)
-                {
-                    if (binding.resourceRole != componentKind ||
-                        binding.resourceIndex != componentIndex)
-                    {
-                        continue;
-                    }
-                    const auto iter = mResourcesByUGLIRName.find(binding.name);
-                    if (iter != mResourcesByUGLIRName.end())
-                    {
-                        return &iter->second;
-                    }
-                }
-                return nullptr;
-            }
-
-            /** Returns the first component-table buffer value that can be loaded as a scalar uint value. */
-            const SPIRVResourceInfo *findComponentScalarUIntBufferResource() const
-            {
-                for (const UGLIR::ResourceBinding &binding : mModule.reflection.resources)
-                {
-                    if (binding.resourceRole != UGLIR::ResourceRole::BufferValue ||
-                        UGLIR::scalarKind(mModule, binding.elementType) != UGLIR::ScalarKind::UInt)
-                    {
-                        continue;
-                    }
-                    const auto iter = mResourcesByUGLIRName.find(binding.name);
-                    if (iter != mResourcesByUGLIRName.end())
-                    {
-                        return &iter->second;
-                    }
-                }
-                return findFirstComponentABIResource(UGLIR::ResourceRole::BufferValue);
-            }
-
-
             /** Returns the zero value for a registered scalar, vector, matrix or aggregate type. */
             uint32_t getDefaultValueId(const std::string &typeName, const UGLIR::SourceLocation &location)
             {
                 if (describeTypeName(typeName).has_value() || findType(typeName) != nullptr)
                 {
-                    if (const auto existing = mNullConstants.find(typeName); existing != mNullConstants.end())
+                    const uint32_t typeId = getTypeId(typeName, location);
+                    if (const auto existing = mNullConstants.find(typeId); existing != mNullConstants.end())
                     {
                         return existing->second;
                     }
                     const uint32_t constantId = allocateId();
-                    mTypesConstantsGlobals.appendInstruction(spv::OpConstantNull, {getTypeId(typeName, location), constantId});
-                    mNullConstants.emplace(typeName, constantId);
+                    mTypesConstantsGlobals.appendInstruction(spv::OpConstantNull, {typeId, constantId});
+                    mNullConstants.emplace(typeId, constantId);
                     return constantId;
                 }
                 addDiagnostic(location, "no default value is available for type \"" + typeName + "\".");

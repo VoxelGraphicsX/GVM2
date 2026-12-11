@@ -1,65 +1,75 @@
-#pragma once // Use #pragma once for header guards, common in C++.
+#pragma once
 
 #include "Diagnostics.hpp"
 #include "UGLC.Constants.hpp"
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <map>
-#include <optional>
 #include <regex>
 #include <sstream>
-#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-// Define a namespace to match the C# version.
+
 namespace UGLC::CodeGen
 {
-
-
-    /**
-     * @brief A class to combine multiple source files into a single file by processing #include directives.
-     * This is a C++20 translation of the original C# SingleFileGenerator.
-     */
+    /** Combines multiple DSL source files into a single header by recursively inlining configured local includes. */
     class SingleHeaderGenerator
     {
     private:
-        // Member variables use the mPascalCase naming convention as requested.
+        /** Pushes and pops the active include path on scope exit for include-chain diagnostics. */
+        struct IncludeStackScope
+        {
+            std::vector<std::filesystem::path> &stack;
+
+            IncludeStackScope(std::vector<std::filesystem::path> &includeStack, const std::filesystem::path &currentPath)
+                : stack(includeStack)
+            {
+                stack.push_back(currentPath);
+            }
+
+            ~IncludeStackScope()
+            {
+                stack.pop_back();
+            }
+        };
+
         std::filesystem::path mSourceFolderPath;
         std::filesystem::path mSourceFilePath;
         std::string mResult;
-
         std::vector<std::string> mExternalIncludeStmts;
         std::vector<std::filesystem::path> mIncludePaths;
         std::vector<std::filesystem::path> mDslSourceRoots;
-        // std::unordered_map is the equivalent of Dictionary for fast lookups.
         std::unordered_map<std::string, std::string> mCacheddFiles;
         std::unordered_set<std::string> mLoadedFiles;
-        bool mIsInRawString = false;
         bool mIsInExportFile = false;
-        bool mIsInBlockComment = false;
         std::string mExportFileContent;
         std::vector<std::filesystem::path> mIncludeStack;
 
-        /**
-         * @brief Normalizes a path to a preferred, absolute format.
-         * @param path The input path.
-         * @return An absolute, canonical path string.
-         */
-        static std::filesystem::path getPerfectPath(const std::filesystem::path &path)
+        /** Per-file lexical scanning state so unclosed literals/comments never leak across included files. */
+        struct FileScanState
         {
-            // std::filesystem::weakly_canonical handles non-existent paths gracefully.
-            return std::filesystem::weakly_canonical(path);
+            bool isInRawString = false;
+            std::string rawStringClosingMarker;
+            bool isInBlockComment = false;
+        };
+
+        static bool isIdentifierChar(char ch) noexcept
+        {
+            const unsigned char uch = static_cast<unsigned char>(ch);
+            return std::isalnum(uch) != 0 || ch == '_';
         }
 
-        /**
-         * @brief Produces a canonical string key for hash-based path lookups.
-         * @param path The input path.
-         * @return A stable canonical key suitable for unordered containers.
-         */
+        static std::filesystem::path getPerfectPath(const std::filesystem::path &path)
+        {
+            std::error_code ec;
+            auto canonical = std::filesystem::weakly_canonical(path, ec);
+            return ec ? path.lexically_normal() : canonical;
+        }
+
         static std::string getPerfectPathKey(const std::filesystem::path &path)
         {
             return getPerfectPath(path).string();
@@ -69,17 +79,15 @@ namespace UGLC::CodeGen
         {
             const auto canonicalCandidate = getPerfectPath(candidatePath).lexically_normal();
             const auto canonicalRoot = getPerfectPath(rootPath).lexically_normal();
-            auto [candidateIt, rootIt] = std::mismatch(canonicalCandidate.begin(),
-                                                       canonicalCandidate.end(),
-                                                       canonicalRoot.begin(),
-                                                       canonicalRoot.end());
+            auto [candidateIt, rootIt] = std::mismatch(
+                canonicalCandidate.begin(), canonicalCandidate.end(),
+                canonicalRoot.begin(), canonicalRoot.end());
             return rootIt == canonicalRoot.end();
         }
 
         [[nodiscard]] bool shouldInlineResolvedInclude(const std::filesystem::path &resolvedPath) const
         {
-            return std::any_of(mDslSourceRoots.begin(),
-                               mDslSourceRoots.end(),
+            return std::any_of(mDslSourceRoots.begin(), mDslSourceRoots.end(),
                                [&](const std::filesystem::path &rootPath) { return isPathInsideRoot(resolvedPath, rootPath); });
         }
 
@@ -101,7 +109,7 @@ namespace UGLC::CodeGen
                                                            unsigned lineNumber) const
         {
             std::vector<std::string> chain;
-            chain.reserve(mIncludeStack.size() + 1);
+            chain.reserve(mIncludeStack.size() + 2);
             for (const auto &entry : mIncludeStack)
             {
                 chain.emplace_back(getPerfectPath(entry).string());
@@ -122,118 +130,133 @@ namespace UGLC::CodeGen
                 }
                 chainStream << chain[i];
             }
-
-            return "\n"
-                   + formatClangStyleDiagnostic(includingFilePath,
-                                                lineNumber,
-                                                1,
-                                                "Include chain: " + chainStream.str(),
-                                                "note");
+            return "\n" + formatClangStyleDiagnostic(includingFilePath, lineNumber, 1, "Include chain: " + chainStream.str(), "note");
         }
 
-        /**
-         * @brief Resolves paths containing '..' segments relative to a base path.
-         * This function mimics the original C# implementation.
-         * @param basePath The path of the file containing the include.
-         * @param includePath The path from the include directive (e.g., "../common/utils.h").
-         * @return A resolved, lexically normal path.
-         */
-        static std::filesystem::path resolveDotDotPath(const std::filesystem::path &basePath, const std::filesystem::path &includePath)
-        {
-            auto combinedPath = basePath.parent_path() / includePath;
-            // lexically_normal cleans up ".." and "." segments.
-            return combinedPath.lexically_normal();
-        }
-
-        std::string stripCommentsForDirectiveScan(const std::string &line)
+        /** Scans a source line left-to-right, tracking raw strings, string/char literals, and C/C++ comments. */
+        static std::string scanLineOutsideRawStringsAndComments(const std::string &line, FileScanState &state)
         {
             std::string sanitizedLine;
             sanitizedLine.reserve(line.size());
-
-            for (size_t index = 0; index < line.size(); ++index)
+            size_t index = 0;
+            while (index < line.size())
             {
+                if (state.isInRawString)
+                {
+                    const size_t closePos = line.find(state.rawStringClosingMarker, index);
+                    if (closePos == std::string::npos)
+                    {
+                        break;
+                    }
+                    index = closePos + state.rawStringClosingMarker.size();
+                    state.isInRawString = false;
+                    state.rawStringClosingMarker.clear();
+                    continue;
+                }
                 const char currentChar = line[index];
                 const char nextChar = index + 1 < line.size() ? line[index + 1] : '\0';
-
-                if (mIsInBlockComment)
+                if (state.isInBlockComment)
                 {
                     if (currentChar == '*' && nextChar == '/')
                     {
-                        mIsInBlockComment = false;
-                        ++index;
+                        state.isInBlockComment = false;
+                        index += 2;
+                        continue;
                     }
+                    ++index;
                     continue;
                 }
-
                 if (currentChar == '/' && nextChar == '/')
                 {
                     break;
                 }
                 if (currentChar == '/' && nextChar == '*')
                 {
-                    mIsInBlockComment = true;
-                    ++index;
+                    state.isInBlockComment = true;
+                    index += 2;
                     continue;
                 }
-
+                if (currentChar == 'R' && nextChar == '"')
+                {
+                    const bool precededByIdent = index > 0 && isIdentifierChar(line[index - 1]);
+                    const bool singleCharPrefix = index >= 1 &&
+                        (line[index - 1] == 'u' || line[index - 1] == 'U' || line[index - 1] == 'L') &&
+                        (index == 1 || !isIdentifierChar(line[index - 2]));
+                    const bool utf8Prefix = index >= 2 && line[index - 2] == 'u' && line[index - 1] == '8' &&
+                        (index == 2 || !isIdentifierChar(line[index - 3]));
+                    if (!precededByIdent || singleCharPrefix || utf8Prefix)
+                    {
+                        const size_t delimStart = index + 2;
+                        const size_t openParen = line.find('(', delimStart);
+                        if (openParen != std::string::npos && (openParen - delimStart) <= 16u)
+                        {
+                            bool validDelim = true;
+                            for (size_t d = delimStart; d < openParen; ++d)
+                            {
+                                const unsigned char ch = static_cast<unsigned char>(line[d]);
+                                if (ch == '\\' || ch == '(' || ch == ')' || std::isspace(ch) != 0)
+                                {
+                                    validDelim = false;
+                                    break;
+                                }
+                            }
+                            if (validDelim)
+                            {
+                                state.isInRawString = true;
+                                state.rawStringClosingMarker = ")" + line.substr(delimStart, openParen - delimStart) + "\"";
+                                index = openParen + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if ((currentChar == '"' || currentChar == '\'') && sanitizedLine.find("#include") == std::string::npos)
+                {
+                    const char quote = currentChar;
+                    ++index;
+                    while (index < line.size())
+                    {
+                        if (line[index] == '\\' && index + 1 < line.size())
+                        {
+                            index += 2;
+                            continue;
+                        }
+                        if (line[index] == quote)
+                        {
+                            ++index;
+                            break;
+                        }
+                        ++index;
+                    }
+                    continue;
+                }
                 sanitizedLine.push_back(currentChar);
+                ++index;
             }
-
             return sanitizedLine;
         }
 
-        static bool checkFileLoaded(const std::unordered_map<std::string, std::string> &loadedFiles, const std::filesystem::path &testPath)
-        {
-            return loadedFiles.contains(getPerfectPathKey(testPath));
-        }
-
-        static std::string getFileLoaded(const std::unordered_map<std::string, std::string> &loadedFiles, const std::filesystem::path &testPath)
-        {
-            const auto it = loadedFiles.find(getPerfectPathKey(testPath));
-            return it == loadedFiles.end() ? "" : it->second;
-        }
-
-        /**
-         * @brief Reads content from memory cache or falls back to reading from disk.
-         * @param path The full path to the file.
-         * @return The content of the file as a string.
-         */
-        std::string reuseFromMemOrReadFromDisk(const std::filesystem::path &path)
-        {
-            /* if (checkFileLoaded(this->mCacheddFiles, path))
-            {
-                return getFileLoaded(mCacheddFiles, path);
-            }
-            return "file not found: " + path.string(); // readFileByLines(fullPathStr); */
-            return processFileByLines(path);
-        }
-
-        /**
-         * @brief Checks if an included file exists in any of the specified include directories.
-         * @param path The relative path from the #include directive.
-         * @param thisFilePath The path of the file being currently processed.
-         * @param perfectIncludeFilePath [out] The full, canonical path of the found file.
-         * @return True if the file was found, false otherwise.
-         */
-        bool checkIncludeFileExists(const std::filesystem::path &path, const std::filesystem::path &thisFilePath, std::filesystem::path &perfectIncludeFilePath)
+        bool checkIncludeFileExists(const std::filesystem::path &path,
+                                    const std::filesystem::path &thisFilePath,
+                                    std::filesystem::path &perfectIncludeFilePath,
+                                    std::string &errorOut)
         {
             bool exists = false;
             std::filesystem::path existingPath;
-
-            // Create a temporary list of paths to check, including the current file's directory.
             auto tempIncludePaths = mIncludePaths;
             tempIncludePaths.push_back(thisFilePath.parent_path());
 
             for (const auto &includePath : tempIncludePaths)
             {
-                auto tempPath = includePath / path;
-                if (std::filesystem::exists(tempPath))
+                const auto tempPath = includePath / path;
+                std::error_code existsError;
+                if (std::filesystem::exists(tempPath, existsError) && !existsError)
                 {
                     const auto resolvedPath = getPerfectPath(tempPath);
                     if (exists && existingPath != resolvedPath)
                     {
-                        // Mimics the original C# exception for ambiguous includes.
-                        throw std::runtime_error("Multiple include paths found for: " + path.string());
+                        errorOut = formatUnlocatedDiagnostic("Multiple include paths found for: " + path.string());
+                        return false;
                     }
                     exists = true;
                     perfectIncludeFilePath = resolvedPath;
@@ -243,163 +266,126 @@ namespace UGLC::CodeGen
             return exists;
         }
 
-        std::stringstream readFileByLines(const std::filesystem::path &path)
+        bool readFileByLines(const std::filesystem::path &path, std::stringstream &sourceStream, std::string &errorOut)
         {
-            std::stringstream sourceStream;
-            if (auto cachedContent = getFileLoaded(mCacheddFiles, path); cachedContent.empty() == false)
+            if (const auto it = mCacheddFiles.find(getPerfectPathKey(path)); it != mCacheddFiles.end() && !it->second.empty())
             {
-                sourceStream.str(cachedContent);
+                sourceStream.str(it->second);
+                return true;
             }
-            else
+            std::ifstream fileStream(path);
+            if (!fileStream.is_open())
             {
-                std::ifstream fileStream(path);
-                if (!fileStream.is_open())
-                {
-                    std::cerr << "uglc: error: Unable to read file: " << path << '\n';
-                    throw std::runtime_error("Unable to read file: " + path.string());
-                }
-
-                std::stringstream buffer;
-                buffer << fileStream.rdbuf();
-                std::string content = buffer.str();
-
-                sourceStream.str(content);
+                errorOut = formatUnlocatedDiagnostic("Unable to read file: " + path.string());
+                return false;
             }
-            return sourceStream;
+            sourceStream << fileStream.rdbuf();
+            return true;
         }
 
-        /**
-         * @brief Recursively reads a file, processes its #include directives, and returns its content.
-         * @param path The path of the file to read.
-         * @return The processed content of the file as a string.
-         */
-        std::string processFileByLines(const std::filesystem::path &path)
+        bool processFileByLines(const std::filesystem::path &path, std::string &output, std::string &errorOut)
         {
-            struct IncludeStackScope
-            {
-                std::vector<std::filesystem::path> &stack;
-
-                explicit IncludeStackScope(std::vector<std::filesystem::path> &includeStack, const std::filesystem::path &currentPath)
-                    : stack(includeStack)
-                {
-                    stack.push_back(currentPath);
-                }
-
-                ~IncludeStackScope()
-                {
-                    stack.pop_back();
-                }
-            };
-
             IncludeStackScope includeStackScope(mIncludeStack, path);
             const std::string pathKey = getPerfectPathKey(path);
-            if (mLoadedFiles.contains(pathKey))
+            if (!mLoadedFiles.emplace(pathKey).second)
             {
-                return {};
+                output.clear();
+                return true;
             }
-            mLoadedFiles.emplace(pathKey);
 
-            std::stringstream fileStream = readFileByLines(path);
-
+            std::stringstream fileStream;
+            if (!readFileByLines(path, fileStream, errorOut))
+            {
+                return false;
+            }
             std::stringstream fileContentStream;
             std::string line;
-            std::regex includePattern(R"(#include\s*(["<])([^"">]+)[">])");
+            static const std::regex includePattern(R"(#include\s*(["<])([^"">]+)[">])");
             size_t lineNumber = 0;
+            FileScanState scanState;
 
             while (std::getline(fileStream, line))
             {
                 ++lineNumber;
-
-                std::smatch match;
-                if (line.find("R\"(") != line.npos)
+                const std::string directiveScanLine = scanLineOutsideRawStringsAndComments(line, scanState);
+                const size_t directiveFirst = directiveScanLine.find_first_not_of(" \t");
+                const std::string_view trimmedDirective = directiveFirst == std::string::npos
+                    ? std::string_view{} : std::string_view(directiveScanLine).substr(directiveFirst);
+                if (!mIsInExportFile && trimmedDirective.starts_with("#if") &&
+                    trimmedDirective.find(mUGLExportFileMacro) != std::string_view::npos)
                 {
-                    mIsInRawString = true;
+                    mIsInExportFile = true;
                 }
-                // Generated shader artifact wrappers may close a raw string with
-                // `)",` before passing more arguments, so the old `)";` check
-                // was too narrow and could leave the merger stuck in raw-string
-                // mode for the rest of the file.
-                if (mIsInRawString && line.find(")\"") != line.npos)
+                else if (mIsInExportFile && trimmedDirective.starts_with("#endif") &&
+                         line.find(mUGLExportFileMacro) != std::string::npos)
                 {
-                    mIsInRawString = false;
-                }
-
-                if (line.find(mUGLExportFileMacro) != line.npos)
-                {
-                    mIsInExportFile = !mIsInExportFile;
+                    mIsInExportFile = false;
                 }
                 else if (mIsInExportFile)
                 {
                     mExportFileContent += line + "\n";
                 }
 
-                const std::string directiveScanLine = stripCommentsForDirectiveScan(line);
-                if (std::regex_search(directiveScanLine, match, includePattern) && mIsInRawString == false)
+                std::smatch match;
+                if (!directiveScanLine.empty() && std::regex_search(directiveScanLine, match, includePattern))
                 {
                     const bool isQuotedInclude = match[1].str() == "\"";
-                    std::filesystem::path includeFilePath = match[2].str();
-
+                    const std::filesystem::path includeFilePath = match[2].str();
                     if (!isQuotedInclude)
                     {
-                        // System/third-party headers are preserved as-is. Only
-                        // explicitly configured DSL source roots are eligible
-                        // for recursive flattening.
                         appendPreservedInclude(fileContentStream, line);
                         continue;
                     }
-
                     std::filesystem::path perfectIncludePath;
-                    if (!checkIncludeFileExists(includeFilePath, path, perfectIncludePath))
+                    if (!checkIncludeFileExists(includeFilePath, path, perfectIncludePath, errorOut))
                     {
-                        throw std::runtime_error(formatClangStyleDiagnostic(path.string(),
-                                                                            static_cast<unsigned>(lineNumber),
-                                                                            1,
-                                                                            "Unable to resolve local include \"" + includeFilePath.string()
-                                                                                + "\". Add the containing directory to -I or fix the include path.")
-                                                 + buildIncludeChainMessage(path, includeFilePath, static_cast<unsigned>(lineNumber)));
+                        if (errorOut.empty())
+                        {
+                            errorOut = formatClangStyleDiagnostic(path.string(),
+                                                                  static_cast<unsigned>(lineNumber),
+                                                                  1,
+                                                                  "Unable to resolve local include \"" + includeFilePath.string()
+                                                                      + "\". Add the containing directory to -I or fix the include path.")
+                                     + buildIncludeChainMessage(path, includeFilePath, static_cast<unsigned>(lineNumber));
+                        }
+                        return false;
                     }
-
                     if (!shouldInlineResolvedInclude(perfectIncludePath))
                     {
                         appendPreservedInclude(fileContentStream, line);
                         continue;
                     }
-
                     std::string includeContent;
-                    // Check if the file has already been processed to avoid infinite loops.
-                    if (mLoadedFiles.contains(getPerfectPathKey(perfectIncludePath)) == false)
+                    if (!mLoadedFiles.contains(getPerfectPathKey(perfectIncludePath)))
                     {
-                        includeContent = reuseFromMemOrReadFromDisk(perfectIncludePath);
+                        if (!processFileByLines(perfectIncludePath, includeContent, errorOut))
+                        {
+                            return false;
+                        }
                     }
-
                     fileContentStream << includeContent << "\n";
                 }
                 else
                 {
-
                     fileContentStream << line << "\n";
                 }
             }
-
-            std::string result = fileContentStream.str();
-            return result;
+            output = fileContentStream.str();
+            return true;
         }
 
     public:
-        /**
-         * @brief Initializes the generator with the source file and include paths.
-         * @param sourcePath The path to the main source file to process.
-         * @param includePaths A list of directories to search for included files.
-         */
-        void init(const std::filesystem::path &sourcePath,
+        /** Initializes the generator with the source file, include directories, and inlinable DSL roots. */
+        bool init(const std::filesystem::path &sourcePath,
                   const std::vector<std::filesystem::path> &includePaths,
-                  const std::vector<std::filesystem::path> &dslSourceRoots = {})
+                  const std::vector<std::filesystem::path> &dslSourceRoots,
+                  std::string &errorOut)
         {
             mSourceFilePath = getPerfectPath(sourcePath);
-
             if (!mSourceFilePath.has_parent_path())
             {
-                throw std::invalid_argument("The source path must be a file in a directory.");
+                errorOut = formatUnlocatedDiagnostic("The source path must be a file in a directory.");
+                return false;
             }
             mSourceFolderPath = mSourceFilePath.parent_path();
 
@@ -408,7 +394,6 @@ namespace UGLC::CodeGen
             {
                 mIncludePaths.push_back(getPerfectPath(p));
             }
-            // Always include the source file's own directory as an include path.
             mIncludePaths.push_back(mSourceFolderPath);
 
             mDslSourceRoots.clear();
@@ -419,67 +404,34 @@ namespace UGLC::CodeGen
             }
             std::sort(mDslSourceRoots.begin(), mDslSourceRoots.end());
             mDslSourceRoots.erase(std::unique(mDslSourceRoots.begin(), mDslSourceRoots.end()), mDslSourceRoots.end());
+            return true;
         }
 
-        /**
-         * @brief Starts the file generation process.
-         */
-        void create(const std::unordered_map<std::string, std::string> &loadedFiles)
+        /** Flattens the translation unit using any rewritten buffers in loadedFiles. */
+        bool create(const std::unordered_map<std::string, std::string> &loadedFiles, std::string &errorOut)
         {
-            // Reset state for a new creation
             mResult.clear();
             mExternalIncludeStmts.clear();
             mCacheddFiles.clear();
             mLoadedFiles.clear();
-            mIsInRawString = false;
             mIsInExportFile = false;
-            mIsInBlockComment = false;
             mExportFileContent.clear();
             mIncludeStack.clear();
-            // mLoadedFiles = loadedFiles;
             for (const auto &[filepath, content] : loadedFiles)
             {
                 mCacheddFiles.emplace(getPerfectPathKey(filepath), content);
             }
-            mResult = processFileByLines(mSourceFilePath);
+            return processFileByLines(mSourceFilePath, mResult, errorOut);
         }
 
-        /**
-         * @brief Writes the combined result to a specified output file.
-         * @param outputPath The path to write the output file to.
-         */
-        void writeResult(const std::filesystem::path &outputPath)
-        {
-            std::ofstream outFile(outputPath);
-            if (!outFile)
-            {
-                std::cerr << "uglc: error: Unable to open file for writing: " << outputPath << '\n';
-                return;
-            }
-            outFile << mResult;
-        }
-
-        /**
-         * @brief Gets the generated single-file content as a string.
-         * @return The result string.
-         */
         [[nodiscard]] std::string getResult() const
         {
             return mResult;
         }
+
         [[nodiscard]] std::string getExportResult() const
         {
             return mExportFileContent;
-        }
-
-        [[nodiscard]] std::vector<std::string> queryLoadedFileNames() const
-        {
-            std::vector<std::string> result;
-            for (const auto &filename : mLoadedFiles)
-            {
-                result.emplace_back(filename);
-            }
-            return result;
         }
     };
 } // namespace UGLC::CodeGen

@@ -68,12 +68,6 @@ namespace GVM::RHI::Vulkan
         void init(vk::Instance instance, VKDevice *logSubject);
         /** Reports whether the selected device exposes the named extension. */
         [[nodiscard]] bool hasSelectedDeviceExtension(const char *extensionName) const;
-        /** Probes VK_KHR_performance_query support on the selected device, records the pass-counter
-         *  support snapshot, appends the extension to enabledExtensions when usable, and returns the
-         *  feature struct to append to the device feature chain when true. */
-        [[nodiscard]] bool enablePassCounterQuery(
-            eastl::vector<const char *> &enabledExtensions,
-            vk::PhysicalDevicePerformanceQueryFeaturesKHR &outFeatures);
         /** Records the capabilities that become concrete only once the logical device exists: the
          *  enabled feature snapshots, subgroup properties, and the survey-derived support flags. */
         void noteLogicalDeviceCreated(const vk::PhysicalDeviceFeatures &enabledCoreFeatures);

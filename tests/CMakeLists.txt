@@ -1,5 +1,10 @@
 cmake_minimum_required(VERSION 3.22.0)
 
+if(COMMAND gvm_apply_directory_sanitizers)
+    gvm_apply_directory_sanitizers()
+endif()
+add_compile_definitions(GVM_ENABLE_TEST_EXPORTS=1)
+
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/GVMTestFunctions.cmake)
 
 if(GVM_UGLC_COMPILER_AVAILABLE)
@@ -26,9 +31,9 @@ if(WIN32)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "$<TARGET_FILE:GVMRHI>"
             "$<TARGET_FILE:GVMCore>"
-            "$<TARGET_FILE:GVM>"
+            "$<TARGET_FILE:EASTL_Helper>"
             "${_gvm_test_runtime_stage_dir}"
-        DEPENDS GVMRHI GVMCore GVM
+        DEPENDS GVMRHI GVMCore EASTL_Helper
         VERBATIM
     )
     unset(_gvm_test_runtime_stage_dir)
@@ -62,8 +67,8 @@ if(GVM_BUILD_TESTS_UNIT)
             unit/test_ref_counted_object.cpp
             unit/test_pixel_local_pass_access.cpp
             unit/test_upload_page_allocator.cpp
-            unit/test_metal_indirect_command_shader.cpp
             unit/test_shader_half.cpp
+            unit/test_rhi_fail_fast.cpp
         LABELS unit whitebox rhi
         INCLUDE_DIRS
             ${GVM_REPOSITORY_ROOT}/GVM/GVMRHI/Private
@@ -71,16 +76,15 @@ if(GVM_BUILD_TESTS_UNIT)
 
     gvm_add_gtest(gvm_unit_core_values
         SOURCES
-            unit/test_resource_pool.cpp
             unit/test_progressive_data.cpp
             unit/test_render_components.cpp
             unit/test_queue_timestamp.cpp
             unit/test_staging_linear_allocator.cpp
-            unit/test_helper_function.cpp
             unit/test_eastl_allocator.cpp
             unit/test_pass_schedule.cpp
             unit/test_task_runtime.cpp
             unit/test_marl_executor.cpp
+            unit/test_core_fail_fast.cpp
             unit/TaskTestExecutor.cpp
         LABELS unit whitebox core
         INCLUDE_DIRS
@@ -92,7 +96,6 @@ if(GVM_BUILD_TESTS_UNIT)
     )
 
     if(GVM_RHI_ENABLE_VULKAN)
-        target_sources(gvm_unit_rhi_values PRIVATE unit/test_vulkan_shader_requirements.cpp)
         target_include_directories(gvm_unit_rhi_values PRIVATE ${GVM_REPOSITORY_ROOT}/GVM/GVMRHI/GVMRHI.Vulkan)
         target_link_libraries(gvm_unit_rhi_values PRIVATE Vulkan::Headers volk::volk GPUOpen::VulkanMemoryAllocator)
     endif()
@@ -101,6 +104,7 @@ if(GVM_BUILD_TESTS_UNIT)
             add_executable(gvm_unit_uglc_spirv_validation
                 unit/test_uglc_spirv_validation.cpp
                 ${GVM_UGLC_SOURCE_DIR}/CodeGen/SPIRVEmitter/SPIRVValidation.cpp
+                ${GVM_UGLC_SOURCE_DIR}/CodeGen/UGLIR/UGLIRTypeUtils.cpp
                 ${googletest_SOURCE_DIR}/googletest/src/gtest-all.cc
                 ${googletest_SOURCE_DIR}/googletest/src/gtest_main.cc
             )
@@ -122,10 +126,20 @@ if(GVM_BUILD_TESTS_UNIT)
             gvm_add_gtest(gvm_unit_uglc_spirv_validation
                 SOURCES unit/test_uglc_spirv_validation.cpp
                     ${GVM_UGLC_SOURCE_DIR}/CodeGen/SPIRVEmitter/SPIRVValidation.cpp
-                LABELS unit whitebox uglir uglir spirv
+                    ${GVM_UGLC_SOURCE_DIR}/CodeGen/UGLIR/UGLIRTypeUtils.cpp
+                LABELS unit whitebox uglir spirv
                 INCLUDE_DIRS ${GVM_UGLC_SOURCE_DIR}
                 LINK_LIBS ${UGLC_SPIRV_TOOLS_TARGET} ${UGLC_SPIRV_TOOLS_OPT_TARGET}
             )
+            if(GVM_SANITIZERS MATCHES "address")
+                # SPIRV-Tools is built unsanitized (shared with UGLC/libclang-cpp); disable ASan on this
+                # target so libc++ std::vector container-overflow annotations match across the SPIRV-Tools boundary.
+                target_compile_options(gvm_unit_uglc_spirv_validation PRIVATE -fno-sanitize=address)
+            endif()
+            if(GVM_SANITIZERS MATCHES "undefined")
+                # SPIRV-Tools is built without RTTI; disable UBSan vptr checks across the std::function boundary.
+                target_compile_options(gvm_unit_uglc_spirv_validation PRIVATE -fno-sanitize=vptr)
+            endif()
         endif()
     endif()
 
@@ -161,6 +175,9 @@ if(GVM_BUILD_TESTS_RHI AND (APPLE OR GVM_RHI_ENABLE_VULKAN))
         list(APPEND _rhi_smoke_include_dirs ${GVM_REPOSITORY_ROOT}/GVM/GVMRHI/GVMRHI.Metal)
         list(APPEND _rhi_smoke_link_libs "-framework Foundation" "-framework Metal")
     endif()
+    if(GVM_RHI_ENABLE_VULKAN)
+        list(APPEND _rhi_smoke_link_libs gvm_vulkan_test_support)
+    endif()
     gvm_add_gtest(gvm_rhi_smoke_tests
         SOURCES ${_rhi_smoke_sources}
         LABELS integration blackbox rhi metal vulkan smoke
@@ -169,6 +186,9 @@ if(GVM_BUILD_TESTS_RHI AND (APPLE OR GVM_RHI_ENABLE_VULKAN))
         NO_GTEST_MAIN
         RUN_SERIAL
     )
+    if(GVM_RHI_ENABLE_VULKAN)
+        target_compile_definitions(gvm_rhi_smoke_tests PRIVATE GVM_RHI_TESTS_HAS_VULKAN=1)
+    endif()
     unset(_rhi_smoke_sources)
     unset(_rhi_smoke_include_dirs)
     unset(_rhi_smoke_link_libs)
@@ -212,16 +232,8 @@ if(GVM_BUILD_TESTS_RHI AND (APPLE OR GVM_RHI_ENABLE_VULKAN))
     target_compile_definitions(gvm_rhi_native_half_tests PRIVATE GLM_ENABLE_EXPERIMENTAL)
 
         set(_evaluation_pipelines uglir uglir_unoptimized)
-        if(UGLC_ENABLE_LEGACY)
-            list(PREPEND _evaluation_pipelines legacy)
-        endif()
         foreach(_evaluation_pipeline IN LISTS _evaluation_pipelines)
-            set(_evaluation_uglc_args)
-            if(_evaluation_pipeline STREQUAL "legacy")
-                list(APPEND _evaluation_uglc_args --shader-pipeline=legacy)
-            else()
-                list(APPEND _evaluation_uglc_args --shader-pipeline=uglir)
-            endif()
+            set(_evaluation_uglc_args --shader-pipeline=uglir)
             if(_evaluation_pipeline STREQUAL "uglir_unoptimized")
                 list(APPEND _evaluation_uglc_args --no-spirv-optimization)
             endif()
@@ -281,7 +293,7 @@ if(GVM_BUILD_TESTS_RHI AND (APPLE OR GVM_RHI_ENABLE_VULKAN))
             LABELS integration blackbox rhi metal vulkan compute render readback uglir matrix
             INCLUDE_DIRS ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Private ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Public
             UGL_INCLUDE_DIRS ${GVM_REPOSITORY_ROOT}/GVM/UGLHeaders ${GVM_REPOSITORY_ROOT}/GVM/third_party
-            UGLC_ARGS --shader-pipeline=uglir
+            UGLC_ARGS --shader-pipeline=uglir --dump-debug-artifacts
             NO_GTEST_MAIN RUN_SERIAL TIMEOUT 120
         )
 
@@ -300,6 +312,7 @@ if(GVM_BUILD_TESTS_RHI AND (APPLE OR GVM_RHI_ENABLE_VULKAN))
                 ${GVM_REPOSITORY_ROOT}/GVM/third_party
             UGLC_ARGS
                 --shader-pipeline=uglir
+                --dump-debug-artifacts
             NO_GTEST_MAIN
             RUN_SERIAL
             TIMEOUT 120
@@ -320,6 +333,7 @@ if(GVM_BUILD_TESTS_RHI AND (APPLE OR GVM_RHI_ENABLE_VULKAN))
                 ${GVM_REPOSITORY_ROOT}/GVM/third_party
             UGLC_ARGS
                 --shader-pipeline=uglir
+                --dump-debug-artifacts
             NO_GTEST_MAIN
             RUN_SERIAL
             TIMEOUT 120
@@ -330,7 +344,7 @@ if(GVM_BUILD_TESTS_RHI AND (APPLE OR GVM_RHI_ENABLE_VULKAN))
             SOURCES
                 common/GVMHeadlessGTestMain.cpp
                 integration/rhi/test_rhi_uglir_wvm_regressions.cpp
-            LABELS integration blackbox rhi metal vulkan compute render texture uglir uglir wvm-regression
+            LABELS integration blackbox rhi metal vulkan compute render texture uglir wvm-regression
             INCLUDE_DIRS
                 ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Private
                 ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Public
@@ -339,6 +353,7 @@ if(GVM_BUILD_TESTS_RHI AND (APPLE OR GVM_RHI_ENABLE_VULKAN))
                 ${GVM_REPOSITORY_ROOT}/GVM/third_party
             UGLC_ARGS
                 --shader-pipeline=uglir
+                --dump-debug-artifacts
             NO_GTEST_MAIN
             RUN_SERIAL
             TIMEOUT 120
@@ -359,203 +374,12 @@ if(GVM_BUILD_TESTS_RHI AND (APPLE OR GVM_RHI_ENABLE_VULKAN))
                 ${GVM_REPOSITORY_ROOT}/GVM/third_party
             UGLC_ARGS
                 --shader-pipeline=uglir
+                --dump-debug-artifacts
             NO_GTEST_MAIN
             RUN_SERIAL
             TIMEOUT 120
         )
         target_compile_definitions(gvm_rhi_uglir_headless_readback_tests PRIVATE GLM_ENABLE_EXPERIMENTAL)
-
-        gvm_add_dsl_runtime_gtest(gvm_rhi_uglir_native_half_tests
-            ${CMAKE_CURRENT_SOURCE_DIR}/rhi_cases/NativeHalfCompute.hpp
-            SOURCES
-                common/GVMShaderReadbackMain.cpp
-                integration/rhi/test_rhi_native_half.cpp
-            LABELS integration blackbox rhi vulkan compute half uglir experimental
-            INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Private
-                ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Public
-                ${GVM_REPOSITORY_ROOT}/GVM/GVMRHI/GVMRHI.Vulkan
-                ${CMAKE_BINARY_DIR}/_deps/glm-src
-            LINK_LIBS
-                glm::glm
-            UGL_INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/UGLHeaders
-                ${GVM_REPOSITORY_ROOT}/GVM/third_party
-            UGLC_ARGS
-                --shader-pipeline=uglir
-            NO_GTEST_MAIN
-            RUN_SERIAL
-            TIMEOUT 120
-        )
-        target_compile_definitions(gvm_rhi_uglir_native_half_tests PRIVATE GLM_ENABLE_EXPERIMENTAL)
-
-        gvm_add_dsl_runtime_gtest(gvm_rhi_uglir_spd_hiz_readback_tests
-            ${CMAKE_CURRENT_SOURCE_DIR}/rhi_cases/SpdHiZReadback.hpp
-            SOURCES
-                common/GVMHeadlessGTestMain.cpp
-                integration/rhi/test_rhi_spd_hiz_readback.cpp
-            LABELS integration blackbox rhi metal vulkan compute texture readback spd hiz dsl uglir experimental
-            INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Private
-                ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Public
-                ${CMAKE_BINARY_DIR}/_deps/glm-src
-            LINK_LIBS
-                glm::glm
-            UGL_INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/UGLHeaders
-                ${GVM_REPOSITORY_ROOT}/GVM/third_party
-            UGLC_ARGS
-                --shader-pipeline=uglir
-            NO_GTEST_MAIN
-            RUN_SERIAL
-            TIMEOUT 120
-        )
-        target_compile_definitions(gvm_rhi_uglir_spd_hiz_readback_tests PRIVATE GLM_ENABLE_EXPERIMENTAL)
-
-        gvm_add_dsl_runtime_gtest(gvm_rhi_uglir_texture3d_readwrite_tests
-            ${CMAKE_CURRENT_SOURCE_DIR}/rhi_cases/Texture3DReadWriteSuite.hpp
-            SOURCES
-                common/GVMHeadlessGTestMain.cpp
-                integration/rhi/test_rhi_texture3d_readwrite.cpp
-            LABELS integration blackbox rhi metal vulkan compute texture texture3d readback dsl uglir experimental
-            INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Private
-                ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Public
-                ${CMAKE_BINARY_DIR}/_deps/glm-src
-            LINK_LIBS
-                glm::glm
-            UGL_INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/UGLHeaders
-                ${GVM_REPOSITORY_ROOT}/GVM/third_party
-            UGLC_ARGS
-                --shader-pipeline=uglir
-            NO_GTEST_MAIN
-            RUN_SERIAL
-            TIMEOUT 120
-        )
-        target_compile_definitions(gvm_rhi_uglir_texture3d_readwrite_tests PRIVATE GLM_ENABLE_EXPERIMENTAL)
-
-        gvm_add_dsl_runtime_gtest(gvm_rhi_uglir_texture2darray_readwrite_tests
-            ${CMAKE_CURRENT_SOURCE_DIR}/rhi_cases/Texture2DArrayReadWriteSuite.hpp
-            SOURCES
-                common/GVMHeadlessGTestMain.cpp
-                integration/rhi/test_rhi_texture2darray_readwrite.cpp
-            LABELS integration blackbox rhi metal vulkan compute texture texture2darray readback dsl uglir experimental
-            INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Private
-                ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Public
-                ${CMAKE_BINARY_DIR}/_deps/glm-src
-            LINK_LIBS
-                glm::glm
-            UGL_INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/UGLHeaders
-                ${GVM_REPOSITORY_ROOT}/GVM/third_party
-            UGLC_ARGS
-                --shader-pipeline=uglir
-            NO_GTEST_MAIN
-            RUN_SERIAL
-            TIMEOUT 120
-        )
-        target_compile_definitions(gvm_rhi_uglir_texture2darray_readwrite_tests PRIVATE GLM_ENABLE_EXPERIMENTAL)
-
-        gvm_add_dsl_runtime_gtest(gvm_rhi_uglir_vulkan_texture_role_transition_tests
-            ${CMAKE_CURRENT_SOURCE_DIR}/rhi_cases/VulkanTextureRoleTransitionSuite.hpp
-            SOURCES
-                common/GVMHeadlessGTestMain.cpp
-                integration/rhi/test_rhi_vulkan_texture_role_transitions.cpp
-            LABELS integration blackbox rhi vulkan compute render texture dsl uglir experimental
-            INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Private
-                ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Public
-                ${CMAKE_BINARY_DIR}/_deps/glm-src
-            LINK_LIBS
-                glm::glm
-            UGL_INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/UGLHeaders
-                ${GVM_REPOSITORY_ROOT}/GVM/third_party
-            UGLC_ARGS
-                --shader-pipeline=uglir
-            NO_GTEST_MAIN
-            RUN_SERIAL
-            TIMEOUT 120
-        )
-        target_compile_definitions(gvm_rhi_uglir_vulkan_texture_role_transition_tests PRIVATE GLM_ENABLE_EXPERIMENTAL)
-
-        gvm_add_dsl_runtime_gtest(gvm_rhi_uglir_spark_lod_traversal_tests
-            ${CMAKE_CURRENT_SOURCE_DIR}/rhi_cases/SparkLodTraversalSuite.hpp
-            SOURCES
-                common/GVMHeadlessGTestMain.cpp
-                integration/rhi/test_rhi_spark_lod_traversal.cpp
-            LABELS integration blackbox rhi metal vulkan compute lod cluster spark headless dsl uglir experimental
-            INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Private
-                ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Public
-                ${CMAKE_BINARY_DIR}/_deps/glm-src
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/TestUtils
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/GaussianSplattingShared
-            LINK_LIBS
-                glm::glm
-            UGL_INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/UGLHeaders
-                ${GVM_REPOSITORY_ROOT}/GVM/third_party
-            UGLC_ARGS
-                --shader-pipeline=uglir
-            NO_GTEST_MAIN
-            RUN_SERIAL
-            TIMEOUT 120
-        )
-        target_compile_definitions(gvm_rhi_uglir_spark_lod_traversal_tests PRIVATE GLM_ENABLE_EXPERIMENTAL)
-
-        gvm_add_dsl_runtime_gtest(gvm_rhi_uglir_cluster_tree_traversal_tests
-            ${CMAKE_CURRENT_SOURCE_DIR}/rhi_cases/ClusterTreeTraversalSuite.hpp
-            SOURCES
-                common/GVMHeadlessGTestMain.cpp
-                integration/rhi/test_rhi_cluster_tree_traversal.cpp
-            LABELS integration blackbox rhi metal vulkan compute cluster lod test16 headless dsl uglir experimental
-            INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Private
-                ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Public
-                ${CMAKE_BINARY_DIR}/_deps/glm-src
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/TestUtils
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/GaussianSplattingShared
-            LINK_LIBS
-                glm::glm
-            UGL_INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/UGLHeaders
-                ${GVM_REPOSITORY_ROOT}/GVM/third_party
-            UGLC_ARGS
-                --shader-pipeline=uglir
-            NO_GTEST_MAIN
-            RUN_SERIAL
-            TIMEOUT 120
-        )
-        target_compile_definitions(gvm_rhi_uglir_cluster_tree_traversal_tests PRIVATE GLM_ENABLE_EXPERIMENTAL)
-
-        gvm_add_dsl_runtime_gtest(gvm_rhi_uglir_gpu_radix_sort_tests
-            ${CMAKE_CURRENT_SOURCE_DIR}/sort_cases/OneSweepRadixSortSuite.hpp
-            SOURCES
-                common/GVMHeadlessGTestMain.cpp
-                integration/rhi/test_rhi_gpu_radix_sort.cpp
-            LABELS integration blackbox rhi metal vulkan compute radix sort headless uglir experimental
-            INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/GVMRHI
-                ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Private
-                ${CMAKE_BINARY_DIR}/_deps/glm-src
-            LINK_LIBS
-                glm::glm
-            UGL_INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/UGLHeaders
-                ${GVM_REPOSITORY_ROOT}/GVM/third_party
-            UGLC_ARGS
-                --shader-pipeline=uglir
-            NO_GTEST_MAIN
-            RUN_SERIAL
-            TIMEOUT 300
-        )
-        if(APPLE)
-            target_link_libraries(gvm_rhi_uglir_gpu_radix_sort_tests PRIVATE "-framework Foundation" "-framework Metal" "-framework QuartzCore")
-        endif()
-        target_compile_definitions(gvm_rhi_uglir_gpu_radix_sort_tests PRIVATE GLM_ENABLE_EXPERIMENTAL)
 
     gvm_add_dsl_runtime_gtest(gvm_rhi_spd_hiz_readback_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/rhi_cases/SpdHiZReadback.hpp
@@ -814,6 +638,8 @@ if(GVM_BUILD_TESTS_DSL AND GVM_UGLC_COMPILER_AVAILABLE)
         UGL_DSL_DIRS
             ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/TestUtils
             ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/Test_04_Cube
+        UGLC_ARGS
+            --dump-debug-artifacts
         RUN_SERIAL
     )
 
@@ -831,6 +657,8 @@ if(GVM_BUILD_TESTS_DSL AND GVM_UGLC_COMPILER_AVAILABLE)
             ${CMAKE_CURRENT_SOURCE_DIR}/render_cases
             ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/Test_04_Cube
             ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/TestUtils
+        UGLC_ARGS
+            --dump-debug-artifacts
         RUN_SERIAL
     )
 
@@ -844,110 +672,10 @@ if(GVM_BUILD_TESTS_DSL AND GVM_UGLC_COMPILER_AVAILABLE)
             ${GVM_REPOSITORY_ROOT}/GVM/third_party
         UGL_DSL_DIRS
             ${CMAKE_CURRENT_SOURCE_DIR}/uglc/fixtures/hlsl-groupshared-atomic-regression
+        UGLC_ARGS
+            --dump-debug-artifacts
         RUN_SERIAL
     )
-
-        gvm_add_dsl_codegen_test(gvm_dsl_uglir_codegen_smoke_tests
-            ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/Test_01_Triangle/Test_01_Triangle.hpp
-            SOURCES
-                integration/dsl/test_dsl_codegen.cpp
-            LABELS integration blackbox dsl codegen smoke uglir experimental
-            UGL_INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/UGLHeaders
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/TestUtils
-                ${GVM_REPOSITORY_ROOT}/GVM/third_party
-            UGL_DSL_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/TestUtils
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/Test_01_Triangle
-            UGLC_ARGS
-                --shader-pipeline=uglir
-            RUN_SERIAL
-        )
-
-        gvm_add_dsl_codegen_test(gvm_dsl_uglir_storage_codegen_tests
-            ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/Test_02_TriangleWithBuffer/Test_02_TriangleWithBuffer.hpp
-            SOURCES
-                integration/dsl/test_dsl_storage_codegen.cpp
-            LABELS integration blackbox dsl codegen contract storage uglir experimental
-            UGL_INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/UGLHeaders
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/TestUtils
-                ${GVM_REPOSITORY_ROOT}/GVM/third_party
-            UGL_DSL_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/TestUtils
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/Test_02_TriangleWithBuffer
-            UGLC_ARGS
-                --shader-pipeline=uglir
-            RUN_SERIAL
-        )
-
-        gvm_add_dsl_codegen_test(gvm_dsl_uglir_texture_codegen_tests
-            ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/Test_03_TriangleWithTexture/Test_03_TriangleWithTexture.hpp
-            SOURCES
-                integration/dsl/test_dsl_texture_codegen.cpp
-            LABELS integration blackbox dsl codegen contract texture uglir experimental
-            UGL_INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/UGLHeaders
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/TestUtils
-                ${GVM_REPOSITORY_ROOT}/GVM/third_party
-            UGL_DSL_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/TestUtils
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/Test_03_TriangleWithTexture
-            UGLC_ARGS
-                --shader-pipeline=uglir
-            RUN_SERIAL
-        )
-
-        gvm_add_dsl_codegen_test(gvm_dsl_uglir_cube_codegen_tests
-            ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/Test_04_Cube/Test_04_Cube.hpp
-            SOURCES
-                integration/dsl/test_dsl_cube_codegen.cpp
-            LABELS integration blackbox dsl codegen contract cube uglir experimental
-            UGL_INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/UGLHeaders
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/TestUtils
-                ${GVM_REPOSITORY_ROOT}/GVM/third_party
-            UGL_DSL_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/TestUtils
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/Test_04_Cube
-            UGLC_ARGS
-                --shader-pipeline=uglir
-            RUN_SERIAL
-        )
-
-        gvm_add_dsl_codegen_test(gvm_dsl_uglir_render_feature_codegen_tests
-            ${CMAKE_CURRENT_SOURCE_DIR}/render_cases/RenderFeatureSuite.hpp
-            SOURCES
-                integration/dsl/test_dsl_render_feature_codegen.cpp
-            LABELS integration blackbox dsl codegen contract render uglir experimental
-            UGL_INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/UGLHeaders
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/Test_04_Cube
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/TestUtils
-                ${GVM_REPOSITORY_ROOT}/GVM/third_party
-            UGL_DSL_DIRS
-                ${CMAKE_CURRENT_SOURCE_DIR}/render_cases
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/Test_04_Cube
-                ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/TestUtils
-            UGLC_ARGS
-                --shader-pipeline=uglir
-            RUN_SERIAL
-        )
-
-        gvm_add_dsl_codegen_test(gvm_dsl_uglir_atomic_codegen_tests
-            ${CMAKE_CURRENT_SOURCE_DIR}/uglc/fixtures/hlsl-groupshared-atomic-regression/GroupSharedAtomicRegression.hpp
-            SOURCES
-                integration/dsl/test_dsl_atomic_codegen.cpp
-            LABELS integration blackbox dsl codegen contract atomic uglir experimental
-            UGL_INCLUDE_DIRS
-                ${GVM_REPOSITORY_ROOT}/GVM/UGLHeaders
-                ${GVM_REPOSITORY_ROOT}/GVM/third_party
-            UGL_DSL_DIRS
-                ${CMAKE_CURRENT_SOURCE_DIR}/uglc/fixtures/hlsl-groupshared-atomic-regression
-            UGLC_ARGS
-                --shader-pipeline=uglir
-            RUN_SERIAL
-        )
 
     if(GVM_BUILD_TESTS_RENDER AND (APPLE OR GVM_RHI_ENABLE_VULKAN))
         if(OHOS)
@@ -956,9 +684,6 @@ if(GVM_BUILD_TESTS_DSL AND GVM_UGLC_COMPILER_AVAILABLE)
             set(_render_window_link_libs SDL2::SDL2main SDL2::SDL2-static glm::glm)
         endif()
         set(_render_baseline_uglc_args --shader-pipeline=uglir)
-        if(UGLC_ENABLE_LEGACY)
-            set(_render_baseline_uglc_args --shader-pipeline=legacy)
-        endif()
         gvm_add_dsl_runtime_gtest(gvm_dsl_render_feature_tests
             ${CMAKE_CURRENT_SOURCE_DIR}/render_cases/RenderFeatureSuite.hpp
             SOURCES
@@ -985,34 +710,6 @@ if(GVM_BUILD_TESTS_DSL AND GVM_UGLC_COMPILER_AVAILABLE)
             TIMEOUT 240
         )
         target_compile_definitions(gvm_dsl_render_feature_tests PRIVATE GLM_ENABLE_EXPERIMENTAL)
-
-            gvm_add_dsl_runtime_gtest(gvm_dsl_uglir_render_feature_tests
-                ${CMAKE_CURRENT_SOURCE_DIR}/render_cases/RenderFeatureSuite.hpp
-                SOURCES
-                    common/GVMSDLGTestMain.cpp
-                    integration/render/test_render_feature_suite.cpp
-                LABELS integration blackbox render dsl window swapchain feature uglir experimental
-                INCLUDE_DIRS
-                    ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Private
-                    ${GVM_REPOSITORY_ROOT}/GVM/GVMCore/Public
-                LINK_LIBS
-                    ${_render_window_link_libs}
-                UGL_INCLUDE_DIRS
-                    ${GVM_REPOSITORY_ROOT}/GVM/UGLHeaders
-                    ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/Test_04_Cube
-                    ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/TestUtils
-                    ${GVM_REPOSITORY_ROOT}/GVM/third_party
-                UGL_DSL_DIRS
-                    ${CMAKE_CURRENT_SOURCE_DIR}/render_cases
-                    ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/Test_04_Cube
-                    ${GVM_REPOSITORY_ROOT}/GVMRuntime_Samples/TestUtils
-                UGLC_ARGS
-                    --shader-pipeline=uglir
-                NO_GTEST_MAIN
-                RUN_SERIAL
-                TIMEOUT 240
-            )
-            target_compile_definitions(gvm_dsl_uglir_render_feature_tests PRIVATE GLM_ENABLE_EXPERIMENTAL)
         unset(_render_window_link_libs)
     elseif(GVM_BUILD_TESTS_RENDER)
         message(WARNING "GVM_BUILD_TESTS_RENDER is enabled, but no render runtime backend is enabled in this build.")

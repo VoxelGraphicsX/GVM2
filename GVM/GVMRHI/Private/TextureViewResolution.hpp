@@ -19,29 +19,31 @@ namespace GVM::RHI::Private
     /** Describes view dimension, format, and mip/layer ranges of a view for validation messages. */
     eastl::string describeTextureViewShape(const TextureViewDescriptor &descriptor);
 
-    /** Resolves defaulted fields (format, dimension, mip/layer counts) of a view against its texture and validates mip/layer ranges and view dimension; the aspect passes through unchanged. Throws std::out_of_range for ranges and std::invalid_argument for dimensions. */
-    TextureViewDescriptor resolveTextureViewDescriptor(const TextureDescriptor &texture, const TextureViewDescriptor &view);
+    /** Resolves defaulted fields (format, dimension, mip/layer counts) of a view against its texture; fails fast on out-of-range mip/layer indices, invalid dimensions, or unsupported stencil formats/aspects. */
+    GVM_RHI_TEST_API TextureViewDescriptor resolveTextureViewDescriptor(const TextureDescriptor &texture, const TextureViewDescriptor &view);
 
     /** Returns true when every view-identity field of two view descriptors matches; the label is not compared. */
     bool equalTextureViewDescriptors(const TextureViewDescriptor &lhs, const TextureViewDescriptor &rhs);
 
-    /** Texture views of one texture keyed by resolved descriptor; not thread-safe, callers hold their own lock. */
+    /** Weak non-owning view cache of one texture keyed by resolved descriptor; not thread-safe, callers hold their own lock. */
     class TextureViewCache
     {
     public:
-        /** Returns the cached view for the resolved descriptor, or a null TextureView when absent. */
-        TextureView find(const TextureViewDescriptor &resolved) const;
-        /** Caches view under the resolved descriptor. */
-        void insert(const TextureViewDescriptor &resolved, TextureView view);
+        /** Promotes and returns a live cached view via tryAddRef(), pruning expired entries; returns null when absent. */
+        TextureView find(const TextureViewDescriptor &resolved);
+        /** Records a non-owning pointer to view under the resolved descriptor; view must call remove(this) in its destructor. */
+        void insert(const TextureViewDescriptor &resolved, TextureViewImpl *view);
+        /** Unregisters a view by exact pointer identity when the view is being destroyed. */
+        void remove(const TextureViewImpl *view);
         /** Drops every cached entry without destroying the views. */
         void clear();
 
     private:
-        /** One resolved descriptor and the view created for it. */
+        /** One resolved descriptor and a non-owning weak pointer to the view created for it. */
         struct Entry
         {
             TextureViewDescriptor descriptor = {};
-            TextureView view = {};
+            TextureViewImpl *view = nullptr;
         };
 
         eastl::vector<Entry> mEntries;

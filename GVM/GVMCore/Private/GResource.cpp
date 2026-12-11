@@ -3,15 +3,6 @@
 namespace GVM::Core
 {
 
-IBindGroup::IBindGroup(GVM::RHI::Device device) : mDevice(device)
-{
-}
-
-void IBindGroup::create()
-{
-    createBindGroupFn();
-}
-
 ColorAttachment::ColorAttachment(const GVM::RHI::TextureView &textureView)
 {
     this->view = textureView;

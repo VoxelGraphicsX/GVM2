@@ -1,176 +1,179 @@
 #include "MArguments.hpp"
+#include "MBindGroup.hpp"
 #include "MBuffer.hpp"
 #include "MDevice.hpp"
 #include "MEnumUtils.hpp"
-#include "MPipelineLayout.hpp"
 #include "MTexture.hpp"
-#include "MTextureView.hpp"
-#include "MSampler.hpp"
 #include <GVMRHI/Private/ArgumentValidation.hpp>
 #include <GVMRHI/Private/GEnumUtils.hpp>
 #include <EASTL/algorithm.h>
 #include <cstring>
-#include <stdexcept>
 
 namespace GVM::RHI::Metal
 {
+    namespace
+    {
+        MTextureView *resolveLiveMetalTextureView(MDevice &device, const ArgumentResourceLayout &field, const ArgumentResource &entry)
+        {
+            const auto *vh = eastl::get_if<TextureView>(&entry);
+            MTextureView *view = (vh != nullptr && !vh->isNull()) ? static_cast<MTextureView *>(vh->get()) : nullptr;
+            MTexture *parent = view != nullptr ? view->getParentTexture() : nullptr;
+            const bool viewLive = view != nullptr && view->getNativeTextureView() != nullptr && parent != nullptr && parent->getNativeTexture() != nullptr;
+            GVM_REQUIRE(!viewLive || &parent->getDevice() == &device, "Args require a texture view from the same device.");
+            Private::validateArgumentTextureView(field.entry, entry, viewLive,
+                view ? view->getDimension() : TextureViewDimension::Undefined,
+                parent ? parent->getUsage() : TextureUsageFlags(0),
+                view ? view->getFormat() : TextureFormat::Undefined);
+            return view;
+        }
+    } // namespace
+
     void MArguments::init(MDevice &device, const ArgumentsDescriptor &descriptor)
     {
-        auto *layout = dynamic_cast<MPipelineLayout *>(descriptor.layout.get());
-        if (layout == nullptr || &layout->getDevice() != &device)
-        {
-            throw std::invalid_argument("Metal Args require a pipeline layout from the same device.");
-        }
+        auto *layout = static_cast<MPipelineLayout *>(descriptor.layout.get());
+        GVM_REQUIRE(layout != nullptr && &layout->getDevice() == &device,
+            "Metal Args require a pipeline layout from the same device.");
         const auto &abi = layout->getDescriptor().arguments;
         Private::validateArgumentSnapshotShape(abi, descriptor);
         mPool = device.getArgumentPagePool();
+        const size_t totalBindings = descriptor.buffers.size() + descriptor.resources.size();
         const uint64_t reserved = sizeof(MArguments) + descriptor.values.size() +
-            (descriptor.buffers.size() + descriptor.resources.size()) * sizeof(MArgumentResourceUse) +
-            descriptor.resources.size() * sizeof(MArgumentTextureUse);
+            totalBindings * (sizeof(MArgumentResourceUse) + sizeof(eastl::intrusive_ptr<RefCountedObject>));
         mPool->addSnapshotBytes(reserved);
         mReserved = reserved;
         mLayout = descriptor.layout;
         mBytes.assign(descriptor.values.begin(), descriptor.values.end());
-        mResources.reserve(descriptor.buffers.size() + descriptor.resources.size());
-        for (size_t index = 0; index < descriptor.buffers.size(); ++index)
+        mResources.reserve(totalBindings);
+        mObjects.reserve(totalBindings);
+        captureBuffers(device, abi, descriptor.buffers);
+        captureResources(device, abi, descriptor.resources);
+    }
+
+    void MArguments::captureBuffers(MDevice &device, const ArgumentLayoutDescriptor &abi, eastl::span<const BufferRange> buffers)
+    {
+        for (size_t i = 0u; i < buffers.size(); ++i)
         {
-            const auto &range = descriptor.buffers[index];
-            auto *buffer = range.buffer.isNull() ? nullptr : dynamic_cast<MBuffer *>(range.buffer.get());
-            if (buffer == nullptr || &buffer->getDevice() != &device || buffer->getNativeBuffer() == nullptr)
-            {
-                throw std::invalid_argument("Args require a live buffer allocation from the same device.");
-            }
-            const auto &field = abi.buffers[index];
+            const auto &range = buffers[i];
+            MBuffer *buffer = range.buffer.isNull() ? nullptr : static_cast<MBuffer *>(range.buffer.get());
+            GVM_REQUIRE(buffer != nullptr && buffer->getNativeBuffer() != nullptr && &buffer->getDevice() == &device,
+                "Args require a live buffer allocation from the same device.");
+            const auto &field = abi.buffers[i];
             const uint64_t length = Private::validateArgumentBufferRange(field, buffer->getUsage(), buffer->getStorageSize(), range);
             auto &native = *buffer->getNativeBuffer();
             const uint64_t address = native.gpuAddress() + range.offset;
             std::memcpy(mBytes.data() + field.addressOffset, &address, sizeof(address));
             std::memcpy(mBytes.data() + field.lengthOffset, &length, sizeof(length));
-            if (field.visibility != 0)
+            if (field.visibility != 0u)
             {
-                retainResource(native, &native, field.type == BufferBindingType::Storage ?
-                    MTL::ResourceUsageRead | MTL::ResourceUsageWrite : MTL::ResourceUsageRead, field.visibility);
+                const MTL::ResourceUsage usage = field.type == BufferBindingType::Storage
+                    ? (MTL::ResourceUsageRead | MTL::ResourceUsageWrite)
+                    : MTL::ResourceUsageRead;
+                recordResourceUse(&native, usage, field.visibility);
+                keepObject(range.buffer.get());
             }
         }
-        for (size_t index = 0; index < descriptor.resources.size(); ++index)
+    }
+
+    uint64_t MArguments::captureSamplerResource(MDevice &device, const ArgumentResourceLayout &field, const ArgumentResource &entry)
+    {
+        const auto *sh = eastl::get_if<Sampler>(&entry);
+        MSampler *sampler = (sh != nullptr && !sh->isNull()) ? static_cast<MSampler *>(sh->get()) : nullptr;
+        const bool live = sampler != nullptr && sampler->getNativeSampler() != nullptr;
+        GVM_REQUIRE(!live || &sampler->getDevice() == &device, "Args require a sampler from the same device.");
+        Private::validateArgumentSampler(field.entry, entry, live,
+            sampler != nullptr && sampler->getDescriptor().compare != CompareFunction::Undefined);
+        if (field.entry.visibility != 0u)
         {
-            const auto &field = abi.resources[index];
-            const auto &entry = descriptor.resources[index];
-            uint64_t handle = 0;
+            keepObject(sampler);
+        }
+        return sampler->getResourceId();
+    }
+
+    void MArguments::captureResources(MDevice &device, const ArgumentLayoutDescriptor &abi, eastl::span<const ArgumentResource> resources)
+    {
+        for (size_t i = 0u; i < resources.size(); ++i)
+        {
+            const auto &field = abi.resources[i];
+            uint64_t handle = 0u;
             if (field.entry.sampler.type != SamplerBindingType::Undefined)
             {
-                const auto *samplerHandle = eastl::get_if<Sampler>(&entry);
-                auto *sampler = samplerHandle == nullptr || samplerHandle->isNull() ?
-                    nullptr : dynamic_cast<MSampler *>(samplerHandle->get());
-                if (sampler != nullptr && &sampler->getDevice() != &device)
-                {
-                    throw std::invalid_argument("Args require a sampler from the same device.");
-                }
-                Private::validateArgumentSampler(field.entry, entry, sampler != nullptr && sampler->getNativeSampler() != nullptr,
-                    sampler != nullptr && sampler->getDescriptor().compare != CompareFunction::Undefined);
-                handle = sampler->getResourceId();
-                if (field.entry.visibility != 0)
-                {
-                    retainResource(*sampler->getNativeSampler(), nullptr, 0, field.entry.visibility);
-                }
+                handle = captureSamplerResource(device, field, resources[i]);
             }
             else
             {
-                const auto *viewHandle = eastl::get_if<TextureView>(&entry);
-                auto *view = viewHandle == nullptr || viewHandle->isNull() ?
-                    nullptr : dynamic_cast<MTextureView *>(viewHandle->get());
-                auto *parentTexture = view != nullptr ? view->getParentTexture() : nullptr;
-                const bool viewLive = view != nullptr && view->getNativeTextureView() != nullptr &&
-                    parentTexture != nullptr && parentTexture->getNativeTexture() != nullptr;
-                if (view != nullptr && parentTexture != nullptr && &parentTexture->getDevice() != &device)
-                {
-                    throw std::invalid_argument("Args require a texture view from the same device.");
-                }
-                Private::validateArgumentTextureView(field.entry, entry, viewLive,
-                    view != nullptr ? view->getDimension() : TextureViewDimension::Undefined,
-                    parentTexture != nullptr ? parentTexture->getUsage() : TextureUsageFlags(0),
-                    view != nullptr ? view->getFormat() : TextureFormat::Undefined);
-                const bool storage = field.entry.storageTexture.access != StorageTextureAccess::Undefined;
+                MTextureView *view = resolveLiveMetalTextureView(device, field, resources[i]);
                 handle = view->getResourceId();
-                if (field.entry.visibility != 0)
+                if (field.entry.visibility != 0u)
                 {
-                    auto *native = view->getNativeTextureView();
-                    retainResource(*native, native, storage ? translateStorageTextureAccessToMTL(field.entry.storageTexture.access) : MTL::ResourceUsageRead,
-                        field.entry.visibility);
-                    const auto existingUse = eastl::find_if(mTextureUses.begin(), mTextureUses.end(),
-                        [view, access = field.entry.storageTexture.access](const MArgumentTextureUse &use)
-                        {
-                            return use.view.get() == view && use.access == access;
-                        });
-                    if (existingUse == mTextureUses.end())
+                    const StorageTextureAccess access = field.entry.storageTexture.access;
+                    const MTL::ResourceUsage usage = access != StorageTextureAccess::Undefined
+                        ? translateStorageTextureAccessToMTL(access) : MTL::ResourceUsageRead;
+                    recordResourceUse(view->getNativeTextureView(), usage, field.entry.visibility);
+                    keepObject(view);
+                    const bool writesStorage = access == StorageTextureAccess::WriteOnly || access == StorageTextureAccess::ReadWrite;
+                    const MTexture *parent = view->getParentTexture();
+                    if (writesStorage && parent != nullptr && (parent->getUsage() & TextureUsage::TextureBinding) != 0u)
                     {
-                        mTextureUses.push_back({*viewHandle, field.entry.storageTexture.access, field.entry.visibility});
-                    }
-                    else
-                    {
-                        existingUse->visibility |= field.entry.visibility;
+                        constexpr ShaderStageFlags kRenderStages = ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Hull | ShaderStage::Domain;
+                        mWritesRenderBindless |= (field.entry.visibility & kRenderStages) != 0u;
+                        mWritesComputeBindless |= (field.entry.visibility & ShaderStage::Compute) != 0u;
                     }
                 }
             }
             std::memcpy(mBytes.data() + field.offset, &handle, sizeof(handle));
         }
-        for (const auto &use : mTextureUses)
-        {
-            const bool renderVisible = (use.visibility & Private::RenderPassShaderStages) != 0;
-            const bool computeVisible = (use.visibility & Private::ComputePassShaderStages) != 0;
-            if (!renderVisible && !computeVisible)
-            {
-                continue;
-            }
-            auto *view = static_cast<MTextureView *>(use.view.get());
-            auto *parentTexture = view != nullptr ? view->getParentTexture() : nullptr;
-            if (parentTexture == nullptr)
-            {
-                continue;
-            }
-            const Private::PassTextureUse passUse = Private::makePassTextureUse(
-                *parentTexture, view->getDescriptor(), use.access);
-            if (renderVisible)
-            {
-                mRenderTextureUses.push_back(passUse);
-            }
-            if (computeVisible)
-            {
-                mComputeTextureUses.push_back(passUse);
-            }
-        }
     }
 
     MArguments::~MArguments()
     {
-        if (mReserved != 0)
+        mObjects.clear();
+        if (mReserved != 0u)
         {
             mPool->removeSnapshotBytes(mReserved);
         }
     }
 
-    void MArguments::retainResource(NS::Object &allocation, MTL::Resource *resource, MTL::ResourceUsage usage, ShaderStageFlags visibility)
+    const PipelineLayout &MArguments::getLayout() const { return mLayout; }
+    eastl::span<const uint8_t> MArguments::getBytes() const { return mBytes; }
+    bool MArguments::writesRenderBindless() const noexcept { return mWritesRenderBindless; }
+    bool MArguments::writesComputeBindless() const noexcept { return mWritesComputeBindless; }
+
+    void MArguments::recordResourceUse(MTL::Resource *resource, MTL::ResourceUsage usage, ShaderStageFlags visibility)
     {
-        MTL::RenderStages stages = 0;
-        if (visibility & ShaderStage::Vertex)
+        if (resource == nullptr)
         {
-            stages |= MTL::RenderStageVertex;
+            return;
         }
-        if (visibility & ShaderStage::Fragment)
-        {
-            stages |= MTL::RenderStageFragment;
-        }
+        const MTL::RenderStages stages = ((visibility & ShaderStage::Vertex) ? MTL::RenderStageVertex : 0) |
+            ((visibility & ShaderStage::Fragment) ? MTL::RenderStageFragment : 0);
+        const bool compute = (visibility & ShaderStage::Compute) != 0u;
         for (auto &existing : mResources)
         {
-            if (existing.allocation.get() == &allocation)
+            if (existing.resource == resource)
             {
                 existing.usage |= usage;
                 existing.stages |= stages;
-                existing.compute |= (visibility & ShaderStage::Compute) != 0;
+                existing.compute |= compute;
                 return;
             }
         }
-        mResources.push_back({NS::RetainPtr(&allocation), resource, usage, stages, (visibility & ShaderStage::Compute) != 0});
+        mResources.push_back({resource, usage, stages, compute});
+    }
+
+    void MArguments::keepObject(RefCountedObject *object)
+    {
+        if (object == nullptr)
+        {
+            return;
+        }
+        for (const auto &existing : mObjects)
+        {
+            if (existing.get() == object)
+            {
+                return;
+            }
+        }
+        mObjects.emplace_back(object);
     }
 
     void MArguments::trackUsage(MTL::RenderCommandEncoder &encoder) const
@@ -195,50 +198,57 @@ namespace GVM::RHI::Metal
         }
     }
 
+    MArgumentPagePool::MArgumentPagePool(MDevice &device)
+        : mDevice(device)
+    {
+    }
+
+    MArgumentPagePool::~MArgumentPagePool()
+    {
+        destroyFreePages();
+    }
+
+    bool MArgumentPagePool::waitForSubmittedWork() { waitForInFlightDecrease(); return true; }
+
     MArgumentPage MArgumentPagePool::createPage(uint64_t size)
     {
         auto buffer = NS::TransferPtr(mDevice.getNativeDevice()->newBuffer(size, MTL::ResourceStorageModeShared));
-        if (!buffer)
-        {
-            throw std::runtime_error("Metal argument page allocation failed.");
-        }
+        GVM_REQUIRE(buffer.get() != nullptr, "Metal argument page allocation failed.");
         return {eastl::move(buffer), size};
     }
 
     void MArgumentPagePool::destroyPage(MArgumentPage &page)
     {
         page.buffer.reset();
-        page.size = 0;
+        page.size = 0u;
     }
 
-    MArgumentStorage::MArgumentStorage(eastl::intrusive_ptr<MArgumentPagePool> pool) : mPool(eastl::move(pool)) {}
+    MArgumentStorage::MArgumentStorage(eastl::intrusive_ptr<MArgumentPagePool> pool)
+        : mPool(eastl::move(pool))
+    {
+    }
+
     MArgumentStorage::~MArgumentStorage() { complete(); }
 
     MArgumentAllocation MArgumentStorage::allocate(MDevice &device, Arguments arguments)
     {
-        auto *snapshot = dynamic_cast<MArguments *>(arguments.get());
-        if (snapshot == nullptr || &static_cast<MPipelineLayout *>(snapshot->getLayout().get())->getDevice() != &device)
-        {
-            throw std::invalid_argument("Metal encoders require an Args snapshot from the same device.");
-        }
+        auto *snapshot = static_cast<MArguments *>(arguments.get());
+        GVM_REQUIRE(snapshot != nullptr && &static_cast<MPipelineLayout *>(snapshot->getLayout().get())->getDevice() == &device,
+            "Metal encoders require an Args snapshot from the same device.");
         const auto &bytes = snapshot->getBytes();
         if (bytes.empty())
         {
             mArguments.push_back(arguments);
-            return {nullptr, 0, eastl::move(arguments)};
+            return {nullptr, 0u, eastl::move(arguments)};
         }
-        uint64_t offset = (mCursor + 255u) & ~uint64_t(255u);
+        constexpr uint64_t kAlignMask = Private::kArgumentPageOffsetAlignmentBytes - 1u;
+        uint64_t offset = (mCursor + kAlignMask) & ~kAlignMask;
         if (mPages.empty() || offset > mPages.back().size || bytes.size() > mPages.back().size - offset)
         {
-            MArgumentPage page = mPool->acquire(bytes.size());
-            try { mPages.push_back(eastl::move(page)); }
-            catch (...)
-            {
-                mPool->release(eastl::span<MArgumentPage>(&page, 1), false);
-                throw;
-            }
+            mPages.reserve(mPages.size() + 1u);
+            mPages.push_back(mPool->acquire(bytes.size()));
             mReserved += mPages.back().size;
-            offset = 0;
+            offset = 0u;
         }
         mArguments.push_back(arguments);
         auto *page = mPages.back().buffer.get();
@@ -249,23 +259,27 @@ namespace GVM::RHI::Metal
 
     void MArgumentStorage::markSubmitted()
     {
-        if (mSubmitted)
+        if (!mSubmitted)
         {
-            return;
+            mSubmitted = true;
+            mPool->markSubmitted(mReserved);
         }
-        mSubmitted = true;
-        mPool->markSubmitted(mReserved);
     }
 
-    void MArgumentStorage::complete()
+    void MArgumentStorage::releasePagesNative() noexcept
     {
-        mArguments.clear();
         if (!mPages.empty())
         {
             mPool->release(mPages, mSubmitted);
             mPages.clear();
         }
-        mReserved = 0;
-        mCursor = 0;
+        mReserved = 0u;
+        mCursor = 0u;
     }
-}
+
+    void MArgumentStorage::complete()
+    {
+        mArguments.clear();
+        releasePagesNative();
+    }
+} // namespace GVM::RHI::Metal
